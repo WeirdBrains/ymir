@@ -621,6 +621,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Arch only; `/usr/bin/ymirctl` is not an absolute path on Windows.
     fn setup_refuses_root_and_odd_users() {
         let c = |u: &str| HelperConfig { server: DEFAULT_SERVER.into(), user: u.into() };
         assert!(setup_plan(&c("root"), Path::new("/usr/bin/ymirctl")).is_err());
