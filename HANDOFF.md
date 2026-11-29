@@ -2,7 +2,7 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
-## 2026-11-29 13:00 EST: v0.25.0 released (hands-off updates, server commands, node names, vLLM sized per model and on demand)
+## 2026-11-29 12:41 EST: v0.25.0 released (hands-off updates, server commands, node names, vLLM sized per model and on demand)
 
 **Release:** [v0.25.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.25.0) (branch `update-auto-restart` merged `--no-ff` as `e5e6422`; release commit `266d253`, tag `v0.25.0`; Release run 46285988945 green). Branch CI green (CI 46282121399 linux/macOS/windows on `67c9994`, macOS 46282069691, FreeBSD 46282071768); main CI 46284034097, macOS 46284034100, FreeBSD 46284034087 and Pages 46284034115 green on `e5e6422`. The cut's own checks: fmt, clippy `-D warnings`, `cargo test --workspace --locked` 542 passed. 41 files on GitHub: `pub.sh` (31 files, sums ok 30, leak scan 0 hits), then `sign-release.sh 0.25.0` on alien-blue (4 Arch `.sig`s, 5 signed update bundles `com.weirdbrains.ymir-stable-25000` plus sums, EXIT 0); `weirdnet_release.py assets 0.25.0` ok. Arch recipes merged `--no-ff` as `f28ea7e`; TAUR ymir-bin and ymir-cuda-bin 0.25.0-1 (dry run first). No pool model loaded, unloaded or moved.
 
