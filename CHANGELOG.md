@@ -6,6 +6,8 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-11-29
+
 ### Added
 
 - Updates restart themselves: with `[update] restart = "auto"` (the default; `"manual"` only stages), a node that took
@@ -57,6 +59,7 @@ All notable changes to Ymir are listed here. The format follows
   `idle_ttl`, which it now also accepts) wins. `ymirctl status` shows the countdown ("warm for 7m 3s more (keep_warm
   10m 0s)") and `NodeModel` carries `keep_warm_secs` and `unload_in_secs` (`weirdnet-backends` 0.4.13). It is the
   same idle reaper that unloaded qwen3-vl-8b on m2 after its `idle_ttl = "1800s"`: one setting now, not two.
+- Hands-off updates (auto restart, update check/now/pool with rollback, the taur source), server commands, node names, and vLLM reserving only what its model needs, started on demand and stopped after keep_warm
 
 ### Changed
 
@@ -95,7 +98,6 @@ All notable changes to Ymir are listed here. The format follows
 - The bridge's `/v1/audio/speech` with a named voice on a speaker that isn't loaded yet (no speech profile in the
   catalog) answered that the model has no preset voices; `weirdnet-agent` 0.5.12 leaves such a speaker to its node,
   which loads it first and then checks the voice.
-
 - A vLLM model with `video = true` (Qwen3-VL, Qwen2.5-VL) was published with `inputs.vision = false` and no image
   cost, so Bragi couldn't size frames and refused to attach video ("image cost isn't reported").
   `weirdnet-backends` 0.4.12 publishes such a model as taking images too, and reads the image cost of Qwen-VL models
