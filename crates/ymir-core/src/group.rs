@@ -1123,6 +1123,20 @@ fn unavailable(m: impl Into<String>) -> RemoteError {
     RemoteError::Unavailable { message: m.into() }
 }
 
+/// Clears a model's busy mark when its start ends without reaching the book (the future dropped).
+struct BusyMark<'a> {
+    coord: &'a crate::Coordinator,
+    model: Option<String>,
+}
+
+impl Drop for BusyMark<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.model.take() {
+            self.coord.book().busy.remove(&m);
+        }
+    }
+}
+
 impl crate::Coordinator {
     fn book(&self) -> std::sync::MutexGuard<'_, GroupBook> {
         self.groups.lock().unwrap_or_else(|e| e.into_inner())
@@ -1265,9 +1279,14 @@ impl crate::Coordinator {
                 return Err(RemoteError::Busy);
             }
         }
+        // The start is marked busy until it ends, also when the request that started it goes
+        // away mid-start (its future dropped): a busy mark left behind would make the model look
+        // "starting" for good and every later request wait on a start nobody runs.
+        let mut busy = BusyMark { coord: self, model: Some(model.to_string()) };
         let result = self.bring_up(&policy).await;
         let mut b = self.book();
         b.busy.remove(model);
+        busy.model = None;
         let (info, group) = result?;
         b.up.insert(model.to_string(), (info.clone(), policy, group));
         Ok(info)

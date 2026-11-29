@@ -46,6 +46,11 @@ pub const PINNED_PORTS: &[(&str, u16)] = &[
 /// from here, above Ray's workers and inside [`TRUSTED_PORTS`].
 pub const VLLM_BASE_PORT: u16 = 10900;
 
+/// `AUTOSCALER_METRIC_PORT`: the Ray head's autoscaler monitor serves its metrics on all
+/// interfaces, by default on 44217, outside [`TRUSTED_PORTS`]; this puts it inside (found on the
+/// 2026-11-29 run on m1 and m2).
+pub const AUTOSCALER_METRIC_PORT: u16 = 10009;
+
 /// Parses `[model] ray_trusted_ports` (`"6390-6399"`, `"10001"`); empty means [`TRUSTED_PORTS`].
 pub fn trusted_ranges(spec: &[String]) -> Result<Vec<(u16, u16)>, String> {
     if spec.is_empty() {
@@ -356,7 +361,16 @@ pub fn iface_of(ip: IpAddr) -> Option<String> {
 /// interface NCCL and Gloo (torch.distributed) bind and connect on. Without it they pick an
 /// interface themselves, such as the LAN or Tailscale.
 pub fn link_env(ip: IpAddr, iface: Option<&str>) -> Vec<(String, String)> {
-    let mut v = vec![("VLLM_HOST_IP".to_string(), ip.to_string()), ("VLLM_PORT".to_string(), VLLM_BASE_PORT.to_string())];
+    let mut v = vec![
+        ("VLLM_HOST_IP".to_string(), ip.to_string()),
+        ("VLLM_PORT".to_string(), VLLM_BASE_PORT.to_string()),
+        ("AUTOSCALER_METRIC_PORT".to_string(), AUTOSCALER_METRIC_PORT.to_string()),
+        // Ray's memory monitor kills workers when the node's memory use passes 95%. On unified
+        // memory (DGX Spark, GB10) the GPU memory vLLM reserves counts as host memory, so it
+        // killed a vLLM worker mid-start on m1 (2026-11-29). vLLM sizes its own memory; the
+        // kernel's OOM killer still applies.
+        ("RAY_memory_monitor_refresh_ms".to_string(), "0".to_string()),
+    ];
     if let Some(i) = iface {
         v.push(("NCCL_SOCKET_IFNAME".into(), format!("={i}")));
         v.push(("GLOO_SOCKET_IFNAME".into(), i.to_string()));
@@ -530,6 +544,8 @@ mod tests {
         assert_eq!(w.iter().filter(|a| a.starts_with("--min-worker-port")).count(), 1);
         assert!(w.contains(&"--min-worker-port=10100".to_string()) && w.contains(&"--max-worker-port=10899".to_string()));
         assert!(link_env(ip, None).contains(&("VLLM_PORT".into(), "10900".into())));
+        assert!(link_env(ip, None).contains(&("AUTOSCALER_METRIC_PORT".into(), "10009".into())), "the autoscaler's metrics in the firewalled range");
+        assert!(link_env(ip, None).contains(&("RAY_memory_monitor_refresh_ms".into(), "0".into())), "Ray's memory monitor off");
     }
 
     #[test]
