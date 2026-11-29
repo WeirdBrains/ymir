@@ -6,6 +6,13 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Tests
+
+- Testkit `speak_pool`: a speaker on a model-only node is published with `capabilities.speak` in its capability record,
+  shows purpose `speak` in another node's merged catalog, and speaks there through `ymirctl speak` (loading it on the
+  model node) and the bridge's `/v1/audio/speech`. A speaker listed as `chat` in the pool catalog means the inference
+  node runs a daemon before 0.24.0 (`weirdnet-backends` before 0.4.10 does not read `capabilities.speak`).
+
 ## [0.24.0] - 2026-11-28
 
 ### Added
