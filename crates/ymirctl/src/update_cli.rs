@@ -284,8 +284,8 @@ async fn update_node(paths: &Paths, t: &Target, pin: Option<PinRoot>, o: &PoolOp
         tokio::time::sleep(o.poll).await;
         let (said, done) = match status_of(paths, t).await {
             Ok(n) if n.rolled_back.contains(&target) => {
-                let why = n.last.clone().unwrap_or_else(|| "its trial did not serve".into());
-                (format!("rolled back to {}: {why}", n.version), Some(row(before.clone(), n.version.clone(), PoolResult::RolledBack(why))))
+                let why = format!("{target} did not serve on trial; {} runs again", n.version);
+                (format!("rolled back: {why}"), Some(row(before.clone(), n.version.clone(), PoolResult::RolledBack(why))))
             }
             Ok(n) if (n.version == target || n.good.as_deref() == Some(target.as_str())) && !n.trial && !n.restarting => {
                 (format!("healthy on {target}"), Some(row(before.clone(), target.clone(), PoolResult::Updated)))
