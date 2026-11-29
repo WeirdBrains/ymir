@@ -221,6 +221,19 @@ pub enum ControlRequest {
     /// Stop `ymird` cleanly (engines too), as SIGTERM does. Local transport only: this is how
     /// `ymirctl service stop` stops a Windows scheduled task, which has no signal to send.
     Shutdown,
+    /// Drain, then exit for the service manager to start `ymird` again (`ymirctl server
+    /// restart`): the same path an update's restart takes. Refused when nothing would start it
+    /// again (not under a service manager).
+    Restart,
+    /// An update operation (`ymirctl update now`, `update check`, `update pool`): on this node
+    /// (`node` unset), or over Weirdnet on the device `node` names (`/ymir/update/1`).
+    Update {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        update: crate::update_net::Op,
+    },
+    /// The devices `ymirctl update pool` asks: every active device on the roster, this one too.
+    UpdateTargets,
 }
 
 fn user() -> String {
@@ -239,10 +252,25 @@ fn yes() -> bool {
     true
 }
 
+/// A device that announces the model role but can't be used from here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnjoinedNode {
+    /// Its peer id.
+    pub name: String,
+    /// Its device name on the roster, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub reason: String,
+}
+
 /// A model node, for `ymirctl nodes`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSummary {
+    /// The node's peer id (or the local node's name).
     pub name: String,
+    /// Its device name on the roster (`ymirctl pool devices`), when known. Since 0.25.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// This box's own model role.
     #[serde(default)]
     pub local: bool,
@@ -304,6 +332,17 @@ pub struct NodeModel {
     /// else closed for a restricted license).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guests: Option<bool>,
+    /// For vLLM: the memory Ymir reserves for it and how (`weights 16.3 GiB + KV 4.5 GiB (32768
+    /// tokens x 1 seq) + runtime 1.8 GiB + vision 3.0 GiB = 25.6 GiB: 0.21 of 128.0 GiB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<String>,
+    /// How long it stays loaded after its last request finishes (`[model] keep_warm` or the
+    /// model's `idle_ttl`); absent when it stays loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_warm_secs: Option<u64>,
+    /// Seconds until it unloads, while it is loaded with no request in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unload_in_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -311,6 +350,9 @@ pub struct StatusReport {
     pub node: String,
     pub version: String,
     pub pid: u32,
+    /// When ymird started (seconds since the Unix epoch); absent from ymird before 0.25.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
     pub roles: Vec<String>,
     /// The loopback bridge port, when the app role is on.
     pub bridge_port: Option<u16>,
@@ -319,6 +361,10 @@ pub struct StatusReport {
     /// The model nodes the inference role routes to (this box's own and the user's other devices').
     #[serde(default)]
     pub nodes: Vec<NodeSummary>,
+    /// Devices that announce the model role but can't be used from here, with why (such as a
+    /// `[model] callers` list on that node that leaves this one out). Since 0.25.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unjoined: Vec<UnjoinedNode>,
     /// Alert keys currently failing.
     #[serde(default)]
     pub alerts: Vec<String>,
@@ -352,6 +398,12 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlResponse {
     pub ok: bool,
+    /// The answer to [`ControlRequest::Update`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<crate::update_net::Reply>,
+    /// The answer to [`ControlRequest::UpdateTargets`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_targets: Vec<crate::models::Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,6 +611,8 @@ pub struct ConversationView {
 impl ControlResponse {
     fn ok(message: impl Into<String>) -> Self {
         Self {
+            update: None,
+            update_targets: Vec::new(),
             ok: true,
             message: Some(message.into()),
             status: None,
@@ -580,6 +634,8 @@ impl ControlResponse {
     }
     fn err(message: impl Into<String>) -> Self {
         Self {
+            update: None,
+            update_targets: Vec::new(),
             ok: false,
             message: Some(message.into()),
             status: None,
@@ -735,6 +791,8 @@ pub struct ControlHandler {
     pub blobs: Option<Arc<crate::blobs_net::BlobsClient>>,
     /// Woken by [`ControlRequest::Shutdown`]; `ymird` waits on it next to its signals.
     pub exit: Arc<tokio::sync::Notify>,
+    /// This node's updates (`ymirctl update now`, `update check`, `update pool`).
+    pub update: Arc<crate::update_net::UpdateService>,
 }
 
 impl ControlHandler {
@@ -927,6 +985,40 @@ impl ControlHandler {
             ControlRequest::TranscribeTarget { model } => self.transcribe_target(model.as_deref()).await,
             ControlRequest::Speak(_) => ControlResponse::err("a speech request returns audio: send it over the control socket"),
             ControlRequest::SpeakTarget(job) => self.speak_target(job).await,
+            ControlRequest::Update { node, update: op } => {
+                let local = match &node {
+                    None => true,
+                    Some(n) => n == &self.node || self.models.as_ref().and_then(|h| h.resolve(n).ok()).is_some_and(|t| t.local),
+                };
+                let reply = if local {
+                    self.update.handle(&op).await
+                } else {
+                    let Some(hub) = &self.models else {
+                        return ControlResponse::err(
+                            "updating other nodes over Weirdnet needs a device identity on this node (see `ymirctl pool link`)",
+                        );
+                    };
+                    match hub.update(node.as_deref().unwrap_or_default(), op).await {
+                        Ok(r) => r,
+                        Err(e) => return ControlResponse::err(e),
+                    }
+                };
+                let mut resp = ControlResponse::ok("update");
+                resp.update = Some(reply);
+                resp
+            }
+            ControlRequest::UpdateTargets => {
+                let mut resp = ControlResponse::ok("devices");
+                resp.update_targets = match &self.models {
+                    Some(h) => h.devices(),
+                    None => vec![crate::models::Target { peer: String::new(), label: self.node.clone(), local: true }],
+                };
+                resp
+            }
+            ControlRequest::Restart => match self.update.restart() {
+                Ok(m) => ControlResponse::ok(m),
+                Err(e) => ControlResponse::err(format!("{e:#}")),
+            },
             ControlRequest::Shutdown => {
                 tracing::info!("shutdown requested over the control socket");
                 self.exit.notify_one();
@@ -939,6 +1031,9 @@ impl ControlHandler {
                     .flat_map(|n| {
                         n.status().into_iter().map(|s| NodeModel {
                             revision: n.revision(&s.id),
+                            reservation: n.reservation(&s.id),
+                            keep_warm_secs: s.keep_warm_secs,
+                            unload_in_secs: s.unload_in_secs,
                             license: n.origin(&s.id).1.or_else(|| {
                                 crate::model_node::speaks(&s)
                                     .then(|| {
@@ -978,6 +1073,11 @@ impl ControlHandler {
                         })
                     })
                     .collect();
+                let labels: std::collections::HashMap<String, String> = self
+                    .network
+                    .as_ref()
+                    .map(|(m, _)| m.roster().certs.iter().map(|c| (c.peer_id.clone(), c.label.clone())).collect())
+                    .unwrap_or_default();
                 let nodes = self
                     .nodes()
                     .iter()
@@ -985,6 +1085,7 @@ impl ControlHandler {
                         let st = n.status();
                         NodeSummary {
                             name: n.name().to_string(),
+                            label: labels.get(n.name()).filter(|l| !l.is_empty()).cloned(),
                             local: self.model_node.as_ref().is_some_and(|l| l.name() == n.name()),
                             draining: n.draining(),
                             reserved: n.reserved(),
@@ -996,6 +1097,8 @@ impl ControlHandler {
                     .collect();
                 ControlResponse {
                     ok: true,
+                    update: None,
+                    update_targets: Vec::new(),
                     message: None,
                     chat: None,
                     conversations: Vec::new(),
@@ -1013,13 +1116,22 @@ impl ControlHandler {
                     speaker: None,
                     status: Some(StatusReport {
                         node: self.node.clone(),
-                        version: env!("CARGO_PKG_VERSION").into(),
+                        version: self.update.running(),
                         pid: std::process::id(),
+                        started: Some(self.update.started_unix()),
                         roles: self.roles.clone(),
                         bridge_port: self.bridge_port,
                         main_model: self.main_model.clone(),
                         models,
                         nodes,
+                        unjoined: self
+                            .coordinator
+                            .as_ref()
+                            .map(|c| c.unjoined())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(name, reason)| UnjoinedNode { label: labels.get(&name).filter(|l| !l.is_empty()).cloned(), name, reason })
+                            .collect(),
                         alerts: self.alerter.as_ref().map(|a| a.failing()).unwrap_or_default(),
                         network: self.network_status(),
                         cache: self.coordinator.as_ref().and_then(|c| c.semantic()).map(|s| s.status()),

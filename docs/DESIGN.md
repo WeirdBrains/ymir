@@ -845,8 +845,9 @@ the server runs with:
   budget (`[model] memory_budget` / `reserve`), with 20% of the memory free for the model kept free.
   Models that can be resident together share it: each other swap group
   counts with its largest member's weights (and KV for a fixed context), and what is left is split
-  evenly among the automatic models. vLLM is also held to `--gpu-memory-utilization` (default 0.9)
-  of the pool. When the full length does not fit, the context is cut to what does, in 1024-token
+  evenly among the automatic models. vLLM is also held to the operator's `gpu_memory_utilization`
+  (else 0.95) of the pool, and from 0.25.0 its reservation is sized to the planned context
+  (`vllm_reserve`, below). When the full length does not fit, the context is cut to what does, in 1024-token
   steps (never below 4096), and ymird logs the KV size, the free memory and the budget. MLX-LM
   grows its cache as it goes and wrapped servers set their own, so neither is planned.
 - **Overrides.** `context = N`, or `--ctx-size` / `-c` / `--max-model-len` in `args` (moved into the
@@ -2270,7 +2271,8 @@ Each milestone lands its `weirdnet-*` crate work first (Weirdnet lead), publishe
   72.8 s, **176.6 tok/s** (256 tokens) and **183.1 tok/s** (512) streamed through the bridge; wrapped
   stock server **172.2 tok/s**; GPU memory freed after unload.
 - **Swap groups and idle unload.** `idle_ttl = "10m"` per model; a reaper (every 2 s) unloads models
-  idle past their TTL with nothing in flight. Swap groups from M1 are unchanged.
+  idle past their TTL with nothing in flight. (0.25.0: `keep_warm` is the same setting, and vLLM models
+  default to `[model] keep_warm = "10m"`.) Swap groups from M1 are unchanged.
 - **Crash handling.** A crash while serving restarts with backoff (1 s doubling to 60 s); five crashes
   in ten minutes is a crash loop and the model stays down until an operator `ymirctl load` (forced,
   clears the history). A load waits out a pending backoff instead of racing it.
@@ -3429,6 +3431,37 @@ sizing (fit fixes in 0.3.0 and 0.3.1), MLX mock end-to-end tests, outside MCP se
     `interval = "6h"`, `feed`, `variant = "auto"`, `restart = true`; nothing happens without a pinned root.
     `ymirctl update check` does one check by hand. The restart doesn't wait for idle: requests in flight see the node
     go and resume elsewhere, as at any restart.
+  - Restart policy and pool updates (0.25.0, `ymir_core::{autoupdate, lifecycle, update_net, taur}`): the restart now
+    drains first. `[update] restart = "auto" | "manual"` (old `true`/`false` still read), `grace` (default `2m`, the
+    longest the drain waits for answers under way; new requests are refused so callers go elsewhere), `window`
+    (`HH:MM-HH:MM` local time, may wrap midnight) and `jitter` (default `10m`) apply to background updates only;
+    `update now`, `update pool` and `server restart` skip window and jitter. `ymird`'s run is split into
+    `lifecycle::before_start` (update trial bookkeeping, TAUR rollback), `after_start` (commit a serving trial) and
+    `serve_until_exit` (stop, update restart or requested restart → drain → `Exit::Restart` → exit 75), which the
+    testkit drives in-process with `Daemon::start_with(DaemonOptions { version, exe, managed })`. Units set
+    `RestartForceExitStatus=75`; launchd uses `KeepAlive.SuccessfulExit = false`. `ymirctl service install` starts
+    through `update boot --exec` by default. Package-managed binaries (`/usr` outside `/usr/local`, Nix, Homebrew) get
+    no bundles staged; on Arch, `[update] source = "taur"` asks the TAUR RPC for the newest `ymir-bin`/`ymir-cuda-bin`
+    and pokes a root helper (`update setup-taur`: `ymir-taur-upgrade.path`/`.service`, `/etc/ymir/taur.toml`,
+    `/var/lib/ymir-taur/request`) that installs only release packages whose detached signature `gpgv` accepts under
+    the compiled-in WeirdBrains package key. `/ymir/update/1` (roster devices, optionally `[update] pool_callers`)
+    answers status/check/now/pin over Weirdnet for `ymirctl update pool`, which runs every node in parallel, polls
+    each through its restart and reports updated / up to date / skipped / failed / rolled back (exit 2 unless all
+    are fine). A root is pinned only where none is (`--pin`/`--root`), never replaced. On boot the updater drops staged
+    and good releases not newer than the installed package (a package upgrade under an old staged update).
+  - vLLM sizing and keep-warm (0.25.0, `ymir_core::vllm_reserve`): after `kvfit::plan_launches`, every unwrapped
+    vLLM launch gets `--gpu-memory-utilization` = (weights + KV for context × sequences in the cache dtype + 1 GiB
+    + 5% of weights + 1 GiB CUDA graphs unless `--enforce-eager` + 3 GiB vision encoder for image/video models) /
+    `Budget::pool_bytes`, rounded up to 0.01, capped at 0.95; transcribers and embedders count weights + 1 GiB.
+    `VllmSizing` keeps the operator overrides (`gpu_memory_utilization`, or the flag in `args`, read before Ymir
+    writes its own) and the current `Reservation` per model; `ctxplan::Planner::set_context` sizes again when it
+    changes a vLLM context, and keeps the old context if the new one can't be sized. A model that can't be sized
+    is dropped at start with an error: there is no fallback to vLLM's 0.9. `ModelNode::reservation` feeds
+    `NodeModel::reservation`. vLLM engines start only from requests (the `standin_warm` load skips a vLLM
+    stand-in); `[model] keep_warm` (default `10m`, `off`) becomes `ModelLaunch::idle_ttl` for unwrapped vLLM
+    launches without their own, so the existing `Supervisor::reap_idle` stops them `keep_warm` after the last
+    request ends (`InFlight` guards keep it up meanwhile); `ModelStatus::{keep_warm_secs, unload_in_secs}`
+    (weirdnet-backends 0.4.13) drive the countdown in `ymirctl status`.
 - **Updating `ymirctl` and the engines with `ymird`:** the release directory may hold `ymirctl`, but only `ymird` is started from
   it; the service still calls the installed `ymirctl`.
 - **Self-update on a real machine** was not exercised: the tests run on one box with fake binaries and test keys.

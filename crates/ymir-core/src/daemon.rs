@@ -180,6 +180,12 @@ pub struct Daemon {
     exit: Arc<tokio::sync::Notify>,
     /// This node's part of split-model groups, stopped on shutdown.
     group_workers: Option<Arc<RpcWorkers>>,
+    /// The model role, drained before an update's restart.
+    model_node: Option<Arc<LocalModelNode>>,
+    /// The app role's bridge, which finishes its requests when asked to stop.
+    bridge_task: Option<JoinHandle<()>>,
+    /// Self-update: settings, state, and the restart an update asks for.
+    update: Arc<crate::autoupdate::UpdateControl>,
 }
 
 /// (device, inode) of a file, to tell our socket from a successor's.
@@ -195,6 +201,26 @@ fn file_id(p: &std::path::Path) -> Option<(u64, u64)> {
     }
 }
 
+/// How [`Daemon::start_with`] runs: the version and binary its self-update reports and
+/// compares, and whether a restart into an update is picked up by a service manager.
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    pub version: semver::Version,
+    pub exe: std::path::PathBuf,
+    /// `None`: worked out from the environment ([`crate::autoupdate::UpdateControl::restart_blocker`]).
+    pub managed: Option<bool>,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            version: semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is semver"),
+            exe: std::env::current_exe().unwrap_or_default(),
+            managed: None,
+        }
+    }
+}
+
 impl Daemon {
     /// Starts the enabled roles. Returns once the control socket and the bridge are listening;
     /// models load on first use or on `ymirctl load`.
@@ -206,6 +232,12 @@ impl Daemon {
     /// [`Daemon::start`] with `cfg` read from `config` (`ymird --config`): an upload saved into
     /// this node's config (`/ymir/uploads/1`) edits that file.
     pub async fn start_at(cfg: NodeConfig, paths: Paths, config: std::path::PathBuf) -> Result<Self> {
+        Self::start_with(cfg, paths, config, DaemonOptions::default()).await
+    }
+
+    /// [`Daemon::start_at`] with `opts` (`ymird` passes the defaults; tests that play the
+    /// service manager across an update pass the release's version and binary).
+    pub async fn start_with(cfg: NodeConfig, paths: Paths, config: std::path::PathBuf, opts: DaemonOptions) -> Result<Self> {
         cfg.validate()?;
         paths.ensure_state().with_context(|| format!("creating {}", paths.state().display()))?;
         let name = cfg.name();
@@ -251,6 +283,29 @@ impl Daemon {
             let plans = crate::kvfit::plan_launches(&mut launches, &budget, &cfg.models_dir());
             crate::kvfit::log_plans(&plans);
             let explicit: std::collections::HashSet<String> = plans.iter().filter(|p| p.explicit).map(|p| p.id.clone()).collect();
+            // vLLM reserves only what its model needs at the context planned above (weights, KV
+            // for its context and sequences, runtime and CUDA graphs, a vision encoder), never
+            // vLLM's share of the whole machine; a model that can't be sized is not served.
+            let sizing = Arc::new(crate::vllm_reserve::VllmSizing::new(&launches, &cfg.vllm_overrides(), budget.pool_bytes, &cfg.models_dir()));
+            launches.retain_mut(|l| {
+                if !crate::vllm_reserve::sized_here(l) {
+                    return true;
+                }
+                match sizing.apply(l) {
+                    Ok(r) => {
+                        tracing::info!(model = %l.id, "vLLM reserves {}", r.line());
+                        true
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            model = %l.id,
+                            "not served: its vLLM reservation can't be sized ({e:#}); `ymirctl models pull {}` saves its config.json and weight size, or set gpu_memory_utilization on it",
+                            l.source
+                        );
+                        false
+                    }
+                }
+            });
             model_hw = Some((hw.clone(), budget));
             // Split models (M7): the leader's llama-server is wrapped, and appears when a group is up.
             let key = group::load_or_create_key(&paths.state().join("split.key")).with_context(|| "creating the split-model key")?;
@@ -271,10 +326,11 @@ impl Daemon {
             }
             // At load time, contexts follow what runs beside them (`ctxplan`).
             let probe = Arc::new(crate::ctxplan::SystemProbe::new(&hw, &budget));
-            let planner = Arc::new(crate::ctxplan::Planner::new(sup.clone(), budget, probe, cfg.models_dir(), &explicit));
+            let planner = Arc::new(crate::ctxplan::Planner::new(sup.clone(), budget, probe, cfg.models_dir(), &explicit).with_sizing(sizing.clone()));
             planner_task = Some(planner.spawn_keeper());
             let node = Arc::new(LocalModelNode::new(&name, sup, &launches));
             node.set_planner(planner);
+            node.set_sizing(sizing);
             node.set_revisions(cfg.revisions().into_iter().map(|(id, rev, _)| (id, rev)));
             for (id, origin, license) in cfg.origins() {
                 node.set_origin(&id, origin, license);
@@ -309,6 +365,7 @@ impl Daemon {
         }
         let mut serving: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
         let mut models_service = None;
+        let mut bridge_task = None;
 
         // Weirdnet: the roles reach the user's other devices.
         let network = Network::start(&cfg, &paths).await?;
@@ -318,6 +375,17 @@ impl Daemon {
             n.membership.set_context_sync(true);
             crate::context::ContextStore::new(n.membership.clone())
         });
+        // Updates: this node's state, `ymirctl update now`, and `/ymir/update/1` for `update pool`.
+        let update_ctl =
+            crate::autoupdate::UpdateControl::new_for(paths.clone(), cfg.update.clone(), opts.version.clone(), opts.exe.clone(), opts.managed);
+        let update_service = Arc::new(crate::update_net::UpdateService::new(name.clone(), update_ctl.clone()));
+        if let Some(net) = &network {
+            let svc = crate::update_net::UpdateService::new(name.clone(), update_ctl.clone());
+            match remote::serve_update(&net.node, &net.membership, &cfg.update.pool_callers, svc) {
+                Ok(server) => serving.push(Box::new(server)),
+                Err(e) => tracing::warn!("serving updates on Weirdnet: {e}"),
+            }
+        }
         if let Some(net) = &network {
             tasks.push(net.sync_loop(std::time::Duration::from_secs(cfg.network.sync_secs.max(1)), stop_rx.clone()));
             if let Some((blobs, _)) = &net.blobs {
@@ -468,8 +536,13 @@ impl Daemon {
         // Idle unload.
         let reaper = supervisor.as_ref().map(|sup| sup.spawn_reaper(std::time::Duration::from_secs(2)));
 
-        // Keep the stand-in warm.
-        if let (Some(c), Some(standin), true) = (&coordinator, cfg.standin(), cfg.inference.standin_warm) {
+        // Keep the stand-in warm, unless it is a vLLM model here: vLLM engines start only on a
+        // request for them (they hold their reservation while up), never with the daemon.
+        let standin_is_vllm = cfg.standin().is_some_and(|id| cfg.model.local.iter().any(|m| m.id == id && m.backend.as_deref() == Some("vllm")));
+        if standin_is_vllm && cfg.inference.standin_warm {
+            tracing::info!("stand-in {} is a vLLM model: it starts on its first request, not with ymird", cfg.standin().unwrap_or_default());
+        }
+        if let (Some(c), Some(standin), true, false) = (&coordinator, cfg.standin(), cfg.inference.standin_warm, standin_is_vllm) {
             let c = c.clone();
             tasks.push(tokio::spawn(async move {
                 match c.load(&standin, None, false).await {
@@ -528,7 +601,8 @@ impl Daemon {
             let addr = bridge.local_addr()?;
             bridge_addr = Some(addr);
             let mut rx = stop_rx.clone();
-            tasks.push(tokio::spawn(async move {
+            // Kept apart from `tasks`: an update's drain waits for it to finish its requests.
+            bridge_task = Some(tokio::spawn(async move {
                 let shutdown = async move {
                     let _ = rx.wait_for(|s| *s).await;
                 };
@@ -549,7 +623,7 @@ impl Daemon {
             bridge_port: bridge_addr.map(|a| a.port()),
             main_model,
             coordinator: coordinator.clone(),
-            model_node,
+            model_node: model_node.clone(),
             alerter,
             network: network.as_ref().map(|n| (n.membership.clone(), n.node.clone())),
             models: network.as_ref().map(|n| Arc::new(remote::models_hub(&n.node, &n.membership, &n.hints, &ropts, &name, models_service))),
@@ -559,10 +633,28 @@ impl Daemon {
             context,
             pool: app_pool,
             exit: exit.clone(),
+            update: update_service,
         });
         tasks.push(tokio::spawn(control::serve(listener, handler, stop_rx)));
         tracing::info!(node = %name, roles = ?roles.names(), "ymird started");
-        Ok(Self { name, bridge_addr, coordinator, paths, supervisor, stop, tasks, socket_id, reaper, serving, network, exit, group_workers })
+        Ok(Self {
+            name,
+            bridge_addr,
+            coordinator,
+            paths,
+            supervisor,
+            stop,
+            tasks,
+            socket_id,
+            reaper,
+            serving,
+            network,
+            exit,
+            group_workers,
+            model_node,
+            bridge_task,
+            update: update_ctl,
+        })
     }
 
     /// Resolves when a `shutdown` control request arrives (`ymirctl service stop` on a Windows
@@ -571,13 +663,68 @@ impl Daemon {
         self.exit.notified().await;
     }
 
+    /// This node's self-update ([`crate::autoupdate::UpdateControl`]): `ymird` runs its schedule
+    /// and waits on its restart.
+    pub fn update_control(&self) -> Arc<crate::autoupdate::UpdateControl> {
+        self.update.clone()
+    }
+
+    /// Other model nodes of the pool that are draining (restarting into an update, or drained
+    /// by an operator), as this node's inference role sees them.
+    pub fn others_draining(&self) -> Vec<String> {
+        let me = self.model_node.as_ref().map(|n| n.name().to_string()).unwrap_or_else(|| self.name.clone());
+        self.coordinator
+            .as_ref()
+            .map(|c| c.nodes().into_iter().filter(|n| n.name() != me && n.draining()).map(|n| n.name().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Before an update's restart: with `wait_for_pool` (the background update), first wait while
+    /// another model node of the pool is draining (at most `max_wait`), so nodes don't all go
+    /// down together; then stop taking new requests (the model role drains, which the pool sees,
+    /// and the bridge stops accepting) and let the ones under way finish, at most `grace`. The
+    /// leases this node holds are let go in [`Daemon::shutdown`], which comes next.
+    pub async fn drain_for_update(&mut self, grace: std::time::Duration, wait_for_pool: bool, max_wait: std::time::Duration) {
+        use std::time::Instant;
+        if wait_for_pool {
+            let until = Instant::now() + max_wait;
+            loop {
+                let busy = self.others_draining();
+                if busy.is_empty() {
+                    break;
+                }
+                if Instant::now() >= until {
+                    tracing::warn!(nodes = ?busy, "update: still draining after {}s; restarting anyway", max_wait.as_secs());
+                    break;
+                }
+                tracing::info!(nodes = ?busy, "update: waiting for other nodes to finish their restart first");
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        }
+        let deadline = Instant::now() + grace;
+        tracing::info!("update: draining (at most {}s) before the restart", grace.as_secs());
+        if let Some(n) = &self.model_node {
+            match tokio::time::timeout(grace, n.drain(true)).await {
+                Ok(Ok(())) => tracing::info!("update: the model role is drained"),
+                Ok(Err(e)) => tracing::warn!("update: draining the model role: {e}"),
+                Err(_) => tracing::warn!("update: requests still running after {}s; restarting anyway", grace.as_secs()),
+            }
+        }
+        let _ = self.stop.send(true);
+        if let Some(t) = &self.bridge_task {
+            while !t.is_finished() && Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+
     /// Stops the bridge and control socket, then every engine.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         if let Some(r) = &self.reaper {
             r.abort();
         }
-        for t in self.tasks {
+        for t in self.tasks.into_iter().chain(self.bridge_task) {
             t.abort();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
         }

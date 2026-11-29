@@ -132,11 +132,30 @@ pub struct ModelsHub {
     client: Arc<ModelsClient>,
     uploads: Option<Arc<UploadsClient>>,
     rollouts: Option<Arc<crate::rollouts_net::RolloutsClient>>,
+    updates: Option<Arc<crate::update_net::UpdateClient>>,
 }
 
 impl ModelsHub {
     pub fn new(local: Option<(Target, Arc<ModelsService>)>, directory: Arc<dyn Directory>, client: ModelsClient) -> Self {
-        Self { local, directory, client: Arc::new(client), uploads: None, rollouts: None }
+        Self { local, directory, client: Arc::new(client), uploads: None, rollouts: None, updates: None }
+    }
+
+    /// What asks other nodes about updates ([`crate::update_net`]).
+    pub fn with_updates(mut self, updates: crate::update_net::UpdateClient) -> Self {
+        self.updates = Some(Arc::new(updates));
+        self
+    }
+
+    /// Every active device on the roster, this one included.
+    pub fn devices(&self) -> Vec<Target> {
+        self.directory.devices()
+    }
+
+    /// Sends an update `op` to the device `name` names.
+    pub async fn update(&self, name: &str, op: crate::update_net::Op) -> Result<crate::update_net::Reply, String> {
+        let t = self.resolve(name)?;
+        let client = self.updates.as_ref().ok_or("this ymird can't reach other nodes' updates")?;
+        client.request(&t.peer, &t.label, op).await.map_err(|e| format!("{e:#}"))
     }
 
     /// What records an upload on the node after its files are placed ([`crate::upload_net`]).
@@ -219,7 +238,7 @@ impl ModelsHub {
     }
 
     /// A roster label (any case), a peer id, or a peer id's start (at least 8 characters).
-    fn resolve(&self, name: &str) -> Result<Target, String> {
+    pub fn resolve(&self, name: &str) -> Result<Target, String> {
         resolve(&self.directory.devices(), name)
     }
 

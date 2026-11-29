@@ -182,6 +182,8 @@ pub fn win_command_line(args: &[String]) -> String {
 
 /// The systemd unit: a user unit, or with system scope a system unit running as `run_as`.
 pub fn systemd_unit(spec: &ServiceSpec) -> String {
+    // ymird exits with this after an update's drain; it is restarted whatever `Restart=` says.
+    const RESTART: i32 = crate::autoupdate::RESTART_EXIT_CODE;
     let (user, wanted, hardening) = match spec.scope {
         Scope::User => (String::new(), "default.target", ""),
         Scope::System => {
@@ -204,6 +206,7 @@ Type=simple\n\
 {user}\
 ExecStart={}\n\
 Restart=on-failure\n\
+RestartForceExitStatus={RESTART}\n\
 RestartSec=5\n\
 KillMode=mixed\n\
 TimeoutStopSec=30\n\
@@ -686,6 +689,187 @@ pub fn stop_plan(t: &Target) -> Plan {
     Plan { steps, ..Default::default() }
 }
 
+/// Restarts the service (`ymirctl server restart` when ymird isn't answering; a running one
+/// drains first over its control socket instead).
+pub fn restart_plan(t: &Target) -> Plan {
+    let steps = match (t.os, t.scope) {
+        (Os::Linux, _) => vec![t.systemctl(&["restart", SYSTEMD_UNIT])],
+        // `kickstart -k` restarts a loaded job; a job that isn't loaded is bootstrapped.
+        (Os::Macos, _) => vec![
+            Step::try_run(&["launchctl", "bootstrap", &t.launchd_domain(), &t.file().map(|f| s(&f)).unwrap_or_default()]),
+            Step::run(&["launchctl", "kickstart", "-k", &format!("{}/{LAUNCHD_LABEL}", t.launchd_domain())]),
+        ],
+        (Os::Windows, Scope::User) => {
+            vec![Step::try_run(&["schtasks", "/End", "/TN", TASK_NAME]), Step::run(&["schtasks", "/Run", "/TN", TASK_NAME])]
+        }
+        (Os::Windows, Scope::System) => vec![Step::try_run(&["sc.exe", "stop", WINDOWS_SERVICE]), Step::run(&["sc.exe", "start", WINDOWS_SERVICE])],
+        (Os::FreeBsd, _) => vec![Step::run(&["service", RC_SCRIPT, "restart"])],
+    };
+    Plan { steps, ..Default::default() }
+}
+
+/// Starts the service at boot (system) or login (user) from now on. Doesn't start it now
+/// (except launchd, where enabling is loading it: `launchctl enable` plus `bootstrap`, what
+/// `load -w` did).
+pub fn enable_plan(t: &Target) -> Plan {
+    let steps = match (t.os, t.scope) {
+        (Os::Linux, _) => vec![t.systemctl(&["enable", SYSTEMD_UNIT])],
+        (Os::Macos, _) => vec![
+            Step::run(&["launchctl", "enable", &format!("{}/{LAUNCHD_LABEL}", t.launchd_domain())]),
+            Step::try_run(&["launchctl", "bootstrap", &t.launchd_domain(), &t.file().map(|f| s(&f)).unwrap_or_default()]),
+        ],
+        (Os::Windows, Scope::User) => vec![Step::run(&["schtasks", "/Change", "/TN", TASK_NAME, "/ENABLE"])],
+        (Os::Windows, Scope::System) => vec![Step::run(&["sc.exe", "config", WINDOWS_SERVICE, "start=", "auto"])],
+        (Os::FreeBsd, _) => vec![Step::run(&["sysrc", "ymird_enable=YES"])],
+    };
+    Plan { steps, ..Default::default() }
+}
+
+/// Stops starting the service at boot or login. A running ymird keeps running (on macOS it is
+/// unloaded too: `bootout` plus `launchctl disable`, what `unload -w` did).
+pub fn disable_plan(t: &Target) -> Plan {
+    let steps = match (t.os, t.scope) {
+        (Os::Linux, _) => vec![t.systemctl(&["disable", SYSTEMD_UNIT])],
+        (Os::Macos, _) => vec![
+            Step::try_run(&["launchctl", "bootout", &format!("{}/{LAUNCHD_LABEL}", t.launchd_domain())]),
+            Step::run(&["launchctl", "disable", &format!("{}/{LAUNCHD_LABEL}", t.launchd_domain())]),
+        ],
+        (Os::Windows, Scope::User) => vec![Step::run(&["schtasks", "/Change", "/TN", TASK_NAME, "/DISABLE"])],
+        (Os::Windows, Scope::System) => vec![Step::run(&["sc.exe", "config", WINDOWS_SERVICE, "start=", "demand"])],
+        (Os::FreeBsd, _) => vec![Step::run(&["sysrc", "ymird_enable=NO"])],
+    };
+    Plan { steps, ..Default::default() }
+}
+
+/// Whether the service starts at boot or login: `Some(true)` enabled, `Some(false)` disabled,
+/// `None` when the service manager can't say (not installed, or no service manager here).
+pub fn enabled(t: &Target) -> Option<bool> {
+    if t.custom {
+        return None;
+    }
+    let query = |cmd: &[&str]| Command::new(cmd[0]).args(&cmd[1..]).output().ok();
+    match (t.os, t.scope) {
+        (Os::Linux, _) => {
+            let mut c = vec!["systemctl"];
+            if t.scope == Scope::User {
+                c.push("--user");
+            }
+            c.extend(["is-enabled", SYSTEMD_UNIT]);
+            systemd_enabled(&String::from_utf8_lossy(&query(&c)?.stdout))
+        }
+        (Os::Macos, _) => {
+            if !t.file().is_some_and(|f| f.exists()) {
+                return None;
+            }
+            let o = query(&["launchctl", "print-disabled", &t.launchd_domain()])?;
+            // Not listed: launchd's default for a job in LaunchAgents/LaunchDaemons, enabled.
+            Some(launchd_disabled(&String::from_utf8_lossy(&o.stdout), LAUNCHD_LABEL) != Some(true))
+        }
+        (Os::Windows, Scope::User) => {
+            let o = query(&["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "CSV", "/NH"])?;
+            o.status.success().then(|| !task_state(&String::from_utf8_lossy(&o.stdout)).eq_ignore_ascii_case("disabled"))
+        }
+        (Os::Windows, Scope::System) => {
+            let o = query(&["sc.exe", "qc", WINDOWS_SERVICE])?;
+            o.status.success().then(|| sc_auto_start(&String::from_utf8_lossy(&o.stdout)))
+        }
+        (Os::FreeBsd, _) => {
+            let o = query(&["sysrc", "-n", "ymird_enable"])?;
+            o.status.success().then(|| matches!(String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase().as_str(), "yes" | "true" | "on" | "1"))
+        }
+    }
+}
+
+/// `systemctl is-enabled`: `enabled` (and `enabled-runtime`, `alias`, `static`, `linked`)
+/// start it; `disabled` and `masked` don't; anything else (not found) is unknown.
+pub fn systemd_enabled(out: &str) -> Option<bool> {
+    match out.lines().next().unwrap_or("").trim() {
+        "enabled" | "enabled-runtime" | "alias" | "static" | "indirect" | "generated" => Some(true),
+        "disabled" | "masked" | "masked-runtime" | "linked" | "linked-runtime" => Some(false),
+        _ => None,
+    }
+}
+
+/// `"com.weirdbrains.ymird" => disabled` (or `=> true`) in `launchctl print-disabled`: whether
+/// `label` is disabled; `None` when it isn't listed.
+pub fn launchd_disabled(out: &str, label: &str) -> Option<bool> {
+    out.lines().find_map(|l| {
+        let (k, v) = l.trim().split_once("=>")?;
+        (k.trim().trim_matches('"') == label).then(|| matches!(v.trim().trim_end_matches(',').trim(), "disabled" | "true"))
+    })
+}
+
+/// `START_TYPE : 2 AUTO_START` from `sc.exe qc`.
+pub fn sc_auto_start(out: &str) -> bool {
+    out.lines().map(str::trim).find(|l| l.starts_with("START_TYPE")).is_some_and(|l| l.contains("AUTO_START"))
+}
+
+/// The node directory and account of the installed system service, read from its file (systemd
+/// unit, launchd daemon plist or FreeBSD rc.d script): the first `--home DIR` (or
+/// `YMIR_HOME=DIR`) in it, else the OS's [`system_home`]; the account from `User=`,
+/// `UserName` or `ymird_user`. `None` when no system service file is installed (the Windows
+/// service is found through `sc.exe`, not here).
+pub fn system_service_home() -> Option<(PathBuf, Option<String>)> {
+    let os = Os::current();
+    let t = Target::current(Scope::System, None, &system_home(os)).ok()?;
+    let text = std::fs::read_to_string(t.file()?).ok()?;
+    Some(parse_service_home(&text).unwrap_or_else(|| (system_home(os), parse_service_user(&text))))
+}
+
+/// `--home DIR` / `YMIR_HOME=DIR` and the account from a service file's text.
+pub fn parse_service_home(text: &str) -> Option<(PathBuf, Option<String>)> {
+    let user = parse_service_user(text);
+    // A plist splits arguments into <string> elements (which may hold spaces); a unit or script
+    // uses spaces.
+    let words: Vec<&str> = if text.contains("<string>") {
+        text.split("<string>").skip(1).filter_map(|p| p.split_once("</string>").map(|(w, _)| w)).collect()
+    } else {
+        text.split_whitespace().map(|w| w.trim_matches(|c| c == '"' || c == '\'')).collect()
+    };
+    let mut words = words.into_iter();
+    let mut home = None;
+    while let Some(w) = words.next() {
+        if w == "--home" {
+            home = words.next().map(str::to_string);
+        } else if let Some(h) = w.strip_prefix("--home=").or_else(|| w.split_once("YMIR_HOME=").map(|(_, h)| h)) {
+            home = Some(h.to_string());
+        }
+        if home.is_some() {
+            break;
+        }
+    }
+    home.filter(|h| !h.is_empty()).map(|h| (PathBuf::from(h), user))
+}
+
+fn parse_service_user(text: &str) -> Option<String> {
+    let clean = |v: &str| v.trim().trim_matches('"').to_string();
+    for line in text.lines().map(str::trim) {
+        if let Some(u) = line.strip_prefix("User=") {
+            return Some(clean(u));
+        }
+        if let Some(u) = line.strip_prefix(": ${ymird_user:=").and_then(|u| u.strip_suffix('}')) {
+            return Some(clean(u));
+        }
+    }
+    let i = text.find("<key>UserName</key>")?;
+    let rest = &text[i..];
+    let (a, b) = (rest.find("<string>")? + "<string>".len(), rest.find("</string>")?);
+    (a < b).then(|| clean(&rest[a..b]))
+}
+
+/// Which scope's service is installed: the user one, else the system one; `None` when neither.
+pub fn installed_scope(home: &Path, system_home: &Path) -> Option<Scope> {
+    [(Scope::User, home), (Scope::System, system_home)].into_iter().find_map(|(scope, h)| {
+        let t = Target::current(scope, None, h).ok()?;
+        let installed = match t.file() {
+            Some(f) => f.exists(),
+            // The Windows service has no file: ask the service manager.
+            None => Command::new("sc.exe").args(["query", WINDOWS_SERVICE]).output().is_ok_and(|o| o.status.success()),
+        };
+        installed.then_some(scope)
+    })
+}
+
 /// Stops, disables and removes the service.
 pub fn uninstall_plan(t: &Target) -> Plan {
     let mut p = Plan::default();
@@ -833,6 +1017,13 @@ pub fn status(t: &Target) -> Vec<String> {
     if t.custom {
         return log;
     }
+    if let Some(on) = enabled(t) {
+        let when = if t.scope == Scope::System { "boot" } else { "login" };
+        log.push(format!(
+            "enabled: {}",
+            if on { format!("yes (starts at {when})") } else { format!("no (doesn't start at {when}; `ymirctl server enable`)") }
+        ));
+    }
     let query = |cmd: &[&str]| Command::new(cmd[0]).args(&cmd[1..]).output().ok();
     match (t.os, t.scope) {
         (Os::Linux, _) => {
@@ -960,11 +1151,79 @@ mod tests {
         let u = systemd_unit(&spec());
         assert!(u.contains("ExecStart=/opt/ymir/bin/ymird --home \"/home/u/My Config/ymir\"\n"), "{u}");
         assert!(u.contains("Restart=on-failure") && u.contains("WantedBy=default.target") && !u.contains("User="));
+        // An update's drain exits with 75; systemd restarts it whatever `Restart=` says.
+        assert!(u.contains(&format!("RestartForceExitStatus={}\n", crate::autoupdate::RESTART_EXIT_CODE)), "{u}");
         let mut sys = spec();
         sys.scope = Scope::System;
         sys.run_as = Some("llm".into());
         let u = systemd_unit(&sys);
         assert!(u.contains("User=llm\n") && u.contains("WantedBy=multi-user.target") && u.contains("After=network-online.target"), "{u}");
+    }
+
+    #[test]
+    fn the_system_service_home_is_read_from_its_file() {
+        let unit = "[Service]\nUser=llm\nExecStart=/usr/bin/ymirctl --home /var/lib/llm/ymir update boot --exec --installed /usr/bin/ymird -- --home /var/lib/llm/ymir\n";
+        assert_eq!(parse_service_home(unit), Some((PathBuf::from("/var/lib/llm/ymir"), Some("llm".into()))));
+        let env = "[Service]\nUser=ymir\nEnvironment=YMIR_HOME=/srv/ymir\nExecStart=/usr/bin/ymird\n";
+        assert_eq!(parse_service_home(env), Some((PathBuf::from("/srv/ymir"), Some("ymir".into()))));
+        let plist = "<key>UserName</key><string>ymir</string><key>ProgramArguments</key><array><string>/opt/ymir/ymird</string><string>--home</string><string>/Library/Application Support/Ymir</string></array>";
+        assert_eq!(parse_service_home(plist), Some((PathBuf::from("/Library/Application Support/Ymir"), Some("ymir".into()))));
+        let rc = ": ${ymird_user:=\"ymir\"}\ncommand_args=\"-f /usr/local/bin/ymird --home /var/db/ymir\"\n";
+        assert_eq!(parse_service_home(rc), Some((PathBuf::from("/var/db/ymir"), Some("ymir".into()))));
+        assert_eq!(parse_service_home("[Service]\nExecStart=/usr/bin/ymird\n"), None);
+    }
+
+    #[test]
+    fn server_restart_enable_and_disable_plans() {
+        let lines_of = |p: Plan| lines(&p);
+        let user = target(Os::Linux, Scope::User);
+        assert_eq!(lines_of(restart_plan(&user)), ["systemctl --user restart ymird.service"]);
+        assert_eq!(lines_of(enable_plan(&user)), ["systemctl --user enable ymird.service"]);
+        assert_eq!(lines_of(disable_plan(&user)), ["systemctl --user disable ymird.service"]);
+        let sys = target(Os::Linux, Scope::System);
+        assert_eq!(lines_of(enable_plan(&sys)), ["systemctl enable ymird.service"]);
+        assert_eq!(lines_of(restart_plan(&sys)), ["systemctl restart ymird.service"]);
+
+        let mac = target(Os::Macos, Scope::User);
+        let plist = s(&mac.file().unwrap());
+        let job = format!("gui/501/{LAUNCHD_LABEL}");
+        assert_eq!(lines_of(enable_plan(&mac)), [format!("launchctl enable {job}"), format!("launchctl bootstrap gui/501 {plist}")]);
+        assert!(enable_plan(&mac).steps[1].may_fail, "already loaded is fine");
+        assert_eq!(lines_of(disable_plan(&mac)), [format!("launchctl bootout {job}"), format!("launchctl disable {job}")]);
+        assert_eq!(lines_of(restart_plan(&mac)), [format!("launchctl bootstrap gui/501 {plist}"), format!("launchctl kickstart -k {job}")]);
+        let daemon = target(Os::Macos, Scope::System);
+        assert!(lines_of(enable_plan(&daemon))[0].ends_with(&format!("enable system/{LAUNCHD_LABEL}")));
+
+        let task = target(Os::Windows, Scope::User);
+        assert_eq!(lines_of(enable_plan(&task)), [format!("schtasks /Change /TN {TASK_NAME} /ENABLE")]);
+        assert_eq!(lines_of(disable_plan(&task)), [format!("schtasks /Change /TN {TASK_NAME} /DISABLE")]);
+        assert_eq!(lines_of(restart_plan(&task)), [format!("schtasks /End /TN {TASK_NAME}"), format!("schtasks /Run /TN {TASK_NAME}")]);
+        let svc = target(Os::Windows, Scope::System);
+        assert_eq!(lines_of(enable_plan(&svc)), [format!("sc.exe config {WINDOWS_SERVICE} start= auto")]);
+        assert_eq!(lines_of(disable_plan(&svc)), [format!("sc.exe config {WINDOWS_SERVICE} start= demand")]);
+        let bsd = Target { os: Os::FreeBsd, scope: Scope::System, dir: Some("/usr/local/etc/rc.d".into()), custom: false, uid: 0 };
+        assert_eq!(lines_of(enable_plan(&bsd)), ["sysrc ymird_enable=YES"]);
+        assert_eq!(lines_of(disable_plan(&bsd)), ["sysrc ymird_enable=NO"]);
+        assert_eq!(lines_of(restart_plan(&bsd)), [format!("service {RC_SCRIPT} restart")]);
+        // `--unit-dir` never asks the service manager.
+        assert_eq!(enabled(&Target { custom: true, ..user }), None);
+    }
+
+    #[test]
+    fn enabled_states_are_read() {
+        assert_eq!(systemd_enabled("enabled\n"), Some(true));
+        assert_eq!(systemd_enabled("static\n"), Some(true));
+        assert_eq!(systemd_enabled("disabled\n"), Some(false));
+        assert_eq!(systemd_enabled("masked\n"), Some(false));
+        assert_eq!(systemd_enabled(""), None);
+        assert_eq!(systemd_enabled("not-found\n"), None);
+        let out = "disabled services = {\n\t\"com.apple.ftpd\" => disabled\n\t\"com.weirdbrains.ymird\" => enabled\n}\n";
+        assert_eq!(launchd_disabled(out, LAUNCHD_LABEL), Some(false));
+        assert_eq!(launchd_disabled(&out.replace("=> enabled", "=> disabled"), LAUNCHD_LABEL), Some(true));
+        assert_eq!(launchd_disabled("\"com.weirdbrains.ymird\" => true", LAUNCHD_LABEL), Some(true));
+        assert_eq!(launchd_disabled("disabled services = {\n}\n", LAUNCHD_LABEL), None);
+        assert!(sc_auto_start("SERVICE_NAME: ymird\n        START_TYPE         : 2   AUTO_START\n"));
+        assert!(!sc_auto_start("        START_TYPE         : 3   DEMAND_START\n"));
     }
 
     #[test]

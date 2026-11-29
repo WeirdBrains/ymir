@@ -45,7 +45,8 @@ const DEFAULT_FEED: &str = "github:WeirdBrains/ymir";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSection {
     /// Check the feed and take new releases without being asked. Needs a pinned update root
-    /// (`ymirctl update trust`); without one nothing is checked.
+    /// (`ymirctl update trust`) in the bundle mode, or the TAUR helper (`ymirctl update
+    /// setup-taur`) in the TAUR mode; without one nothing is checked.
     #[serde(default = "yes")]
     pub auto: bool,
     /// The release channel; only `stable` is published.
@@ -60,9 +61,70 @@ pub struct UpdateSection {
     /// Which build to take: `auto` (the one running now), `plain` or `cuda`.
     #[serde(default = "auto")]
     pub variant: String,
-    /// Restart into a staged update (under a service manager). Off: stage only.
-    #[serde(default = "yes")]
-    pub restart: bool,
+    /// `auto`: once an update is in place, drain and restart into it (under a service manager).
+    /// `manual`: stage only; it runs at the next start. (`true`/`false` mean the same.)
+    #[serde(default)]
+    pub restart: RestartMode,
+    /// Where updates come from: `bundle` (signed update bundles from `feed`, run on trial with
+    /// rollback; the default) or `taur` (an Arch install from the `ymir-bin`/`ymir-cuda-bin`
+    /// packages, upgraded by the root-side helper `ymirctl update setup-taur` installs).
+    #[serde(default = "bundle")]
+    pub source: String,
+    /// The TAUR server the `taur` source asks for new versions.
+    #[serde(default = "default_taur")]
+    pub taur: String,
+    /// Only restart inside this daily window of local time, such as `02:00-05:00` (it may wrap
+    /// midnight, `23:00-01:00`). Unset: any time. `ymirctl update check` ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// The longest a restart waits for requests under way (the drain), such as `2m`.
+    #[serde(default = "two_minutes")]
+    pub grace: String,
+    /// The most a scheduled restart waits at random first, so nodes that took a release
+    /// together don't restart together (`0s` turns it off). `ymirctl update check` skips it.
+    #[serde(default = "ten_minutes")]
+    pub jitter: String,
+    /// Who may update this node over Weirdnet (`ymirctl update pool`): peer ids of the owner's
+    /// linked devices. Empty (the default): any of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_callers: Vec<String>,
+}
+
+/// `[update] restart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RestartMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+impl Serialize for RestartMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            RestartMode::Auto => "auto",
+            RestartMode::Manual => "manual",
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for RestartMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(RestartMode::Auto),
+            Raw::Bool(false) => Ok(RestartMode::Manual),
+            Raw::Str(s) => match s.as_str() {
+                "auto" => Ok(RestartMode::Auto),
+                "manual" => Ok(RestartMode::Manual),
+                other => Err(serde::de::Error::custom(format!("[update] restart {other:?}: auto or manual"))),
+            },
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -80,11 +142,43 @@ fn default_feed() -> String {
 fn auto() -> String {
     "auto".into()
 }
+fn bundle() -> String {
+    "bundle".into()
+}
+fn default_taur() -> String {
+    crate::taur::DEFAULT_SERVER.into()
+}
+fn two_minutes() -> String {
+    "2m".into()
+}
+fn ten_minutes() -> String {
+    "10m".into()
+}
 
 impl Default for UpdateSection {
     fn default() -> Self {
-        Self { auto: true, channel: stable(), interval: six_hours(), feed: default_feed(), variant: auto(), restart: true }
+        Self {
+            auto: true,
+            channel: stable(),
+            interval: six_hours(),
+            feed: default_feed(),
+            variant: auto(),
+            restart: RestartMode::Auto,
+            source: bundle(),
+            taur: default_taur(),
+            window: None,
+            grace: two_minutes(),
+            jitter: ten_minutes(),
+            pool_callers: Vec::new(),
+        }
     }
+}
+
+/// `[update] source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Bundle,
+    Taur,
 }
 
 impl UpdateSection {
@@ -102,6 +196,11 @@ impl UpdateSection {
         if !matches!(self.variant.as_str(), "auto" | "plain" | "cuda") {
             bail!("[update] variant {:?}: auto, plain or cuda", self.variant);
         }
+        self.source()?;
+        crate::taur::check_server(&self.taur)?;
+        self.window()?;
+        self.grace()?;
+        self.jitter()?;
         Ok(())
     }
 
@@ -112,6 +211,81 @@ impl UpdateSection {
         }
         Ok(d)
     }
+
+    pub fn source(&self) -> Result<SourceKind> {
+        match self.source.as_str() {
+            "bundle" => Ok(SourceKind::Bundle),
+            "taur" => Ok(SourceKind::Taur),
+            s => bail!("[update] source {s:?}: bundle or taur"),
+        }
+    }
+
+    pub fn window(&self) -> Result<Option<Window>> {
+        self.window.as_deref().map(|w| Window::parse(w).with_context(|| format!("[update] window {w:?}"))).transpose()
+    }
+
+    pub fn grace(&self) -> Result<Duration> {
+        let d = parse_duration(&self.grace).with_context(|| format!("[update] grace {:?}", self.grace))?;
+        if d > Duration::from_secs(3600) {
+            bail!("[update] grace {:?} is over 1h", self.grace);
+        }
+        Ok(d)
+    }
+
+    pub fn jitter(&self) -> Result<Duration> {
+        let d = parse_duration(&self.jitter).with_context(|| format!("[update] jitter {:?}", self.jitter))?;
+        if d > Duration::from_secs(6 * 3600) {
+            bail!("[update] jitter {:?} is over 6h", self.jitter);
+        }
+        Ok(d)
+    }
+}
+
+/// A daily window of local time, `HH:MM-HH:MM` (it may wrap midnight).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// Minutes after midnight.
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Window {
+    pub fn parse(s: &str) -> Result<Self> {
+        let (a, b) = s.split_once('-').ok_or_else(|| anyhow!("HH:MM-HH:MM"))?;
+        let hm = |x: &str| -> Result<u32> {
+            let (h, m) = x.trim().split_once(':').ok_or_else(|| anyhow!("HH:MM-HH:MM"))?;
+            let (h, m): (u32, u32) = (h.parse()?, m.parse()?);
+            if h > 23 || m > 59 {
+                bail!("{x:?} is not a time of day");
+            }
+            Ok(h * 60 + m)
+        };
+        let w = Window { start: hm(a)?, end: hm(b)? };
+        if w.start == w.end {
+            bail!("the window is empty");
+        }
+        Ok(w)
+    }
+
+    /// Whether `minute` (after midnight) is inside.
+    pub fn contains(&self, minute: u32) -> bool {
+        if self.start < self.end { minute >= self.start && minute < self.end } else { minute >= self.start || minute < self.end }
+    }
+
+    /// How long from `minute` until the window opens (zero when inside).
+    pub fn until_open(&self, minute: u32) -> Duration {
+        if self.contains(minute) {
+            return Duration::ZERO;
+        }
+        Duration::from_secs(u64::from((self.start + 24 * 60 - minute) % (24 * 60)) * 60)
+    }
+}
+
+/// Minutes after local midnight now.
+fn local_minute() -> u32 {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    now.hour() * 60 + now.minute()
 }
 
 /// `90s`, `30m`, `6h`, `1d`, or plain seconds.
@@ -222,10 +396,15 @@ pub enum Outcome {
     Skipped(String),
     /// A new release is staged for the next start.
     Staged { update_id: String, version: Version },
+    /// A newer package was installed (the `taur` source); the next start runs it.
+    Installed { version: String },
 }
 
 /// Reads the feed, and stages a newer release's bundle for this machine.
 pub async fn check_once(paths: &Paths, cfg: &UpdateSection, running: &Version, exe: &Path, http: &reqwest::Client) -> Result<Outcome> {
+    if let Some(pm) = package_manager(exe) {
+        return Ok(Outcome::Skipped(package_note(&pm, exe)));
+    }
     {
         let u = Updater::open(paths, Timestamp::now())?;
         let s = u.status();
@@ -403,14 +582,327 @@ pub fn describe(o: &Result<Outcome>) -> String {
         Ok(Outcome::UpToDate { latest }) => format!("up to date (latest {latest})"),
         Ok(Outcome::Skipped(why)) => format!("skipped: {why}"),
         Ok(Outcome::Staged { update_id, version }) => format!("staged {update_id} ({version})"),
+        Ok(Outcome::Installed { version }) => format!("installed package {version}"),
         Err(e) => format!("failed: {e:#}"),
     }
 }
 
+/// Which package manager installed `exe`, if any: a binary under `/usr` (not `/usr/local`),
+/// the Nix store or a Homebrew cellar. The bundle source stages nothing for those (the package
+/// manager owns the files); the `taur` source covers Arch's `ymir-bin` and `ymir-cuda-bin`.
+pub fn package_manager(exe: &Path) -> Option<String> {
+    if std::env::var_os("YMIR_UPDATE_NOT_PACKAGED").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let s = exe.to_string_lossy();
+    if s.starts_with("/nix/store/") {
+        return Some("Nix".into());
+    }
+    if s.contains("/Cellar/") || s.starts_with("/opt/homebrew/") {
+        return Some("Homebrew".into());
+    }
+    if cfg!(unix) && s.starts_with("/usr/") && !s.starts_with("/usr/local/") {
+        let pm = if Path::new("/var/lib/pacman/local").is_dir() {
+            "pacman"
+        } else if Path::new("/var/lib/dpkg/status").is_file() {
+            "dpkg"
+        } else if Path::new("/var/lib/rpm").is_dir() || Path::new("/usr/lib/sysimage/rpm").is_dir() {
+            "rpm"
+        } else {
+            "the system's package manager"
+        };
+        return Some(pm.into());
+    }
+    None
+}
+
+/// What the bundle source says about a package-managed install.
+pub fn package_note(pm: &str, exe: &Path) -> String {
+    let taur =
+        if pm == "pacman" { "; or set [update] source = \"taur\" (`sudo ymirctl update setup-taur`) to take ymir-bin updates from TAUR" } else { "" };
+    format!("{} is installed by {pm}, so signed bundles are not staged here (the package manager owns it); update it with {pm}{taur}", exe.display())
+}
+
+/// What `ymirctl update check` reports: the running version against the newest available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Available {
+    /// `bundle` or `taur`.
+    pub source: String,
+    pub running: String,
+    /// The newest the source offers (`None` when it couldn't be read).
+    pub latest: Option<String>,
+    /// Whether `ymirctl update now` would take something.
+    pub available: bool,
+    /// Why not, or anything else worth knowing (a package-managed install, a rolled-back release).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Reads the source and compares, without staging or installing anything.
+pub async fn check_available(paths: &Paths, cfg: &UpdateSection, running: &Version, exe: &Path, http: &reqwest::Client) -> Result<Available> {
+    match cfg.source()? {
+        SourceKind::Taur => {
+            let (pkg, installed) = crate::taur::installed()?;
+            let latest = crate::taur::latest(http, &cfg.taur, &pkg).await?;
+            let note = (!crate::taur::helper_installed(&crate::taur::helper_dir()))
+                .then(|| "the TAUR helper is not set up (`sudo ymirctl update setup-taur`)".to_string());
+            Ok(Available {
+                source: "taur".into(),
+                running: format!("{pkg} {installed}"),
+                available: latest > installed,
+                latest: Some(latest.to_string()),
+                note,
+            })
+        }
+        SourceKind::Bundle => {
+            let url = Feed::parse(&cfg.feed)?.latest_url();
+            let resp = http.get(&url).header("Accept", "application/vnd.github+json").send().await.with_context(|| format!("asking {url}"))?;
+            if !resp.status().is_success() {
+                bail!("{url}: the feed answered {}", resp.status());
+            }
+            let rel: FeedRelease = resp.json().await.with_context(|| format!("{url}: not a release JSON"))?;
+            let latest = Version::parse(rel.tag_name.trim_start_matches('v')).with_context(|| format!("release tag {:?}", rel.tag_name))?;
+            let mut a = Available {
+                source: "bundle".into(),
+                running: running.to_string(),
+                latest: Some(latest.to_string()),
+                available: latest > *running,
+                note: None,
+            };
+            if !a.available {
+                return Ok(a);
+            }
+            let u = Updater::open(paths, Timestamp::now())?;
+            let id = update_publish::update_id(update_publish::seq_for(&latest)?);
+            let st = u.status();
+            let cuda = match cfg.variant.as_str() {
+                "cuda" => true,
+                "plain" => false,
+                _ => running_cuda(exe),
+            };
+            let note = if let Some(pm) = package_manager(exe) {
+                Some(package_note(&pm, exe))
+            } else if !st.trusted {
+                Some("no update root is pinned (`ymirctl update trust`)".into())
+            } else if st.bad.contains(&id) {
+                Some(format!("{latest} was rolled back here before"))
+            } else if let HealthState::Staged { update_id } | HealthState::Trial { update_id, .. } = &st.health {
+                Some(format!("{update_id} is already staged or on trial"))
+            } else if asset_name(cuda, &latest).is_none_or(|n| !rel.assets.iter().any(|x| x.name == n)) {
+                Some(format!("{} has no bundle for this machine", rel.tag_name))
+            } else {
+                None
+            };
+            if let Some(n) = note {
+                a.available = false;
+                a.note = Some(n);
+            }
+            Ok(a)
+        }
+    }
+}
+
+/// The `taur` source: ask the root-side helper to install the newer package, and wait for it.
+/// The new package goes on trial (`updates/taur-trial.json`): see [`crate::taur::Trial`].
+pub async fn taur_update(paths: &Paths, cfg: &UpdateSection, running: &Version, http: &reqwest::Client) -> Result<Outcome> {
+    let (pkg, installed) = crate::taur::installed()?;
+    let dir = crate::taur::helper_dir();
+    // The package may be newer than this process already (installed by hand): restart into it.
+    if installed.pkgver > *running {
+        return Ok(Outcome::Installed { version: format!("{pkg} {installed}") });
+    }
+    let latest = crate::taur::latest(http, &cfg.taur, &pkg).await?;
+    if latest <= installed {
+        return Ok(Outcome::UpToDate { latest: latest.pkgver });
+    }
+    if crate::taur::bad(paths).contains(&latest.to_string()) {
+        return Ok(Outcome::Skipped(format!("{pkg} {latest} was rolled back here before")));
+    }
+    if !crate::taur::helper_installed(&dir) {
+        return Ok(Outcome::Skipped(format!("{pkg} {latest} is on TAUR, but the TAUR helper is not set up (`sudo ymirctl update setup-taur`)")));
+    }
+    let s = crate::taur::request_helper(&dir, false, Duration::from_secs(30 * 60)).await?;
+    if !s.ok {
+        bail!("the TAUR helper: {}", s.result);
+    }
+    let (pkg, now) = crate::taur::installed()?;
+    if now.pkgver > *running {
+        crate::taur::write_trial(paths, &crate::taur::Trial { previous: installed.to_string(), target: now.to_string(), boots: 0 })?;
+        Ok(Outcome::Installed { version: format!("{pkg} {now}") })
+    } else {
+        Ok(Outcome::Skipped(s.result))
+    }
+}
+
+/// The running daemon's update state: the settings, and the restart it asks for once an update
+/// is in place (`ymird` waits on [`UpdateControl::restart_requested`], drains and exits with
+/// [`RESTART_EXIT_CODE`]).
+pub struct UpdateControl {
+    pub paths: Paths,
+    pub cfg: UpdateSection,
+    pub running: Version,
+    pub exe: PathBuf,
+    restart: tokio::sync::Notify,
+    restarting: std::sync::atomic::AtomicBool,
+    scheduled: std::sync::atomic::AtomicBool,
+    busy: tokio::sync::Mutex<()>,
+    http: Option<reqwest::Client>,
+    /// Whether something starts this daemon again after it exits for an update: `None` works
+    /// it out ([`under_service_manager`], [`booted_by_updater`]); tests that play the service
+    /// manager say so.
+    managed: Option<bool>,
+}
+
+impl UpdateControl {
+    pub fn new(paths: Paths, cfg: UpdateSection, running: Version) -> Arc<Self> {
+        Self::new_for(paths, cfg, running, std::env::current_exe().unwrap_or_default(), None)
+    }
+
+    /// [`Self::new`] for the binary `exe`, with `managed` saying whether a restart is picked up
+    /// (`None`: work it out from the environment).
+    pub fn new_for(paths: Paths, cfg: UpdateSection, running: Version, exe: PathBuf, managed: Option<bool>) -> Arc<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("ymird/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(120))
+            .build()
+            .ok();
+        Arc::new(Self {
+            paths,
+            cfg,
+            running,
+            exe,
+            restart: tokio::sync::Notify::new(),
+            restarting: std::sync::atomic::AtomicBool::new(false),
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+            busy: tokio::sync::Mutex::new(()),
+            http,
+            managed,
+        })
+    }
+
+    fn http(&self) -> Result<&reqwest::Client> {
+        self.http.as_ref().ok_or_else(|| anyhow!("no HTTP client"))
+    }
+
+    /// Why nothing would start this daemon again after it exits, if nothing would (it isn't
+    /// under a service manager).
+    pub fn service_blocker(&self) -> Option<String> {
+        match self.managed {
+            Some(true) => None,
+            Some(false) => Some("nothing starts ymird again after it exits".into()),
+            None if under_service_manager() => None,
+            None => Some("ymird is not running under a service manager (`ymirctl service install`), so nothing would start it again".into()),
+        }
+    }
+
+    /// Why this daemon can't restart itself into an update, if it can't.
+    pub fn restart_blocker(&self) -> Option<String> {
+        if let Some(m) = self.managed {
+            return (!m).then(|| "nothing starts ymird again after it exits".to_string());
+        }
+        if !under_service_manager() {
+            return Some("ymird is not running under a service manager (`ymirctl service install`), so nothing would start it again".into());
+        }
+        match self.cfg.source() {
+            Ok(SourceKind::Taur) => None,
+            _ if booted_by_updater(&self.paths, &self.exe) => None,
+            _ => Some("ymird was not started through `ymirctl update boot --exec` (reinstall the service with `ymirctl service install`)".into()),
+        }
+    }
+
+    /// One update: stage a bundle or have the TAUR helper install the package.
+    pub async fn update_once(&self) -> Result<Outcome> {
+        let _one = self.busy.lock().await;
+        let http = self.http()?;
+        let o = match self.cfg.source()? {
+            SourceKind::Bundle => check_once(&self.paths, &self.cfg, &self.running, &self.exe, http).await,
+            SourceKind::Taur => taur_update(&self.paths, &self.cfg, &self.running, http).await,
+        };
+        record(&self.paths, &describe(&o));
+        o
+    }
+
+    pub async fn available(&self) -> Result<Available> {
+        check_available(&self.paths, &self.cfg, &self.running, &self.exe, self.http()?).await
+    }
+
+    /// Ask `ymird` to drain and restart now (once). `scheduled`: the background update, which
+    /// first waits while another node of the pool is draining (so model nodes that took a
+    /// release together don't all go down together); an operator's `update now` or `update pool`
+    /// doesn't wait.
+    pub fn request_restart(&self, scheduled: bool) {
+        if !self.restarting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.scheduled.store(scheduled, std::sync::atomic::Ordering::SeqCst);
+            self.restart.notify_one();
+        }
+    }
+
+    /// Whether the restart asked for is the background one (see [`Self::request_restart`]).
+    pub fn scheduled(&self) -> bool {
+        self.scheduled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn restart_pending(&self) -> bool {
+        self.restarting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub async fn restart_requested(&self) {
+        self.restart.notified().await;
+    }
+
+    /// `ymirctl update now` (and `update pool`): update, then (with `restart`) restart right
+    /// away; no jitter, no window and no waiting on other nodes.
+    pub async fn update_now(&self, restart: bool) -> Result<NowResult> {
+        let o = self.update_once().await?;
+        let line = describe(&Ok(o.clone()));
+        let target = match &o {
+            Outcome::Staged { version, .. } => Some(version.to_string()),
+            Outcome::Installed { version } => {
+                version.split_whitespace().last().and_then(|v| crate::taur::ArchVersion::parse(v).ok()).map(|v| v.pkgver.to_string())
+            }
+            _ => None,
+        };
+        if target.is_none() {
+            return Ok(NowResult { line, target, restarting: false });
+        }
+        if !restart {
+            return Ok(NowResult { line: format!("{line}; it runs at the next start"), target, restarting: false });
+        }
+        Ok(match self.restart_blocker() {
+            None => {
+                self.request_restart(false);
+                NowResult { line: format!("{line}; draining and restarting into it"), target, restarting: true }
+            }
+            Some(why) => NowResult { line: format!("{line}; not restarting: {why}. It runs at the next start"), target, restarting: false },
+        })
+    }
+}
+
+/// What [`UpdateControl::update_now`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowResult {
+    pub line: String,
+    /// The version staged or installed.
+    pub target: Option<String>,
+    pub restarting: bool,
+}
+
+/// A random wait in `[0, max)`.
+pub fn jitter(max: Duration) -> Duration {
+    let mut b = [0u8; 8];
+    if max.is_zero() || getrandom::fill(&mut b).is_err() {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(u64::from_le_bytes(b) % (max.as_millis().max(1) as u64))
+}
+
 /// The schedule: the first check a few minutes after the start, then every `interval`. When an
-/// update is staged and the daemon can be restarted into it, `restart` is notified and the
-/// loop ends.
-pub async fn run(paths: Paths, cfg: UpdateSection, running: Version, restart: Arc<tokio::sync::Notify>) {
+/// update is in place and the daemon can restart into it (`restart = "auto"`), it waits for the
+/// window and a random jitter, then asks for the restart and the loop ends.
+pub async fn run(ctl: Arc<UpdateControl>) {
+    let cfg = ctl.cfg.clone();
     let interval = match cfg.validate().and_then(|_| cfg.interval()) {
         Ok(d) => d,
         Err(e) => {
@@ -418,37 +910,52 @@ pub async fn run(paths: Paths, cfg: UpdateSection, running: Version, restart: Ar
             return;
         }
     };
-    let exe = std::env::current_exe().unwrap_or_default();
-    let can_restart = cfg.restart && under_service_manager() && booted_by_updater(&paths, &exe);
-    let http = match reqwest::Client::builder()
-        .user_agent(concat!("ymird/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(120))
-        .build()
+    let blocker = ctl.restart_blocker();
+    let can_restart = cfg.restart == RestartMode::Auto && blocker.is_none();
+    if cfg.source().ok() == Some(SourceKind::Bundle)
+        && let Some(pm) = package_manager(&ctl.exe)
     {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("self-update off: no HTTP client: {e}");
+        tracing::info!("self-update: {}", package_note(&pm, &ctl.exe));
+    }
+    // Spread the first check so a pool restarted together doesn't ask at once.
+    let spread = jitter(Duration::from_secs(180));
+    tracing::info!(source = %cfg.source, every = %cfg.interval, restart = can_restart, "self-update on");
+    tokio::time::sleep(Duration::from_secs(120) + spread).await;
+    loop {
+        if ctl.restart_pending() {
             return;
         }
-    };
-    // Spread the first check so a pool restarted together doesn't ask at once.
-    let spread = u64::from(std::process::id()) % 180;
-    tracing::info!(feed = %cfg.feed, every = %cfg.interval, restart = can_restart, "self-update on");
-    tokio::time::sleep(Duration::from_secs(120 + spread)).await;
-    loop {
-        let o = check_once(&paths, &cfg, &running, &exe, &http).await;
-        record(&paths, &describe(&o));
-        match o {
+        match ctl.update_once().await {
             Ok(Outcome::UpToDate { latest }) => tracing::debug!(%latest, "self-update: up to date"),
             Ok(Outcome::Skipped(why)) => tracing::info!("self-update: {why}"),
-            Ok(Outcome::Staged { update_id, version }) => {
-                if can_restart {
-                    tracing::info!(update = %update_id, %version, "self-update: staged; restarting into it (rolls back if it doesn't come up)");
-                    restart.notify_one();
-                    return;
+            Ok(o @ (Outcome::Staged { .. } | Outcome::Installed { .. })) => {
+                let what = describe(&Ok(o));
+                if !can_restart {
+                    let why = if cfg.restart == RestartMode::Manual {
+                        "[update] restart = \"manual\"".to_string()
+                    } else {
+                        blocker.clone().unwrap_or_default()
+                    };
+                    tracing::info!("self-update: {what}; it runs at the next start of the service ({why})");
+                    tokio::time::sleep(interval).await;
+                    continue;
                 }
-                tracing::info!(update = %update_id, %version, "self-update: staged; it runs at the next start of the service");
+                if let Ok(Some(w)) = cfg.window() {
+                    let wait = w.until_open(local_minute());
+                    if !wait.is_zero() {
+                        tracing::info!(
+                            "self-update: {what}; restarting when the window {} opens (in {}m)",
+                            cfg.window.as_deref().unwrap_or(""),
+                            wait.as_secs() / 60
+                        );
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+                let j = jitter(cfg.jitter().unwrap_or_default());
+                tracing::info!("self-update: {what}; draining and restarting into it in {}s (rolls back if it doesn't come up)", j.as_secs());
+                tokio::time::sleep(j).await;
+                ctl.request_restart(true);
+                return;
             }
             Err(e) => tracing::warn!("self-update check failed: {e:#}"),
         }
@@ -460,8 +967,11 @@ pub async fn run(paths: Paths, cfg: UpdateSection, running: Version, restart: Ar
 /// the service manager restarts it and `update boot` counts the failed start (and rolls back
 /// after two). `serving` is set once the daemon serves.
 pub fn trial_watchdog(paths: &Paths, timeout: Duration, serving: Arc<std::sync::atomic::AtomicBool>) {
-    let Ok(u) = Updater::open(paths, Timestamp::now()) else { return };
-    let HealthState::Trial { update_id, .. } = u.status().health else { return };
+    let bundle = Updater::open(paths, Timestamp::now()).ok().and_then(|u| match u.status().health {
+        HealthState::Trial { update_id, .. } => Some(update_id),
+        _ => None,
+    });
+    let Some(update_id) = bundle.or_else(|| crate::taur::read_trial(paths).map(|t| format!("package {}", t.target))) else { return };
     std::thread::spawn(move || {
         std::thread::sleep(timeout);
         if !serving.load(std::sync::atomic::Ordering::SeqCst) {
@@ -478,7 +988,7 @@ mod tests {
     #[test]
     fn settings_default_and_validate() {
         let d = UpdateSection::default();
-        assert!(d.auto && d.restart);
+        assert!(d.auto && d.restart == RestartMode::Auto && d.source().unwrap() == SourceKind::Bundle);
         assert_eq!(d.interval().unwrap(), Duration::from_secs(6 * 3600));
         d.validate().unwrap();
         let c: crate::NodeConfig = toml::from_str("").unwrap();
@@ -498,6 +1008,78 @@ mod tests {
         }
         assert_eq!(parse_duration("1d").unwrap(), Duration::from_secs(86_400));
         assert_eq!(parse_duration("90").unwrap(), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn restart_source_window_grace_and_jitter() {
+        let d = UpdateSection::default();
+        assert_eq!((d.grace().unwrap(), d.jitter().unwrap(), d.window().unwrap()), (Duration::from_secs(120), Duration::from_secs(600), None));
+        let parse = |t: &str| toml::from_str::<crate::NodeConfig>(t).map(|c| c.update);
+        assert_eq!(parse("[update]\nrestart = \"manual\"\n").unwrap().restart, RestartMode::Manual);
+        assert_eq!(parse("[update]\nrestart = \"auto\"\n").unwrap().restart, RestartMode::Auto);
+        assert_eq!(parse("[update]\nrestart = false\n").unwrap().restart, RestartMode::Manual);
+        assert_eq!(parse("[update]\nrestart = true\n").unwrap().restart, RestartMode::Auto);
+        let e = parse("[update]\nrestart = \"later\"\n").unwrap_err().to_string();
+        assert!(e.contains("auto or manual"), "{e}");
+        let u = parse("[update]\nsource = \"taur\"\nwindow = \"23:30-01:15\"\ngrace = \"30s\"\njitter = \"0s\"\npool_callers = [\"12D3KooWabc\"]\n")
+            .unwrap();
+        u.validate().unwrap();
+        assert_eq!(u.source().unwrap(), SourceKind::Taur);
+        assert_eq!((u.grace().unwrap(), u.jitter().unwrap()), (Duration::from_secs(30), Duration::ZERO));
+        assert_eq!(u.pool_callers, ["12D3KooWabc"]);
+        // Round trip: the defaults stay out of a written node.toml, the rest survive.
+        let back: UpdateSection = toml::from_str(&toml::to_string(&u).unwrap()).unwrap();
+        assert_eq!(back, u);
+        assert!(!toml::to_string(&d).unwrap().contains("window"));
+
+        // A window that wraps midnight.
+        let w = u.window().unwrap().unwrap();
+        assert_eq!((w.start, w.end), (23 * 60 + 30, 75));
+        assert!(w.contains(23 * 60 + 30) && w.contains(0) && w.contains(74) && !w.contains(75) && !w.contains(12 * 60));
+        assert_eq!(w.until_open(23 * 60 + 45), Duration::ZERO);
+        assert_eq!(w.until_open(23 * 60), Duration::from_secs(30 * 60));
+        assert_eq!(w.until_open(2 * 60), Duration::from_secs((21 * 60 + 30) * 60));
+        let day = Window::parse("02:00-05:00").unwrap();
+        assert!(day.contains(120) && day.contains(299) && !day.contains(300) && !day.contains(119));
+        assert_eq!(day.until_open(6 * 60), Duration::from_secs(20 * 3600));
+        for bad in ["02:00", "2-5", "24:00-01:00", "01:60-02:00", "03:00-03:00", "a:b-c:d"] {
+            assert!(Window::parse(bad).is_err(), "{bad}");
+        }
+
+        for bad in [
+            UpdateSection { source: "apt".into(), ..d.clone() },
+            UpdateSection { taur: "http://pkg.example.com".into(), ..d.clone() },
+            UpdateSection { window: Some("noon".into()), ..d.clone() },
+            UpdateSection { grace: "2h".into(), ..d.clone() },
+            UpdateSection { grace: "a while".into(), ..d.clone() },
+            UpdateSection { jitter: "7h".into(), ..d.clone() },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn jitter_stays_under_its_bound() {
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+        for _ in 0..200 {
+            assert!(jitter(Duration::from_secs(600)) <= Duration::from_secs(600));
+        }
+    }
+
+    #[test]
+    fn package_managed_installs_are_recognized() {
+        assert_eq!(package_manager(Path::new("/nix/store/abc-ymir-0.25.0/bin/ymird")).as_deref(), Some("Nix"));
+        assert_eq!(package_manager(Path::new("/opt/homebrew/Cellar/ymir/0.25.0/bin/ymird")).as_deref(), Some("Homebrew"));
+        assert_eq!(package_manager(Path::new("/usr/local/Cellar/ymir/0.25.0/bin/ymird")).as_deref(), Some("Homebrew"));
+        if cfg!(unix) && std::env::var_os("YMIR_UPDATE_NOT_PACKAGED").is_none() {
+            assert!(package_manager(Path::new("/usr/bin/ymird-not-here")).is_some(), "a binary under /usr belongs to the system");
+        }
+        for own in ["/usr/local/bin/ymird", "/home/u/.local/bin/ymird", "/opt/ymir/bin/ymird"] {
+            assert_eq!(package_manager(Path::new(own)), None, "{own}");
+        }
+        let note = package_note("pacman", Path::new("/usr/bin/ymird"));
+        assert!(note.contains("pacman") && note.contains("setup-taur") && note.contains("source = \"taur\""), "{note}");
+        assert!(!package_note("dpkg", Path::new("/usr/bin/ymird")).contains("taur"));
     }
 
     #[test]

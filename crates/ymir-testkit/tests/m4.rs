@@ -187,6 +187,9 @@ async fn several_model_nodes_on_separate_daemons() -> Result<()> {
     eventually(40, "both model nodes join", async || Ok(ctl(&inf_h.home, &["nodes"]).await?.matches("serving").count() == 2)).await?;
     let nodes = ctl(&inf_h.home, &["nodes"]).await?;
     assert!(nodes.contains(&p1) && nodes.contains(&p2), "{nodes}");
+    // Each by its device name on the roster first, with its peer id.
+    assert!(nodes.lines().any(|l| l.trim_start().starts_with("server-a ") && l.ends_with(&p1)), "{nodes}");
+    assert!(nodes.lines().any(|l| l.trim_start().starts_with("server-b ") && l.ends_with(&p2)), "{nodes}");
     let models = ctl(&app_h.home, &["models"]).await?;
     assert!(models.contains("alpha") && models.contains("beta"), "{models}");
 

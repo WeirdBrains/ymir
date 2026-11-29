@@ -37,6 +37,23 @@ impl Node {
         std::fs::create_dir_all(&models).unwrap();
         std::fs::write(models.join("tts.gguf"), b"GGUF mock").unwrap();
         std::fs::write(models.join("mmproj-tts.gguf"), b"GGUF mock projector").unwrap();
+        // Qwen3-VL-8B-Instruct's image processor settings, as its Hugging Face directory has them.
+        let vl_dir = models.join("qwen3-vl-8b");
+        std::fs::create_dir_all(&vl_dir).unwrap();
+        std::fs::write(
+            vl_dir.join("preprocessor_config.json"),
+            r#"{"size": {"longest_edge": 16777216, "shortest_edge": 65536}, "patch_size": 16, "temporal_patch_size": 2,
+                "merge_size": 2, "processor_class": "Qwen3VLProcessor", "image_processor_type": "Qwen2VLImageProcessorFast"}"#,
+        )
+        .unwrap();
+        // Its text model's shape and 1 MiB of weights, so Ymir sizes its vLLM reservation.
+        std::fs::write(
+            vl_dir.join("config.json"),
+            r#"{"text_config": {"num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "hidden_size": 4096,
+                "max_position_embeddings": 32768, "torch_dtype": "bfloat16"}}"#,
+        )
+        .unwrap();
+        std::fs::write(vl_dir.join("model.safetensors"), vec![0u8; 1 << 20]).unwrap();
         let toml = format!(
             r#"[node]
 name = "speech-node"
@@ -67,7 +84,7 @@ guests = false
 [[model.local]]
 id = "vl"
 backend = "vllm"
-file = "Qwen/Qwen3-VL-8B-Instruct"
+file = "{vl}"
 video = true
 limits = {{ max_images = 8, video_max_seconds = 60, video_max_bytes = 50000000, video_frames_per_minute = 120 }}
 [inference]
@@ -76,7 +93,8 @@ probe_secs = 3600
 [app.bridge]
 port = 0
 "#,
-            models = models.display()
+            models = models.display(),
+            vl = vl_dir.display()
         );
         std::fs::write(home.join("node.toml"), toml).unwrap();
         let paths = Paths::new(&home);
@@ -298,10 +316,17 @@ async fn native_video_is_published_in_the_catalog_and_v1_models() {
     assert!(m.inputs.video);
     assert_eq!((m.limits.video_max_seconds, m.limits.video_max_bytes, m.limits.video_frames_per_minute), (Some(60), Some(50_000_000), Some(120)));
     assert_eq!(m.limits.max_images, Some(8));
+    // A video model takes images too, and its image cost comes from its processor settings
+    // (before it ever loads), so Bragi can size frames (weirdnet-backends 0.4.12).
+    assert!(m.inputs.vision, "{m:?}");
+    assert_eq!((m.limits.image_patch, m.limits.image_tokens), (Some(32), Some(16384)), "{m:?}");
 
     // `ymirctl status` names it.
     let status = ctl(&node.paths.home, &["status"]).await;
     let line = status.lines().find(|l| l.trim_start().starts_with("vl ")).unwrap_or_else(|| panic!("{status}"));
     assert!(line.contains("video") && line.contains("video up to 60 s") && line.contains("120 video frames per minute"), "{line}");
+    // Its vLLM reservation, sized for it with the vision encoder, on the next line.
+    let next = status.lines().skip_while(|l| !l.trim_start().starts_with("vl ")).nth(1).unwrap_or_default();
+    assert!(next.trim_start().starts_with("reserves ") && next.contains("+ vision encoder 3.0 GiB"), "{status}");
     node.daemon.shutdown().await;
 }

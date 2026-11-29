@@ -223,6 +223,9 @@ pub struct Coordinator {
     semantic: Option<crate::semantic::Semantic>,
     /// When each model was last asked for here (M6 cloud-wide swap).
     demand: crate::placement::Demand,
+    /// Devices that announce the model role but couldn't be joined, with why (peer id → reason),
+    /// so `ymirctl nodes` can say so instead of leaving them out silently.
+    unjoined: Mutex<HashMap<String, String>>,
 }
 
 /// Where a request goes.
@@ -287,8 +290,28 @@ impl Coordinator {
             leaving: Mutex::new(HashSet::new()),
             semantic: opts.semantic.clone().map(crate::semantic::Semantic::new),
             demand: crate::placement::Demand::default(),
+            unjoined: Mutex::new(HashMap::new()),
             opts,
         }
+    }
+
+    /// Notes that `peer` announces the model role but couldn't be joined. `true` when that is new
+    /// or the reason changed (worth a log line).
+    pub fn note_unjoined(&self, peer: &str, reason: &str) -> bool {
+        let mut u = self.unjoined.lock().unwrap_or_else(|e| e.into_inner());
+        u.insert(peer.to_string(), reason.to_string()).as_deref() != Some(reason)
+    }
+
+    /// `peer` joined or left the roster: it is no longer "not joined".
+    pub fn clear_unjoined(&self, peer: &str) {
+        self.unjoined.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
+    }
+
+    /// The model nodes that couldn't be joined, with why, by peer id.
+    pub fn unjoined(&self) -> Vec<(String, String)> {
+        let mut v: Vec<_> = self.unjoined.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, r)| (p.clone(), r.clone())).collect();
+        v.sort();
+        v
     }
 
     /// Limits each device to `cap` batch or background requests here at once.

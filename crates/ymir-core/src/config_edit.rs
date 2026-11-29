@@ -38,7 +38,8 @@ pub fn local_model(id: &str, backend: &str, role: &str, file: &str, context: Opt
         file: Some(file.to_string()),
         context: context.map(|c| c.min(u64::from(u32::MAX)) as u32),
         gpu_layers: (llama && accelerated).then_some(99),
-        idle_ttl: Some("1800s".into()),
+        // vLLM models take `[model] keep_warm` (10 minutes unless set).
+        idle_ttl: (backend != "vllm").then(|| "1800s".into()),
         args: if llama { ["-fa", "on", "--jinja"].map(String::from).to_vec() } else { Vec::new() },
         ..Default::default()
     }

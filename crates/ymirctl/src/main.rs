@@ -12,6 +12,9 @@ async fn main() {
         ymirctl::run(cli, &mut std::io::stdout(), &mut input).await
     };
     if let Err(e) = result {
+        if let Some(ymirctl::Exit(code)) = e.downcast_ref::<ymirctl::Exit>() {
+            std::process::exit(*code);
+        }
         eprintln!("ymirctl: {e:#}");
         std::process::exit(1);
     }

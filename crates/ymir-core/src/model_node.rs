@@ -160,6 +160,11 @@ pub trait ModelNode: Send + Sync {
     fn revision(&self, _model: &str) -> Option<String> {
         None
     }
+    /// For a vLLM model here: the memory reserved for it and its breakdown
+    /// ([`crate::vllm_reserve::Reservation::line`]).
+    fn reservation(&self, _model: &str) -> Option<String> {
+        None
+    }
     /// Where `model` here came from (`hub`, `upload`, `train`) and its license, when known; the
     /// pool catalog shows them (U8).
     fn origin(&self, _model: &str) -> Origin {
@@ -231,6 +236,8 @@ pub struct LocalModelNode {
     origins: Mutex<HashMap<String, Origin>>,
     /// Sizes a model's context beside what runs before it loads.
     planner: Mutex<Option<Arc<crate::ctxplan::Planner>>>,
+    /// vLLM reservations.
+    sizing: Mutex<Option<Arc<crate::vllm_reserve::VllmSizing>>>,
 }
 
 /// How long a drain waits for requests under way.
@@ -248,7 +255,13 @@ impl LocalModelNode {
             revisions: Mutex::new(HashMap::new()),
             origins: Mutex::new(HashMap::new()),
             planner: Mutex::new(None),
+            sizing: Mutex::new(None),
         }
+    }
+
+    /// Reports vLLM reservations from `sizing` (see [`ModelNode::reservation`]).
+    pub fn set_sizing(&self, sizing: Arc<crate::vllm_reserve::VllmSizing>) {
+        *self.sizing.lock().unwrap_or_else(|e| e.into_inner()) = Some(sizing);
     }
 
     /// Has loads made room for the model and size its context first ([`crate::ctxplan`]).
@@ -316,6 +329,10 @@ impl ModelNode for LocalModelNode {
 
     fn revision(&self, model: &str) -> Option<String> {
         self.revisions.lock().unwrap_or_else(|e| e.into_inner()).get(model).cloned()
+    }
+
+    fn reservation(&self, model: &str) -> Option<String> {
+        self.sizing.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.reservation(model).map(|r| r.line())
     }
 
     fn origin(&self, model: &str) -> Origin {

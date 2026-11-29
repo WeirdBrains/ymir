@@ -995,7 +995,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5343,9 +5343,9 @@ dependencies = [
 
 [[package]]
 name = "weirdnet-agent"
-version = "0.5.11"
+version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4570b4a0c4e44f89f8dbee73786a762899fe00870aa24b825f0a87701db3a3f"
+checksum = "b92512d3193d433e507b253084b5c1d602f5f3483d041b6c32f6414af1723b13"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5385,9 +5385,9 @@ dependencies = [
 
 [[package]]
 name = "weirdnet-backends"
-version = "0.4.11"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81c71f080e5168fa969af161a9459889cdb5ef16a6f505c0eaa7609e92415564"
+checksum = "a9f210b1213c979f96fb425a0a6114025c0c9ecc1f2859827eccfdc290b7f1d4"
 dependencies = [
  "async-trait",
  "axum",
@@ -5982,6 +5982,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "chrono",
  "dirs",
  "flate2",
  "futures",
@@ -6027,6 +6028,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "flate2",
  "futures",
  "hex",
  "libc",
@@ -6034,6 +6036,7 @@ dependencies = [
  "semver",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",

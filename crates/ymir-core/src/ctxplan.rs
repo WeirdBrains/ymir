@@ -124,6 +124,9 @@ pub struct Ask<'a> {
     pub resolved: &'a Resolved,
     /// Its context was set by the operator (`context =` or a flag in `args`).
     pub explicit: bool,
+    /// For vLLM: the most of the memory pool its context may be planned into (the operator's
+    /// `gpu_memory_utilization`, else [`crate::vllm_reserve::MAX_UTILIZATION`]).
+    pub vllm_cap: f64,
 }
 
 /// What [`decide`] chose.
@@ -170,7 +173,7 @@ pub fn free_beside(ask: &ModelLaunch, residents: &[Resident], gone: &HashSet<Str
 
 /// The context `ask` gets in `free` bytes: (context, cut).
 fn fit(ask: &Ask, budget: &Budget, free: u64) -> (u32, bool) {
-    let room = kvfit::room_for_context(ask.resolved, ask.launch, budget, free);
+    let room = kvfit::room_for_context(ask.resolved, ask.launch, budget, free, ask.vllm_cap);
     kvfit::fit_context(&ask.resolved.shape, room, Run::of(ask.launch))
 }
 
@@ -277,9 +280,21 @@ pub struct Planner {
     starting: Mutex<HashSet<String>>,
     /// One plan at a time, so two loads don't both count the same free memory.
     ops: tokio::sync::Mutex<()>,
+    /// vLLM reservations, sized again when a vLLM model's context changes.
+    sizing: Option<Arc<crate::vllm_reserve::VllmSizing>>,
 }
 
 impl Planner {
+    /// Sizes vLLM reservations again (through `sizing`) whenever a vLLM model's context changes.
+    pub fn with_sizing(mut self, sizing: Arc<crate::vllm_reserve::VllmSizing>) -> Self {
+        self.sizing = Some(sizing);
+        self
+    }
+
+    fn vllm_cap(&self, id: &str) -> f64 {
+        self.sizing.as_ref().map_or(crate::vllm_reserve::MAX_UTILIZATION, |s| s.cap_for(id))
+    }
+
     /// `explicit` are the ids whose context the operator set; every other llama.cpp or vLLM model
     /// is sized here.
     pub fn new(sup: Supervisor, budget: Budget, probe: Arc<dyn MemProbe>, models_dir: PathBuf, explicit: &HashSet<String>) -> Self {
@@ -303,6 +318,7 @@ impl Planner {
             resizing: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashSet::new()),
             ops: tokio::sync::Mutex::new(()),
+            sizing: None,
         }
     }
 
@@ -390,7 +406,7 @@ impl Planner {
         }
         let Some(launch) = self.sup.launches().into_iter().find(|l| l.id == id) else { return };
         let Some((resolved, explicit)) = self.known_of(&launch) else { return };
-        let ask = Ask { launch: &launch, resolved: &resolved, explicit };
+        let ask = Ask { launch: &launch, resolved: &resolved, explicit, vllm_cap: self.vllm_cap(id) };
         let d = decide(&ask, &self.residents(&self.sup.status()), &self.budget, self.probe.free_bytes(), self.grace, true);
         for other in &d.evict {
             tracing::info!(model = %other, for_model = %id, "unloading idle {other} to give {id} its context");
@@ -441,6 +457,15 @@ impl Planner {
         *self.resizing.lock().unwrap_or_else(|e| e.into_inner()).entry(id.clone()).or_default() += 2;
         let mut l = launch.clone();
         l.context = Some(context);
+        if let Some(s) = self.sizing.as_ref().filter(|_| crate::vllm_reserve::sized_here(&l)) {
+            match s.apply(&mut l) {
+                Ok(r) => tracing::info!(model = %l.id, "context {context}: {}", r.line()),
+                Err(e) => {
+                    tracing::warn!(model = %l.id, "keeping context {:?}: at {context} it can't be sized ({e:#})", launch.context);
+                    return;
+                }
+            }
+        }
         match self.sup.remove_model(&id).await {
             Ok(removed) => {
                 if loaded_before_removal(&mut events, &id) {
@@ -516,7 +541,7 @@ impl Planner {
             let held: u64 = fixed.iter().filter(|(g, _)| **g != groups(l)).map(|(_, c)| *c).sum();
             let free = free_beside(l, &residents, &HashSet::new(), &self.budget, measured).saturating_sub(held);
             let sharers = 1 + waiting.iter().filter(|g| **g != groups(l)).count() as u64;
-            let room = kvfit::room_for_context(&resolved, l, &self.budget, free) / sharers;
+            let room = kvfit::room_for_context(&resolved, l, &self.budget, free, self.vllm_cap(&l.id)) / sharers;
             let (context, _) = kvfit::fit_context(&resolved.shape, room, Run::of(l));
             if l.context != Some(context) {
                 tracing::info!(

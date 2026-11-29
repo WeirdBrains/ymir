@@ -206,6 +206,12 @@ pub struct ModelSection {
     /// linked device, an app included; set it to the inference nodes' peer ids so apps must go through them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callers: Vec<String>,
+    /// How long a vLLM model stays loaded after its last request finishes, unless the model sets
+    /// its own `keep_warm` (`idle_ttl`): `10m` (the default), `30s`, `2h`, or `off` to keep them
+    /// loaded. vLLM engines start on the first request for their model, never at daemon start, and
+    /// stop cleanly (freeing their memory) once idle this long with nothing in flight.
+    #[serde(default = "ten_minutes", skip_serializing_if = "is_ten_minutes")]
+    pub keep_warm: String,
     /// Let the owner's linked devices search, pull, upload, list and remove models on this node over
     /// Weirdnet (`ymirctl models --node`, `/weirdnet-backends/models/1`). Pulled models are served in
     /// memory only; an upload is also saved here unless the uploader passes `--no-persist`
@@ -298,6 +304,22 @@ fn is_auto(s: &str) -> bool {
     s == "auto"
 }
 
+fn ten_minutes() -> String {
+    "10m".into()
+}
+
+fn is_ten_minutes(s: &str) -> bool {
+    s == "10m"
+}
+
+/// A keep-warm setting: `None` for `off` (stay loaded), else the duration.
+pub fn keep_warm(s: &str) -> Result<Option<std::time::Duration>> {
+    match s.trim() {
+        "off" | "never" | "none" => Ok(None),
+        t => parse_duration(t).map(Some),
+    }
+}
+
 fn is_managed(s: &str) -> bool {
     s == "managed"
 }
@@ -309,6 +331,7 @@ impl Default for ModelSection {
             reserve: None,
             private_link: None,
             callers: Vec::new(),
+            keep_warm: ten_minutes(),
             remote_manage: true,
             upload: true,
             upload_keep_free: None,
@@ -372,9 +395,16 @@ pub struct LocalModel {
     pub gpu_layers: Option<i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Unload after this long without requests: `600`, `30s`, `10m`, `2h`. Default: stay loaded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Unload after this long without requests (`keep_warm` is the same setting): `600`, `30s`,
+    /// `10m`, `2h`, or `off`. Default: stay loaded, except vLLM models, which take
+    /// `[model] keep_warm` (10 minutes unless set).
+    #[serde(default, alias = "keep_warm", skip_serializing_if = "Option::is_none")]
     pub idle_ttl: Option<String>,
+    /// vLLM only: the share of the GPU's memory vLLM may take (`--gpu-memory-utilization`),
+    /// overriding the size Ymir works out for this model (weights, KV cache for its context and
+    /// sequences, runtime and vision-encoder headroom; see `ymirctl status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_utilization: Option<f64>,
     /// Serve through a stock OpenAI-compatible server already running on loopback (such as
     /// `vllm serve` started by hand) instead of starting an engine: `http://127.0.0.1:8000`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -798,6 +828,7 @@ impl NodeConfig {
                 bail!("[inference] rollout_callers: `{c}` is not a peer id (list the device's peer id, as the pool's device list shows it)");
             }
         }
+        keep_warm(&self.model.keep_warm).context("[model] keep_warm")?;
         for c in &self.model.callers {
             if c.parse::<weirdnet_net::PeerId>().is_err() {
                 bail!(
@@ -870,7 +901,15 @@ impl NodeConfig {
                 bail!("model `{}`: role = \"transcribe\" needs backend llamacpp (with an audio projector) or vllm, not mlx", m.id);
             }
             if let Some(t) = &m.idle_ttl {
-                parse_duration(t).with_context(|| format!("model `{}`: idle_ttl", m.id))?;
+                keep_warm(t).with_context(|| format!("model `{}`: idle_ttl (keep_warm)", m.id))?;
+            }
+            if let Some(u) = m.gpu_memory_utilization {
+                if m.backend.as_deref() != Some("vllm") {
+                    bail!("model `{}`: gpu_memory_utilization is for backend = \"vllm\"", m.id);
+                }
+                if !(u > 0.0 && u <= 1.0) {
+                    bail!("model `{}`: gpu_memory_utilization = {u}; give a share between 0 and 1, such as 0.3", m.id);
+                }
             }
             if let Some(url) = &m.wrap {
                 weirdnet_backends::Wrap { url: url.clone(), api_key: None }.check().map_err(|e| anyhow::anyhow!("model `{}`: {e}", m.id))?;
@@ -1126,6 +1165,11 @@ impl NodeConfig {
 
     /// `(id, revision, quant)` for each `[[model.local]]` that names a revision, and for each of
     /// their `lora` adapters that does (with the base's quant: an adapter runs on it).
+    /// Each vLLM model's `gpu_memory_utilization` override.
+    pub fn vllm_overrides(&self) -> std::collections::HashMap<String, f64> {
+        self.model.local.iter().filter_map(|m| Some((m.id.clone(), m.gpu_memory_utilization?))).collect()
+    }
+
     pub fn revisions(&self) -> Vec<(String, String, Option<String>)> {
         let models = self.model.local.iter().filter_map(|m| Some((m.id.clone(), m.revision.clone()?, m.quant.clone())));
         let adapters = self.model.local.iter().flat_map(|m| m.lora.iter().filter_map(|a| Some((a.id.clone(), a.revision.clone()?, m.quant.clone()))));
@@ -1212,7 +1256,13 @@ impl NodeConfig {
                 {
                     l.extra_args.extend(["--mmproj".to_string(), p.to_string_lossy().into_owned()]);
                 }
-                l.idle_ttl = m.idle_ttl.as_deref().and_then(|t| parse_duration(t).ok());
+                // vLLM engines hold a lot of memory: unless the model says otherwise they stop after
+                // `[model] keep_warm` without requests (the same reaper as `idle_ttl`).
+                l.idle_ttl = match (m.idle_ttl.as_deref(), engine) {
+                    (Some(t), _) => keep_warm(t).ok().flatten(),
+                    (None, EngineKind::Vllm) if m.wrap.is_none() => keep_warm(&self.model.keep_warm).ok().flatten(),
+                    (None, _) => None,
+                };
                 l.wrap = m.wrap.as_ref().map(|url| weirdnet_backends::Wrap {
                     url: url.clone(),
                     api_key: m.wrap_api_key.as_deref().and_then(|src| match weirdnet_alerts::config::resolve_secret(src) {
@@ -1399,6 +1449,35 @@ fn resolve_engine_with(setting: &str, binary: &str, managed_path: &Path, bundled
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vllm_keeps_warm_ten_minutes_unless_set_and_takes_a_reservation_override() {
+        let toml = |model: &str, extra: &str| {
+            format!(
+                "[node]\nname = \"n\"\n[model]\n{model}\n[[model.local]]\nid = \"v\"\nbackend = \"vllm\"\nfile = \"org/v\"\n{extra}\n[[model.local]]\nid = \"g\"\nfile = \"g.gguf\"\n"
+            )
+        };
+        let ttl = |cfg: &NodeConfig, id: &str| cfg.launches().into_iter().find(|l| l.id == id).unwrap().idle_ttl;
+        let cfg: NodeConfig = toml::from_str(&toml("", "")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!((ttl(&cfg, "v"), ttl(&cfg, "g")), (Some(std::time::Duration::from_secs(600)), None), "llama.cpp keeps its own default");
+        let cfg: NodeConfig = toml::from_str(&toml("keep_warm = \"30s\"", "")).unwrap();
+        assert_eq!(ttl(&cfg, "v"), Some(std::time::Duration::from_secs(30)));
+        let cfg: NodeConfig = toml::from_str(&toml("keep_warm = \"off\"", "")).unwrap();
+        assert_eq!(ttl(&cfg, "v"), None);
+        // The model's own (keep_warm or idle_ttl) wins.
+        let cfg: NodeConfig = toml::from_str(&toml("keep_warm = \"30s\"", "keep_warm = \"2h\"")).unwrap();
+        assert_eq!(ttl(&cfg, "v"), Some(std::time::Duration::from_secs(7200)));
+        let cfg: NodeConfig = toml::from_str(&toml("", "gpu_memory_utilization = 0.3")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.vllm_overrides().get("v"), Some(&0.3));
+        for bad in ["gpu_memory_utilization = 1.5", "gpu_memory_utilization = 0.0"] {
+            let cfg: NodeConfig = toml::from_str(&toml("", bad)).unwrap();
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+        let cfg: NodeConfig = toml::from_str(&toml("keep_warm = \"soon\"", "")).unwrap();
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn parses_the_design_example() {

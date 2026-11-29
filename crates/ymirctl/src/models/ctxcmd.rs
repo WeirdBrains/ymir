@@ -222,11 +222,13 @@ fn now_plans(ctx: &Ctx, cfg: &NodeConfig, b: &Budget, plans: &[Plan], live: &Liv
         })
         .collect();
     let mut out = HashMap::new();
+    let overrides = cfg.vllm_overrides();
     for l in &launches {
         let (Some(r), Some(p)) = (resolved.get(&l.id), plans.iter().find(|p| p.id == l.id)) else { continue };
         let mut l = l.clone();
         l.context = if p.explicit { p.context } else { None };
-        let ask = Ask { launch: &l, resolved: r, explicit: p.explicit };
+        let vllm_cap = ymir_core::vllm_reserve::override_of(&l, overrides.get(&l.id).copied()).unwrap_or(ymir_core::vllm_reserve::MAX_UTILIZATION);
+        let ask = Ask { launch: &l, resolved: r, explicit: p.explicit, vllm_cap };
         out.insert(l.id.clone(), ctxplan::preview(&ask, &residents, b, measured));
     }
     out

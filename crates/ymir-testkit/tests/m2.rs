@@ -369,12 +369,15 @@ async fn user_service_unit_in_a_temp_dir() -> Result<()> {
     assert!(out.contains("wrote"), "{out}");
     let unit = std::fs::read_to_string(units.join("ymird.service"))?;
     assert!(
-        unit.contains("ExecStart=/opt/ymir/bin/ymird --home") && unit.contains(&format!("--home {}", std::fs::canonicalize(&home)?.display())),
+        unit.contains("update boot --exec --installed /opt/ymir/bin/ymird -- --home")
+            && unit.contains(&format!("--home {}", std::fs::canonicalize(&home)?.display())),
         "{unit}"
     );
     assert!(ctl(&home, &["service", "status", "--unit-dir", units.to_str().unwrap()]).await?.starts_with("installed"));
     let dry = ctl(&home, &["service", "install", "--dry-run", "--ymird", "/opt/ymir/bin/ymird"]).await?;
-    assert!(dry.contains("would write") && dry.contains("ExecStart=/opt/ymir/bin/ymird"), "{dry}");
+    assert!(dry.contains("would write") && dry.contains("update boot --exec --installed /opt/ymir/bin/ymird"), "{dry}");
+    let direct = ctl(&home, &["service", "install", "--dry-run", "--no-managed-updates", "--ymird", "/opt/ymir/bin/ymird"]).await?;
+    assert!(direct.contains("ExecStart=/opt/ymir/bin/ymird --home") && !direct.contains("update boot"), "{direct}");
     ctl(&home, &["service", "uninstall", "--unit-dir", units.to_str().unwrap()]).await?;
     assert!(!units.join("ymird.service").exists());
     Ok(())
