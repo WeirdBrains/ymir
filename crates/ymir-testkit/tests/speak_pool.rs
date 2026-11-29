@@ -62,7 +62,12 @@ async fn a_speaker_on_a_model_only_node_is_a_speaker_in_the_pool() -> Result<()>
     let (http, url, token) = bridge(&inf, &inf_h);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let r = http.post(format!("{url}/audio/speech")).bearer_auth(&token).json(&json!({"model": "tts", "input": "Hello there.", "voice": "af_heart", "response_format": "wav"})).send().await?;
+        let r = http
+            .post(format!("{url}/audio/speech"))
+            .bearer_auth(&token)
+            .json(&json!({"model": "tts", "input": "Hello there.", "voice": "af_heart", "response_format": "wav"}))
+            .send()
+            .await?;
         let status = r.status();
         let body = r.bytes().await?;
         if status == 200 {
@@ -75,12 +80,17 @@ async fn a_speaker_on_a_model_only_node_is_a_speaker_in_the_pool() -> Result<()>
         if std::time::Instant::now() > deadline {
             let s = control::request(&inf_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
             let o = control::request(&ms_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
-            panic!("no speech: {last}\ninference: {:?}\nmodel node: {:?}", s.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>(), o.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>());
+            panic!(
+                "no speech: {last}\ninference: {:?}\nmodel node: {:?}",
+                s.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>(),
+                o.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>()
+            );
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     // A voice the engine doesn't have is still refused, by the node, naming what it has.
-    let r = http.post(format!("{url}/audio/speech")).bearer_auth(&token).json(&json!({"model": "tts", "input": "Hi.", "voice": "nobody"})).send().await?;
+    let r =
+        http.post(format!("{url}/audio/speech")).bearer_auth(&token).json(&json!({"model": "tts", "input": "Hi.", "voice": "nobody"})).send().await?;
     let (status, body) = (r.status(), r.text().await?);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("nobody") && body.contains("af_heart"), "{body}");
@@ -107,7 +117,9 @@ async fn a_speaker_on_a_model_only_node_is_a_speaker_in_the_pool() -> Result<()>
     // Loaded there: the voices its engine reported reach the inference node's catalog.
     eventually(30, "the model node's voices reach the inference node", async || {
         let s = control::request(&inf_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
-        Ok(s.models.iter().any(|m| m.id == "tts" && m.speech.as_ref().and_then(|p| p.presets.as_ref()).is_some_and(|p| p.iter().any(|v| v == "af_heart"))))
+        Ok(s.models
+            .iter()
+            .any(|m| m.id == "tts" && m.speech.as_ref().and_then(|p| p.presets.as_ref()).is_some_and(|p| p.iter().any(|v| v == "af_heart"))))
     })
     .await?;
 

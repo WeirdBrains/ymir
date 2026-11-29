@@ -109,7 +109,10 @@ async fn taur_rollback(paths: &Paths, t: &ymir_core::taur::Trial) {
     let dir = ymir_core::taur::helper_dir();
     match ymir_core::taur::request_helper(&dir, true, std::time::Duration::from_secs(30 * 60)).await {
         Ok(s) if s.ok => {
-            ymir_core::autoupdate::record(paths, &format!("rolled back package {} to {}: it did not serve after {} starts", t.target, t.previous, t.boots));
+            ymir_core::autoupdate::record(
+                paths,
+                &format!("rolled back package {} to {}: it did not serve after {} starts", t.target, t.previous, t.boots),
+            );
             tracing::info!("{}", s.result);
             std::process::exit(ymir_core::autoupdate::RESTART_EXIT_CODE);
         }

@@ -106,7 +106,10 @@ async fn update_now_drains_restarts_into_a_trial_commits_it_and_rolls_back_a_bro
     assert_eq!(json["latest"], "90.0.0");
     assert_eq!(json["available"], true);
     assert!(matches!(status(&node.paths).health, HealthState::Idle), "check staged nothing");
-    assert!(!ymir_core::update::dir(&node.paths).join("releases").exists() || std::fs::read_dir(ymir_core::update::dir(&node.paths).join("releases"))?.next().is_none());
+    assert!(
+        !ymir_core::update::dir(&node.paths).join("releases").exists()
+            || std::fs::read_dir(ymir_core::update::dir(&node.paths).join("releases"))?.next().is_none()
+    );
 
     // An answer is streaming when `update now` runs: the drain lets it finish whole.
     let q = (0..30).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
@@ -138,7 +141,7 @@ async fn update_now_drains_restarts_into_a_trial_commits_it_and_rolls_back_a_bro
     .await?;
     assert_eq!(node.events().iter().filter(|e| **e == Event::Crashed { update: bad.clone() }).count(), 2, "{:?}", node.events());
     let s = status(&node.paths);
-    assert_eq!(s.bad, [bad.clone()]);
+    assert_eq!(s.bad, std::slice::from_ref(&bad));
     assert_eq!(s.good.as_deref(), Some("com.weirdbrains.ymir-stable-90000000"));
     let out = ctl(&home, &["update", "check"]).await?;
     assert!(out.contains("91.0.0 was rolled back here before"), "{out}");

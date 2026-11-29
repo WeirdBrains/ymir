@@ -75,17 +75,20 @@ pub fn release(dir: &Path, org: &Org, version: &str, broken: bool) -> (String, V
 }
 
 /// A GitHub-style feed on 127.0.0.1: `/latest` names what [`Feed::offer`] last set.
+/// What the feed offers: the version, the asset name and its bytes.
+type Offer = (String, String, Vec<u8>);
+
 #[derive(Clone)]
 pub struct Feed {
     pub url: String,
-    current: Arc<Mutex<Option<(String, String, Vec<u8>)>>>,
+    current: Arc<Mutex<Option<Offer>>>,
 }
 
 impl Feed {
     pub async fn start() -> Self {
         use axum::extract::{Path as P, State};
         use axum::routing::get;
-        type Cur = Arc<Mutex<Option<(String, String, Vec<u8>)>>>;
+        type Cur = Arc<Mutex<Option<Offer>>>;
         let current: Cur = Arc::new(Mutex::new(None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -125,10 +128,17 @@ impl Feed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A daemon started with this version (`trial`: a release on trial).
-    Started { version: String, trial: bool },
+    Started {
+        version: String,
+        trial: bool,
+    },
     /// A release's daemon died before it served.
-    Crashed { update: String },
-    RolledBack { update: String },
+    Crashed {
+        update: String,
+    },
+    RolledBack {
+        update: String,
+    },
     /// Exited for a restart (drained).
     Restarting,
 }

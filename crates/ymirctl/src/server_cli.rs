@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
+use ymir_core::Paths;
 use ymir_core::control::{self, ControlRequest, StatusReport};
 use ymir_core::service::{self, Scope, Target};
-use ymir_core::Paths;
 
 #[derive(clap::Args, Debug, Default, Clone)]
 pub struct ServerArgs {
@@ -73,7 +73,12 @@ pub enum ServerCmd {
 impl ServerCmd {
     fn args(&self) -> &ServerArgs {
         match self {
-            Self::Status { args } | Self::Start { args } | Self::Stop { args } | Self::Restart { args, .. } | Self::Enable { args } | Self::Disable { args } => args,
+            Self::Status { args }
+            | Self::Start { args }
+            | Self::Stop { args }
+            | Self::Restart { args, .. }
+            | Self::Enable { args }
+            | Self::Disable { args } => args,
         }
     }
 }
@@ -142,7 +147,9 @@ pub async fn run(explicit_home: Option<&Path>, paths: Paths, out: &mut dyn Write
             }
         }
         ServerCmd::Start { .. } => {
-            if !args.dry_run && let Some(s) = daemon_status(&paths).await {
+            if !args.dry_run
+                && let Some(s) = daemon_status(&paths).await
+            {
                 writeln!(out, "already running ({})", daemon_line(&s, now_unix()))?;
                 return Ok(());
             }

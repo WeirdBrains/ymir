@@ -352,7 +352,8 @@ impl Daemon {
             crate::context::ContextStore::new(n.membership.clone())
         });
         // Updates: this node's state, `ymirctl update now`, and `/ymir/update/1` for `update pool`.
-        let update_ctl = crate::autoupdate::UpdateControl::new_for(paths.clone(), cfg.update.clone(), opts.version.clone(), opts.exe.clone(), opts.managed);
+        let update_ctl =
+            crate::autoupdate::UpdateControl::new_for(paths.clone(), cfg.update.clone(), opts.version.clone(), opts.exe.clone(), opts.managed);
         let update_service = Arc::new(crate::update_net::UpdateService::new(name.clone(), update_ctl.clone()));
         if let Some(net) = &network {
             let svc = crate::update_net::UpdateService::new(name.clone(), update_ctl.clone());

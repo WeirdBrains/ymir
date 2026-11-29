@@ -73,6 +73,12 @@ ymirctl bench                                # compare every model on the pool: 
 ymirctl bridge token                         # API key for Jan: base URL http://127.0.0.1:8484/v1
 ymirctl service install                      # or `setup --service`: systemd user unit, launchd agent or Windows logon task
 ymirctl service stop / start / status        # --system: a system unit, launchd daemon, the Windows service or a FreeBSD rc.d script
+ymirctl server status                        # the service's state, enabled or not, and ymird's version, uptime and roles
+ymirctl server restart                       # drain (answers under way finish), then restart; also start / stop / enable / disable
+ymirctl update check                         # is a newer release out? read-only; exit status 10 when one is
+ymirctl update now                           # take it: stage, drain, restart on trial (rolls back if it doesn't serve)
+ymirctl update pool --pin HEX --root FILE    # every node at once, pinning the root where none is; --check changes nothing
+sudo ymirctl update setup-taur               # Arch (ymir-bin): updates through pacman; then [update] source = "taur"
 ```
 
 The bridge serves `/v1/models`, `/v1/chat/completions`, `/v1/completions` and `/v1/embeddings`.
@@ -97,6 +103,13 @@ wrap_api_key = "env:VLLM_API_KEY"     # secrets are env: or file: references, ne
 
 [inference.placement]                 # optional: keep these models loaded on this many model nodes
 replicas = { "qwen3-8b" = 2 }
+
+[update]                              # hands-off updates (needs `ymirctl update trust`, or setup-taur)
+restart = "auto"                      # drain and restart into an update; "manual" only stages it
+window = "02:00-05:00"                # restart only in this local-time window (default: any time)
+grace = "2m"                          # the longest a restart waits for answers under way
+jitter = "10m"                        # random wait so the pool doesn't restart all at once
+# source = "taur"                     # Arch ymir-bin/ymir-cuda-bin through the setup-taur helper
 
 [inference.alerts]
 dry_run = true                        # log what would be sent

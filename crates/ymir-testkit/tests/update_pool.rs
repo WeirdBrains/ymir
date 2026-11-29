@@ -91,7 +91,9 @@ async fn update_pool_pins_where_missing_refuses_another_pin_and_rolls_back_alone
     let out = String::from_utf8(out)?;
     assert_eq!(e.downcast_ref::<ymirctl::Exit>().map(|x| x.0), Some(ymirctl::update_cli::UPDATE_AVAILABLE), "{e:#}\n{out}");
     assert!(out.contains("checking 4 node(s)"), "{out}");
-    let line = |out: &str, node: &str| out.lines().find(|l| l.starts_with(&format!("{node} "))).unwrap_or_else(|| panic!("no row for {node}:\n{out}")).to_string();
+    let line = |out: &str, node: &str| {
+        out.lines().find(|l| l.starts_with(&format!("{node} "))).unwrap_or_else(|| panic!("no row for {node}:\n{out}")).to_string()
+    };
     assert!(line(&out, "inf").contains("update available"), "{out}");
     assert!(line(&out, "a").contains("no update root is pinned") && line(&out, "a").contains("would pin the root first"), "{out}");
     assert!(line(&out, "c").contains("update available"), "{out}");

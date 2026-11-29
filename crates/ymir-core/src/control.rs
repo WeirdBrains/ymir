@@ -252,10 +252,25 @@ fn yes() -> bool {
     true
 }
 
+/// A device that announces the model role but can't be used from here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnjoinedNode {
+    /// Its peer id.
+    pub name: String,
+    /// Its device name on the roster, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub reason: String,
+}
+
 /// A model node, for `ymirctl nodes`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSummary {
+    /// The node's peer id (or the local node's name).
     pub name: String,
+    /// Its device name on the roster (`ymirctl pool devices`), when known. Since 0.25.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// This box's own model role.
     #[serde(default)]
     pub local: bool,
@@ -335,6 +350,10 @@ pub struct StatusReport {
     /// The model nodes the inference role routes to (this box's own and the user's other devices').
     #[serde(default)]
     pub nodes: Vec<NodeSummary>,
+    /// Devices that announce the model role but can't be used from here, with why (such as a
+    /// `[model] callers` list on that node that leaves this one out). Since 0.25.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unjoined: Vec<UnjoinedNode>,
     /// Alert keys currently failing.
     #[serde(default)]
     pub alerts: Vec<String>,
@@ -964,7 +983,9 @@ impl ControlHandler {
                     self.update.handle(&op).await
                 } else {
                     let Some(hub) = &self.models else {
-                        return ControlResponse::err("updating other nodes over Weirdnet needs a device identity on this node (see `ymirctl pool link`)");
+                        return ControlResponse::err(
+                            "updating other nodes over Weirdnet needs a device identity on this node (see `ymirctl pool link`)",
+                        );
                     };
                     match hub.update(node.as_deref().unwrap_or_default(), op).await {
                         Ok(r) => r,
@@ -1038,6 +1059,11 @@ impl ControlHandler {
                         })
                     })
                     .collect();
+                let labels: std::collections::HashMap<String, String> = self
+                    .network
+                    .as_ref()
+                    .map(|(m, _)| m.roster().certs.iter().map(|c| (c.peer_id.clone(), c.label.clone())).collect())
+                    .unwrap_or_default();
                 let nodes = self
                     .nodes()
                     .iter()
@@ -1045,6 +1071,7 @@ impl ControlHandler {
                         let st = n.status();
                         NodeSummary {
                             name: n.name().to_string(),
+                            label: labels.get(n.name()).filter(|l| !l.is_empty()).cloned(),
                             local: self.model_node.as_ref().is_some_and(|l| l.name() == n.name()),
                             draining: n.draining(),
                             reserved: n.reserved(),
@@ -1083,6 +1110,14 @@ impl ControlHandler {
                         main_model: self.main_model.clone(),
                         models,
                         nodes,
+                        unjoined: self
+                            .coordinator
+                            .as_ref()
+                            .map(|c| c.unjoined())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(name, reason)| UnjoinedNode { label: labels.get(&name).filter(|l| !l.is_empty()).cloned(), name, reason })
+                            .collect(),
                         alerts: self.alerter.as_ref().map(|a| a.failing()).unwrap_or_default(),
                         network: self.network_status(),
                         cache: self.coordinator.as_ref().and_then(|c| c.semantic()).map(|s| s.status()),

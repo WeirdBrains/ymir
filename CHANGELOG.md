@@ -6,12 +6,96 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Updates restart themselves: with `[update] restart = "auto"` (the default; `"manual"` only stages), a node that took
+  an update drains (requests under way finish, new ones go elsewhere, for at most `[update] grace`, default `2m`),
+  exits 75 and is started again by its service manager into the new release on trial; a trial that doesn't serve is
+  rolled back after two failed starts and the release is marked bad. Background updates wait for
+  `[update] window` (a daily local-time window such as `02:00-05:00`, may wrap midnight; unset: any time) and a random
+  `[update] jitter` (default `10m`, `0s` off) so nodes that took a release together don't restart together.
+- `ymirctl update check` is read-only: it compares the running version with the newest the source offers and stages
+  nothing (`--json`; exit status 0 up to date, 10 an update is available, 1 the check failed; `--pool` checks every
+  node). `ymirctl update now` takes the update and drains and restarts into it at once, with no window and no jitter
+  (`--no-restart` only stages).
+- `ymirctl update pool`: updates every node of the pool over Weirdnet (`/ymir/update/1`) at once, each with its own
+  trial and rollback, with live per-node progress and a final table (before, after, result); exit status 2 when a node
+  failed, rolled back or could not be reached. `--pin HEX --root FILE` pins the org root on nodes that have none first;
+  a node pinned to another root refuses and its pin is never replaced. `--check` (or `--dry-run`) shows what would
+  happen and changes nothing; `--timeout` (default `20m`) bounds each node's way back. Nodes accept it from the
+  owner's linked devices, or only the peer ids in `[update] pool_callers`.
+- The `taur` update source for Arch installs of `ymir-bin` / `ymir-cuda-bin` (`[update] source = "taur"`,
+  `[update] taur`, default `https://pkg.taur.weirdbrains.com`): `sudo ymirctl update setup-taur [--user NAME]` installs
+  a root-side helper (`ymir-taur-upgrade.path` and `.service`, settings in root-owned `/etc/ymir/taur.toml`). ymird
+  only asks the TAUR server for the newest version and writes a "check now" request; the helper picks the version
+  itself, downloads that release's prebuilt package and detached signature from the WeirdBrains GitHub release, and
+  runs `pacman -U` only when `gpgv` accepts it under the WeirdBrains package key compiled into Ymir
+  (`E05FF9A93D096A3B2EC58E59EBB13A175E6D2B42`) and the package name and version are the expected ones. It never builds
+  a PKGBUILD as root.
+- `ymirctl server status|start|stop|restart|enable|disable` controls the installed ymird service (systemd user or
+  system unit, launchd agent or daemon, the Windows task or service, FreeBSD rc.d; `--user`/`--system`, or the one
+  installed). `status` shows the unit's state, whether it starts at boot or login, and, when ymird answers, its
+  version, uptime, roles and node. `restart` drains first, like an update (`--no-drain` restarts at once,
+  `--wait-secs` bounds the wait for the new process). `enable`/`disable` turn starting at boot or login on and off
+  (`systemctl enable`/`disable`; `launchctl enable` + `bootstrap` / `bootout` + `disable`; `schtasks /Change`, `sc.exe config start=`; `sysrc`).
+  `--dry-run` prints the commands. (Under `ymirctl`; there is no separate `ymir` binary.)
+- `ymirctl nodes` shows each model node by its device name on the roster (with its peer id at the end of the
+  line), and lists devices that announce the model role but can't be used from here, with why, instead of leaving
+  them out: most often their `[model] callers` lists other nodes only ("not used: it refuses this node: its
+  [model] callers doesn't list this node's peer id (…)"); the inference node also logs it once. `StatusReport`
+  carries `NodeSummary::label` and `unjoined`.
+- With no node in the default directory (no `--home`, no `YMIR_HOME`, no `node.toml` there), `ymirctl status`,
+  `nodes`, `models`, `load`, `unload`, `drain`, `chat`, `transcribe`, `speak` and `group` use the installed system
+  service's node directory (the `--home` or `YMIR_HOME` in its unit, plist or rc.d script, else the OS default)
+  when this account can use it, and say so on stderr; otherwise they name the directory and the account to run as
+  (`sudo -u llm ymirctl --home /var/lib/llm/ymir ...`). `setup`, `pool`, `service`, `update` and the rest never
+  switch directories.
+- `ymirctl status` JSON (`StatusReport`) carries `started` (Unix seconds), and the control socket takes `Restart`
+  (drain, then exit 75 for the service manager).
+
+### Changed
+
+- `ymirctl service install` (and `setup --service`) starts ymird through `ymirctl update boot --exec` by default, so updates get a trial and
+  a rollback (`--no-managed-updates` starts ymird directly; a package-managed ymird under `/usr`, Nix or Homebrew and
+  the Windows service always start directly). The systemd unit sets `RestartForceExitStatus=75`, so an update's
+  restart happens whatever `Restart=` says. Reinstall the service (`ymirctl service install`) to get both.
+- A package-managed install (pacman, dpkg, rpm, Nix, Homebrew) no longer stages signed bundles over files the package
+  manager owns; `update check` says so and points pacman installs at the `taur` source.
+- Requires `weirdnet-agent` 0.5.12 and `weirdnet-backends` 0.4.12.
+
+### Fixed
+
+- A node whose package was upgraded under it kept an older staged or "good" update release and kept booting or
+  reporting it (alien-blue stuck on an old staged update): the updater now drops staged and good releases that are
+  not newer than the installed version, and boots the installed one.
+- The bridge's `/v1/audio/speech` with a named voice on a speaker that isn't loaded yet (no speech profile in the
+  catalog) answered that the model has no preset voices; `weirdnet-agent` 0.5.12 leaves such a speaker to its node,
+  which loads it first and then checks the voice.
+
+- A vLLM model with `video = true` (Qwen3-VL, Qwen2.5-VL) was published with `inputs.vision = false` and no image
+  cost, so Bragi couldn't size frames and refused to attach video ("image cost isn't reported").
+  `weirdnet-backends` 0.4.12 publishes such a model as taking images too, and reads the image cost of Qwen-VL models
+  from the model directory's `preprocessor_config.json`: `image_patch` = `patch_size × merge_size` and
+  `image_tokens` = `max_pixels / image_patch²` (vLLM's `--mm-processor-kwargs` `max_pixels` over the file's). For
+  Qwen3-VL-8B that is 32 px patches and at most 16384 tokens per image; a video frame costs at most what an image of
+  its size does (these models merge two frames, so about half). Known before the first load too. Other processors
+  stay unknown; `limits = { image_tokens = …, image_patch = … }` in node.toml still sets them by hand.
+
 ### Tests
 
 - Testkit `speak_pool`: a speaker on a model-only node is published with `capabilities.speak` in its capability record,
   shows purpose `speak` in another node's merged catalog, and speaks there through `ymirctl speak` (loading it on the
   model node) and the bridge's `/v1/audio/speech`. A speaker listed as `chat` in the pool catalog means the inference
-  node runs a daemon before 0.24.0 (`weirdnet-backends` before 0.4.10 does not read `capabilities.speak`).
+  node runs a daemon before 0.24.0 (`weirdnet-backends` before 0.4.10 does not read `capabilities.speak`). A cold
+  speaker answers a preset voice through the bridge, and an unknown voice is refused with the voices it has.
+- Testkit `update_restart`: one node under a stand-in service manager: `update check` (exit 10, nothing staged),
+  `update now` while an answer streams (it finishes whole), the restart into a trial and its commit, a broken release
+  crashing twice and rolled back, and `server restart`/`status`.
+- Testkit `nodes_view`: model nodes by name, and a model node whose `[model] callers` leaves the inference node out
+  listed as not used, with why.
+- Testkit `update_pool`: four nodes: the asking node and a pinned node update, a node with no root is pinned and
+  updates, a node pinned to another root refuses and keeps its pin, a node whose release never serves rolls back
+  alone; `--check` changes nothing; exit status 2.
 
 ## [0.24.0] - 2026-11-28
 

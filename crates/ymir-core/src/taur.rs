@@ -247,7 +247,8 @@ fn write_status(dir: &Path, s: &HelperStatus) -> Result<()> {
 /// waits (up to `wait`) for its answer.
 pub async fn request_helper(dir: &Path, rollback: bool, wait: Duration) -> Result<HelperStatus> {
     let asked = now_secs();
-    std::fs::write(dir.join(REQUEST), if rollback { "rollback\n".to_string() } else { format!("{asked}\n") }).with_context(|| format!("writing {}", dir.join(REQUEST).display()))?;
+    std::fs::write(dir.join(REQUEST), if rollback { "rollback\n".to_string() } else { format!("{asked}\n") })
+        .with_context(|| format!("writing {}", dir.join(REQUEST).display()))?;
     let deadline = std::time::Instant::now() + wait;
     loop {
         if let Some(s) = read_status(dir)

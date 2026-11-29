@@ -600,7 +600,10 @@ pub enum ContextCmd {
 
 pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Result<()> {
     let cli_home = cli.home.clone();
-    let paths = cli.home.map(Paths::new).unwrap_or_else(Paths::from_env);
+    let mut paths = cli.home.map(Paths::new).unwrap_or_else(Paths::from_env);
+    if cli_home.is_none() && std::env::var_os("YMIR_HOME").is_none_or(|h| h.is_empty()) && cli.cmd.uses_the_running_node() {
+        paths = follow_system_service(paths);
+    }
     match cli.cmd {
         Cmd::Hw { json } => hw(out, json),
         Cmd::Setup(args) => setup_cmd(&paths, args, out, input).await,
@@ -617,7 +620,13 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
         }
         Cmd::Update { cmd: UpdateCmd::Check { json, pool } } => {
             if pool {
-                let o = update_cli::PoolOptions { pin: None, root: None, check: true, timeout: std::time::Duration::ZERO, poll: std::time::Duration::from_secs(3) };
+                let o = update_cli::PoolOptions {
+                    pin: None,
+                    root: None,
+                    check: true,
+                    timeout: std::time::Duration::ZERO,
+                    poll: std::time::Duration::from_secs(3),
+                };
                 update_cli::pool(&paths, out, o).await
             } else {
                 update_cli::check(&paths, out, json).await
@@ -824,7 +833,7 @@ async fn setup_cmd(paths: &Paths, args: SetupArgs, out: &mut dyn Write, input: &
         writeln!(out, "\n{}", p.config.to_toml()?)?;
         if args.service {
             writeln!(out, "Service:")?;
-            let spec = service_spec(paths, args.ymird.clone(), false, Scope::User, None)?;
+            let spec = service_spec(paths, args.ymird.clone(), true, Scope::User, None)?;
             let t = Target::current(Scope::User, args.unit_dir.as_deref(), &spec.home)?;
             let plan = service::install_plan(&spec, &t, &service::Host::detect(&t), !args.no_start)?;
             for line in service::execute(&plan, true)? {
@@ -905,7 +914,7 @@ async fn setup_cmd(paths: &Paths, args: SetupArgs, out: &mut dyn Write, input: &
         writeln!(out, "MLX-LM is not installed yet (run `ymirctl setup --download --force`)")?;
     }
     if args.service {
-        let spec = service_spec(paths, args.ymird.clone(), false, Scope::User, None)?;
+        let spec = service_spec(paths, args.ymird.clone(), true, Scope::User, None)?;
         let t = Target::current(Scope::User, args.unit_dir.as_deref(), &spec.home)?;
         let plan = service::install_plan(&spec, &t, &service::Host::detect(&t), !args.no_start)?;
         for line in service::execute(&plan, false)? {
@@ -1238,9 +1247,64 @@ fn write_nodes(out: &mut dyn Write, nodes: &[control::NodeSummary]) -> Result<()
         };
         let here = if n.local { " (this box)" } else { "" };
         let holder = n.reserved.as_ref().map(|h| format!(" (held by {h})")).unwrap_or_default();
-        writeln!(out, "  {:<24} {:<9} {} of {} models ready, {} in flight{here}{holder}", n.name, state, n.ready, n.models, n.in_flight)?;
+        match &n.label {
+            Some(label) if *label != n.name => writeln!(
+                out,
+                "  {label:<16} {:<9} {} of {} models ready, {} in flight{here}{holder}  {}",
+                state, n.ready, n.models, n.in_flight, n.name
+            )?,
+            _ => writeln!(out, "  {:<24} {:<9} {} of {} models ready, {} in flight{here}{holder}", n.name, state, n.ready, n.models, n.in_flight)?,
+        }
     }
     Ok(())
+}
+
+impl Cmd {
+    /// Commands that only talk to the running node (or read its state), so with no node in the
+    /// default directory they may follow the system service's (`follow_system_service`).
+    /// `setup`, `pool`, `service`, `update` and the like never do: they would act on another node.
+    fn uses_the_running_node(&self) -> bool {
+        matches!(
+            self,
+            Cmd::Status { .. }
+                | Cmd::Models { cmd: None }
+                | Cmd::Load { .. }
+                | Cmd::Unload { .. }
+                | Cmd::Nodes
+                | Cmd::Drain { .. }
+                | Cmd::Chat { .. }
+                | Cmd::Transcribe(_)
+                | Cmd::Speak(_)
+                | Cmd::Group { .. }
+        )
+    }
+}
+
+/// With no node in the default directory (no `--home`, no `YMIR_HOME`, no node.toml there) and a
+/// system service installed: its node directory when this account can use it (said on stderr),
+/// else the default one, with a hint on stderr naming the directory and the account to run as.
+fn follow_system_service(paths: Paths) -> Paths {
+    if paths.config().exists() {
+        return paths;
+    }
+    let Some((home, user)) = ymir_core::service::system_service_home() else { return paths };
+    let sys = Paths::new(&home);
+    if !sys.config().exists() && !home.exists() {
+        return paths;
+    }
+    // The control socket and token live in state/, private to the service's account.
+    if std::fs::read_dir(sys.state()).is_ok() && std::fs::metadata(sys.config()).is_ok() {
+        eprintln!("ymirctl: no node in {}; using the system service's node at {} (pass --home to choose)", paths.home.display(), home.display());
+        return sys;
+    }
+    let who = user.map(|u| format!("sudo -u {u} ")).unwrap_or_else(|| "sudo ".into());
+    eprintln!(
+        "ymirctl: no node in {}; the system service's node is {} and only its account can use it: {who}ymirctl --home {} ...",
+        paths.home.display(),
+        home.display(),
+        home.display()
+    );
+    paths
 }
 
 async fn nodes(paths: &Paths, out: &mut dyn Write) -> Result<()> {
@@ -1249,7 +1313,11 @@ async fn nodes(paths: &Paths, out: &mut dyn Write) -> Result<()> {
     if s.nodes.is_empty() {
         writeln!(out, "No model nodes (this node has neither the inference nor the model role).")?;
     }
-    write_nodes(out, &s.nodes)
+    write_nodes(out, &s.nodes)?;
+    for u in &s.unjoined {
+        writeln!(out, "  {:<16} not used: {}  {}", u.label.as_deref().unwrap_or(&u.name), u.reason, u.name)?;
+    }
+    Ok(())
 }
 
 /// The backend `--via` names: each node over Weirdnet, or the loopback bridge.
@@ -1504,7 +1572,10 @@ fn update_cmd(paths: &Paths, out: &mut dyn Write, cmd: UpdateCmd) -> Result<()> 
             if let Some(pm) = ymir_core::autoupdate::package_manager(&exe) {
                 writeln!(out, "note: {}", ymir_core::autoupdate::package_note(&pm, &exe))?;
                 if pm == "pacman" {
-                    writeln!(out, "      Arch: `sudo ymirctl update setup-taur`, then [update] source = \"taur\" in node.toml, updates this install from TAUR (signed packages only)")?;
+                    writeln!(
+                        out,
+                        "      Arch: `sudo ymirctl update setup-taur`, then [update] source = \"taur\" in node.toml, updates this install from TAUR (signed packages only)"
+                    )?;
                 }
             }
         }

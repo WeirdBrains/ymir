@@ -619,7 +619,8 @@ pub fn package_manager(exe: &Path) -> Option<String> {
 
 /// What the bundle source says about a package-managed install.
 pub fn package_note(pm: &str, exe: &Path) -> String {
-    let taur = if pm == "pacman" { "; or set [update] source = \"taur\" (`sudo ymirctl update setup-taur`) to take ymir-bin updates from TAUR" } else { "" };
+    let taur =
+        if pm == "pacman" { "; or set [update] source = \"taur\" (`sudo ymirctl update setup-taur`) to take ymir-bin updates from TAUR" } else { "" };
     format!("{} is installed by {pm}, so signed bundles are not staged here (the package manager owns it); update it with {pm}{taur}", exe.display())
 }
 
@@ -646,7 +647,13 @@ pub async fn check_available(paths: &Paths, cfg: &UpdateSection, running: &Versi
             let latest = crate::taur::latest(http, &cfg.taur, &pkg).await?;
             let note = (!crate::taur::helper_installed(&crate::taur::helper_dir()))
                 .then(|| "the TAUR helper is not set up (`sudo ymirctl update setup-taur`)".to_string());
-            Ok(Available { source: "taur".into(), running: format!("{pkg} {installed}"), available: latest > installed, latest: Some(latest.to_string()), note })
+            Ok(Available {
+                source: "taur".into(),
+                running: format!("{pkg} {installed}"),
+                available: latest > installed,
+                latest: Some(latest.to_string()),
+                note,
+            })
         }
         SourceKind::Bundle => {
             let url = Feed::parse(&cfg.feed)?.latest_url();
@@ -656,7 +663,13 @@ pub async fn check_available(paths: &Paths, cfg: &UpdateSection, running: &Versi
             }
             let rel: FeedRelease = resp.json().await.with_context(|| format!("{url}: not a release JSON"))?;
             let latest = Version::parse(rel.tag_name.trim_start_matches('v')).with_context(|| format!("release tag {:?}", rel.tag_name))?;
-            let mut a = Available { source: "bundle".into(), running: running.to_string(), latest: Some(latest.to_string()), available: latest > *running, note: None };
+            let mut a = Available {
+                source: "bundle".into(),
+                running: running.to_string(),
+                latest: Some(latest.to_string()),
+                available: latest > *running,
+                note: None,
+            };
             if !a.available {
                 return Ok(a);
             }
@@ -918,7 +931,11 @@ pub async fn run(ctl: Arc<UpdateControl>) {
             Ok(o @ (Outcome::Staged { .. } | Outcome::Installed { .. })) => {
                 let what = describe(&Ok(o));
                 if !can_restart {
-                    let why = if cfg.restart == RestartMode::Manual { "[update] restart = \"manual\"".to_string() } else { blocker.clone().unwrap_or_default() };
+                    let why = if cfg.restart == RestartMode::Manual {
+                        "[update] restart = \"manual\"".to_string()
+                    } else {
+                        blocker.clone().unwrap_or_default()
+                    };
                     tracing::info!("self-update: {what}; it runs at the next start of the service ({why})");
                     tokio::time::sleep(interval).await;
                     continue;
@@ -926,7 +943,11 @@ pub async fn run(ctl: Arc<UpdateControl>) {
                 if let Ok(Some(w)) = cfg.window() {
                     let wait = w.until_open(local_minute());
                     if !wait.is_zero() {
-                        tracing::info!("self-update: {what}; restarting when the window {} opens (in {}m)", cfg.window.as_deref().unwrap_or(""), wait.as_secs() / 60);
+                        tracing::info!(
+                            "self-update: {what}; restarting when the window {} opens (in {}m)",
+                            cfg.window.as_deref().unwrap_or(""),
+                            wait.as_secs() / 60
+                        );
                         tokio::time::sleep(wait).await;
                     }
                 }
@@ -1000,7 +1021,8 @@ mod tests {
         assert_eq!(parse("[update]\nrestart = true\n").unwrap().restart, RestartMode::Auto);
         let e = parse("[update]\nrestart = \"later\"\n").unwrap_err().to_string();
         assert!(e.contains("auto or manual"), "{e}");
-        let u = parse("[update]\nsource = \"taur\"\nwindow = \"23:30-01:15\"\ngrace = \"30s\"\njitter = \"0s\"\npool_callers = [\"12D3KooWabc\"]\n").unwrap();
+        let u = parse("[update]\nsource = \"taur\"\nwindow = \"23:30-01:15\"\ngrace = \"30s\"\njitter = \"0s\"\npool_callers = [\"12D3KooWabc\"]\n")
+            .unwrap();
         u.validate().unwrap();
         assert_eq!(u.source().unwrap(), SourceKind::Taur);
         assert_eq!((u.grace().unwrap(), u.jitter().unwrap()), (Duration::from_secs(30), Duration::ZERO));

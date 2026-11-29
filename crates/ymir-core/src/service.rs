@@ -699,7 +699,9 @@ pub fn restart_plan(t: &Target) -> Plan {
             Step::try_run(&["launchctl", "bootstrap", &t.launchd_domain(), &t.file().map(|f| s(&f)).unwrap_or_default()]),
             Step::run(&["launchctl", "kickstart", "-k", &format!("{}/{LAUNCHD_LABEL}", t.launchd_domain())]),
         ],
-        (Os::Windows, Scope::User) => vec![Step::try_run(&["schtasks", "/End", "/TN", TASK_NAME]), Step::run(&["schtasks", "/Run", "/TN", TASK_NAME])],
+        (Os::Windows, Scope::User) => {
+            vec![Step::try_run(&["schtasks", "/End", "/TN", TASK_NAME]), Step::run(&["schtasks", "/Run", "/TN", TASK_NAME])]
+        }
         (Os::Windows, Scope::System) => vec![Step::try_run(&["sc.exe", "stop", WINDOWS_SERVICE]), Step::run(&["sc.exe", "start", WINDOWS_SERVICE])],
         (Os::FreeBsd, _) => vec![Step::run(&["service", RC_SCRIPT, "restart"])],
     };
@@ -800,6 +802,59 @@ pub fn launchd_disabled(out: &str, label: &str) -> Option<bool> {
 /// `START_TYPE : 2 AUTO_START` from `sc.exe qc`.
 pub fn sc_auto_start(out: &str) -> bool {
     out.lines().map(str::trim).find(|l| l.starts_with("START_TYPE")).is_some_and(|l| l.contains("AUTO_START"))
+}
+
+/// The node directory and account of the installed system service, read from its file (systemd
+/// unit, launchd daemon plist or FreeBSD rc.d script): the first `--home DIR` (or
+/// `YMIR_HOME=DIR`) in it, else the OS's [`system_home`]; the account from `User=`,
+/// `UserName` or `ymird_user`. `None` when no system service file is installed (the Windows
+/// service is found through `sc.exe`, not here).
+pub fn system_service_home() -> Option<(PathBuf, Option<String>)> {
+    let os = Os::current();
+    let t = Target::current(Scope::System, None, &system_home(os)).ok()?;
+    let text = std::fs::read_to_string(t.file()?).ok()?;
+    Some(parse_service_home(&text).unwrap_or_else(|| (system_home(os), parse_service_user(&text))))
+}
+
+/// `--home DIR` / `YMIR_HOME=DIR` and the account from a service file's text.
+pub fn parse_service_home(text: &str) -> Option<(PathBuf, Option<String>)> {
+    let user = parse_service_user(text);
+    // A plist splits arguments into <string> elements (which may hold spaces); a unit or script
+    // uses spaces.
+    let words: Vec<&str> = if text.contains("<string>") {
+        text.split("<string>").skip(1).filter_map(|p| p.split_once("</string>").map(|(w, _)| w)).collect()
+    } else {
+        text.split_whitespace().map(|w| w.trim_matches(|c| c == '"' || c == '\'')).collect()
+    };
+    let mut words = words.into_iter();
+    let mut home = None;
+    while let Some(w) = words.next() {
+        if w == "--home" {
+            home = words.next().map(str::to_string);
+        } else if let Some(h) = w.strip_prefix("--home=").or_else(|| w.split_once("YMIR_HOME=").map(|(_, h)| h)) {
+            home = Some(h.to_string());
+        }
+        if home.is_some() {
+            break;
+        }
+    }
+    home.filter(|h| !h.is_empty()).map(|h| (PathBuf::from(h), user))
+}
+
+fn parse_service_user(text: &str) -> Option<String> {
+    let clean = |v: &str| v.trim().trim_matches('"').to_string();
+    for line in text.lines().map(str::trim) {
+        if let Some(u) = line.strip_prefix("User=") {
+            return Some(clean(u));
+        }
+        if let Some(u) = line.strip_prefix(": ${ymird_user:=").and_then(|u| u.strip_suffix('}')) {
+            return Some(clean(u));
+        }
+    }
+    let i = text.find("<key>UserName</key>")?;
+    let rest = &text[i..];
+    let (a, b) = (rest.find("<string>")? + "<string>".len(), rest.find("</string>")?);
+    (a < b).then(|| clean(&rest[a..b]))
 }
 
 /// Which scope's service is installed: the user one, else the system one; `None` when neither.
@@ -964,7 +1019,10 @@ pub fn status(t: &Target) -> Vec<String> {
     }
     if let Some(on) = enabled(t) {
         let when = if t.scope == Scope::System { "boot" } else { "login" };
-        log.push(format!("enabled: {}", if on { format!("yes (starts at {when})") } else { format!("no (doesn't start at {when}; `ymirctl server enable`)") }));
+        log.push(format!(
+            "enabled: {}",
+            if on { format!("yes (starts at {when})") } else { format!("no (doesn't start at {when}; `ymirctl server enable`)") }
+        ));
     }
     let query = |cmd: &[&str]| Command::new(cmd[0]).args(&cmd[1..]).output().ok();
     match (t.os, t.scope) {
@@ -1100,6 +1158,19 @@ mod tests {
         sys.run_as = Some("llm".into());
         let u = systemd_unit(&sys);
         assert!(u.contains("User=llm\n") && u.contains("WantedBy=multi-user.target") && u.contains("After=network-online.target"), "{u}");
+    }
+
+    #[test]
+    fn the_system_service_home_is_read_from_its_file() {
+        let unit = "[Service]\nUser=llm\nExecStart=/usr/bin/ymirctl --home /var/lib/llm/ymir update boot --exec --installed /usr/bin/ymird -- --home /var/lib/llm/ymir\n";
+        assert_eq!(parse_service_home(unit), Some((PathBuf::from("/var/lib/llm/ymir"), Some("llm".into()))));
+        let env = "[Service]\nUser=ymir\nEnvironment=YMIR_HOME=/srv/ymir\nExecStart=/usr/bin/ymird\n";
+        assert_eq!(parse_service_home(env), Some((PathBuf::from("/srv/ymir"), Some("ymir".into()))));
+        let plist = "<key>UserName</key><string>ymir</string><key>ProgramArguments</key><array><string>/opt/ymir/ymird</string><string>--home</string><string>/Library/Application Support/Ymir</string></array>";
+        assert_eq!(parse_service_home(plist), Some((PathBuf::from("/Library/Application Support/Ymir"), Some("ymir".into()))));
+        let rc = ": ${ymird_user:=\"ymir\"}\ncommand_args=\"-f /usr/local/bin/ymird --home /var/db/ymir\"\n";
+        assert_eq!(parse_service_home(rc), Some((PathBuf::from("/var/db/ymir"), Some("ymir".into()))));
+        assert_eq!(parse_service_home("[Service]\nExecStart=/usr/bin/ymird\n"), None);
     }
 
     #[test]

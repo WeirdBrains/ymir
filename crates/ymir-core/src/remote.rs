@@ -750,6 +750,18 @@ fn chunks(rx: mpsc::UnboundedReceiver<PoolEvent>, task: PoolTask, cancel: Cancel
     }))
 }
 
+/// Why a device that announces the model role couldn't be joined, in words for `ymirctl nodes`.
+pub fn unjoined_reason(e: &RemoteError, me: &str) -> String {
+    let text = e.to_string();
+    if text.contains("not-an-allowed-caller") {
+        format!("it refuses this node: its [model] callers doesn't list this node's peer id ({me})")
+    } else if text.contains("not-in-roster") || text.contains("not-linked") {
+        format!("it doesn't know this node yet (its roster lacks {me}); it syncs the roster when it next connects")
+    } else {
+        format!("couldn't read its catalog: {text}")
+    }
+}
+
 /// Follows the model nodes among `m`'s devices: every `every`, devices that announce
 /// [`MODEL_NODE_APP`] join the coordinator; ones whose records lapse leave it. Stops when the
 /// handle is aborted.
@@ -769,6 +781,7 @@ pub fn discover_model_nodes(
             let me = node.peer_id().to_string();
             let peers: Vec<String> = m.roster().active().filter(|c| c.peer_id != me).map(|c| c.peer_id.clone()).collect();
             // Revoked or lapsed nodes leave.
+            coord.unjoined().into_iter().filter(|(p, _)| !peers.contains(p)).for_each(|(p, _)| coord.clear_unjoined(&p));
             known.retain(|p, n| {
                 let keep = peers.contains(p) && n.alive();
                 if !keep {
@@ -791,9 +804,15 @@ pub fn discover_model_nodes(
                         let rn = Arc::new(rn);
                         tracing::info!(peer = %p, models = rn.status().len(), "model node joined");
                         coord.add_node(rn.clone());
+                        coord.clear_unjoined(&p);
                         known.insert(p, rn);
                     }
-                    Err(e) => tracing::debug!(peer = %p, "model node: {e}"),
+                    Err(e) => {
+                        let why = unjoined_reason(&e, &me);
+                        if coord.note_unjoined(&p, &why) {
+                            tracing::warn!(peer = %p, "a model node can't be used from here: {why}");
+                        }
+                    }
                 }
             }
             tokio::time::sleep(every).await;

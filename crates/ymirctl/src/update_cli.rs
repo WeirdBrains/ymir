@@ -97,7 +97,9 @@ pub async fn now(paths: &Paths, out: &mut dyn Write, no_restart: bool) -> Result
     match o? {
         Outcome::UpToDate { latest } => writeln!(out, "up to date: the latest is {latest}")?,
         Outcome::Skipped(why) => writeln!(out, "nothing taken: {why}")?,
-        Outcome::Staged { update_id, version } => writeln!(out, "staged {update_id} {version}; ymird is not running, so it runs on trial at the next start")?,
+        Outcome::Staged { update_id, version } => {
+            writeln!(out, "staged {update_id} {version}; ymird is not running, so it runs on trial at the next start")?
+        }
         Outcome::Installed { version } => writeln!(out, "installed {version}; ymird is not running, so it runs at the next start")?,
     }
     Ok(())
@@ -147,21 +149,26 @@ pub async fn pool(paths: &Paths, out: &mut dyn Write, o: PoolOptions) -> Result<
         (None, None) => None,
         _ => bail!("--pin and --root go together"),
     };
-    let r = control::request(&paths.socket(), &ControlRequest::UpdateTargets).await.context("ymird is not running here (it asks the pool for you)")?;
+    let r =
+        control::request(&paths.socket(), &ControlRequest::UpdateTargets).await.context("ymird is not running here (it asks the pool for you)")?;
     if !r.ok {
         bail!("{}", r.message.unwrap_or_default());
     }
     let targets = r.update_targets;
-    writeln!(out, "{} {} node(s): {}", if o.check { "checking" } else { "updating" }, targets.len(), targets.iter().map(|t| t.label.as_str()).collect::<Vec<_>>().join(", "))?;
+    writeln!(
+        out,
+        "{} {} node(s): {}",
+        if o.check { "checking" } else { "updating" },
+        targets.len(),
+        targets.iter().map(|t| t.label.as_str()).collect::<Vec<_>>().join(", ")
+    )?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut futs = futures::stream::FuturesUnordered::new();
     for t in &targets {
         let tx = tx.clone();
         let pin = pin.clone();
         let o = &o;
-        futs.push(async move {
-            if o.check { check_node(paths, t, pin.is_some()).await } else { update_node(paths, t, pin, o, &tx).await }
-        });
+        futs.push(async move { if o.check { check_node(paths, t, pin.is_some()).await } else { update_node(paths, t, pin, o, &tx).await } });
     }
     drop(tx);
     let mut rows = Vec::new();
@@ -272,7 +279,11 @@ async fn update_node(paths: &Paths, t: &Target, pin: Option<PinRoot>, o: &PoolOp
     }
     say(now.line.clone());
     let Some(target) = now.target.clone() else {
-        let r = if now.line.starts_with("up to date") { PoolResult::UpToDate } else { PoolResult::Skipped(now.line.trim_start_matches("skipped: ").to_string()) };
+        let r = if now.line.starts_with("up to date") {
+            PoolResult::UpToDate
+        } else {
+            PoolResult::Skipped(now.line.trim_start_matches("skipped: ").to_string())
+        };
         return row(before.clone(), before, r);
     };
     if !now.restarting {
@@ -303,10 +314,8 @@ async fn update_node(paths: &Paths, t: &Target, pin: Option<PinRoot>, o: &PoolOp
             return r;
         }
         if Instant::now() >= deadline {
-            let why = format!(
-                "not healthy on {target} within {}m (a trial that doesn't serve rolls itself back on the node)",
-                o.timeout.as_secs() / 60
-            );
+            let why =
+                format!("not healthy on {target} within {}m (a trial that doesn't serve rolls itself back on the node)", o.timeout.as_secs() / 60);
             say(why.clone());
             return row(before, "?".into(), PoolResult::Failed(why));
         }
@@ -411,7 +420,8 @@ pub async fn taur_apply(out: &mut dyn Write) -> Result<()> {
         bail!("the TAUR helper runs as root from {}.service", taur::UNIT);
     }
     let cfg = taur::read_config()?;
-    let s = taur::apply(&http()?, &cfg, &taur::helper_dir(), std::path::Path::new("/var/cache/ymir-taur"), std::path::Path::new(taur::HELPER_STATE)).await?;
+    let s = taur::apply(&http()?, &cfg, &taur::helper_dir(), std::path::Path::new("/var/cache/ymir-taur"), std::path::Path::new(taur::HELPER_STATE))
+        .await?;
     writeln!(out, "{}", s.result)?;
     Ok(())
 }
@@ -451,25 +461,6 @@ pub fn status_lines(paths: &Paths, out: &mut dyn Write) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_table_lines_up() {
-        let rows = vec![
-            Row { node: "m1".into(), before: "0.24.0".into(), after: "0.25.0".into(), result: PoolResult::Updated },
-            Row { node: "starbase".into(), before: "0.24.0".into(), after: "0.24.0".into(), result: PoolResult::RolledBack("it did not serve".into()) },
-        ];
-        let mut out = Vec::new();
-        write_table(&mut out, &rows).unwrap();
-        let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("NODE      BEFORE  AFTER   RESULT"), "{s}");
-        assert!(s.contains("m1        0.24.0  0.25.0  updated"), "{s}");
-        assert!(s.contains("rolled back: it did not serve"), "{s}");
-    }
 }
 
 /// The version `ymird --version` prints, if it runs.
@@ -536,5 +527,29 @@ pub fn boot(paths: &Paths, out: &mut dyn Write, exec: bool, installed: PathBuf, 
                 code => std::process::exit(code.unwrap_or(1)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_lines_up() {
+        let rows = vec![
+            Row { node: "m1".into(), before: "0.24.0".into(), after: "0.25.0".into(), result: PoolResult::Updated },
+            Row {
+                node: "starbase".into(),
+                before: "0.24.0".into(),
+                after: "0.24.0".into(),
+                result: PoolResult::RolledBack("it did not serve".into()),
+            },
+        ];
+        let mut out = Vec::new();
+        write_table(&mut out, &rows).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("NODE      BEFORE  AFTER   RESULT"), "{s}");
+        assert!(s.contains("m1        0.24.0  0.25.0  updated"), "{s}");
+        assert!(s.contains("rolled back: it did not serve"), "{s}");
     }
 }

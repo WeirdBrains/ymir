@@ -201,7 +201,9 @@ pub fn pin_if_missing(paths: &crate::Paths, p: &PinRoot) -> Result<bool> {
     let mut u = Updater::open(paths, Timestamp::now())?;
     match u.pin() {
         Some(have) if have.to_string().eq_ignore_ascii_case(p.pin.trim()) => Ok(false),
-        Some(have) => bail!("this node is pinned to {have}, not {}; a pinned root is never replaced (remove it on the node itself to start over)", p.pin),
+        Some(have) => {
+            bail!("this node is pinned to {have}, not {}; a pinned root is never replaced (remove it on the node itself to start over)", p.pin)
+        }
         None => {
             u.trust(p.pin.trim(), &p.root, Timestamp::now())?;
             Ok(true)
@@ -237,7 +239,8 @@ pub fn status(name: &str, ctl: &UpdateControl) -> Result<NodeUpdate> {
             n.trial = true;
             n.pending = crate::taur::ArchVersion::parse(&t.target).ok().map(|v| v.pkgver.to_string());
         }
-        n.rolled_back.extend(crate::taur::bad(&ctl.paths).iter().filter_map(|v| crate::taur::ArchVersion::parse(v).ok()).map(|v| v.pkgver.to_string()));
+        n.rolled_back
+            .extend(crate::taur::bad(&ctl.paths).iter().filter_map(|v| crate::taur::ArchVersion::parse(v).ok()).map(|v| v.pkgver.to_string()));
     }
     Ok(n)
 }

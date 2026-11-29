@@ -231,7 +231,11 @@ ttl = "24h"
 entries = 1024
 mode = "pool"                # optional: share it with the other inference nodes</code></pre>
 <h3 id="nodes"><code>ymirctl nodes</code></h3>
-<p>Lists the model nodes the pool routes to: serving or draining, how many of their models are ready, and requests in flight.</p>
+<p>Lists the model nodes the pool routes to by their device names (peer id at the end of the line): serving or
+draining, how many of their models are ready, and requests in flight. A linked device that has the model role but
+refuses this node is listed as <code>not used</code> with why; most often its <code>[model] callers</code> names only
+other inference nodes. Add this node's peer id (<code>ymirctl status</code> shows it) to that list on the model node
+to use it from here.</p>
 <h3 id="drain"><code>ymirctl drain NODE [--resume]</code></h3>
 <p>Stops sending a node new requests; it finishes what it has. Use it before maintenance. <code>--resume</code> undoes it.</p>
 <pre><code>ymirctl drain server-a      # then reboot it
@@ -558,8 +562,9 @@ add <code>"--read-only"</code> to keep a tool from loading or pulling models. Fo
 <ul>
 <li><code>service install</code>: write the service, then enable and start it. <code>ymirctl setup</code> must have run first.
 Flags: <code>--ymird PATH</code> (default: next to <code>ymirctl</code>, else on <code>PATH</code>),
-<code>--no-start</code> (write it only), <code>--managed-updates</code> (start through <code>ymirctl update boot</code>,
-so a staged update gets a trial and a rollback), <code>--unit-dir DIR</code> (write the file there and never register or
+<code>--no-start</code> (write it only), <code>--no-managed-updates</code> (start <code>ymird</code> directly instead of
+through <code>ymirctl update boot --exec</code>, the default that gives a staged update a trial and a rollback; a
+package-managed <code>ymird</code> and the Windows service always start directly), <code>--unit-dir DIR</code> (write the file there and never register or
 start it), <code>--dry-run</code> (print the file and the commands, change nothing).</li>
 <li><code>service start</code> and <code>service stop</code>: start it, or stop it cleanly with its engines. A stopped
 service starts again at the next login or boot; <code>uninstall</code> removes it for good.</li>
@@ -568,13 +573,33 @@ service starts again at the next login or boot; <code>uninstall</code> removes i
 </ul>
 <p>All of them take <code>--dry-run</code>, <code>--unit-dir DIR</code> and <code>--system</code>.</p>
 <pre><code>ymirctl service install --dry-run
-ymirctl service install --managed-updates
+ymirctl service install
 ymirctl service stop &amp;&amp; ymirctl service start
 ymirctl service status</code></pre>
 <p><strong>Linux:</strong> run <code>loginctl enable-linger $USER</code> once, or the user service stops when you log out
 and only starts when you log in. <strong>macOS:</strong> the agent runs in your login session; to run without anyone
 logged in, use <code>--system</code>. <strong>Windows:</strong> the task runs while you are logged on; for a machine that
 should serve from boot, use <code>--system</code>.</p>
+
+<h3 id="server">Controlling the running service (<code>ymirctl server</code>)</h3>
+<p><code>ymirctl server</code> controls the installed service, whichever kind it is (it finds the user or system one;
+<code>--user</code> or <code>--system</code> picks one, <code>--dry-run</code> prints the commands):</p>
+<ul>
+<li><code>server status</code>: the service manager's state, whether it starts at boot or login (<code>enabled: yes</code>
+or <code>no</code>), and, when <code>ymird</code> answers, its version, uptime, roles and node.</li>
+<li><code>server start</code> / <code>server stop</code>: start it (says so when it already runs), or stop it cleanly.</li>
+<li><code>server restart</code>: a running <code>ymird</code> drains first, as for an update (answers under way finish, new
+requests go to other nodes, for at most <code>[update] grace</code>), then exits for the service manager to start it again;
+it waits for the new process (<code>--wait-secs</code>, default 300). <code>--no-drain</code>, or a <code>ymird</code> that
+doesn't answer, restarts through the service manager at once.</li>
+<li><code>server enable</code> / <code>server disable</code>: start at boot or login from now on, or not
+(<code>systemctl enable</code>/<code>disable</code>; on macOS <code>launchctl enable</code> and <code>bootstrap</code>, or
+<code>bootout</code> and <code>disable</code>; <code>schtasks /Change</code> or <code>sc.exe config</code> on Windows;
+<code>sysrc</code> on FreeBSD). A running <code>ymird</code> keeps running after <code>disable</code> (on macOS it is unloaded).</li>
+</ul>
+<pre><code>ymirctl server status
+ymirctl server restart
+sudo ymirctl server disable --system</code></pre>
 
 <h3 id="system-service">A machine service (<code>--system</code>)</h3>
 <p>With <code>--system</code>, run as root (<code>sudo</code>) or from an elevated prompt on Windows, <code>ymirctl service</code>
@@ -607,6 +632,12 @@ ymirctl service install --system
 ymirctl service status --system</code></pre>
 
 <h3 id="other-account">Using ymirctl with a service that runs as another account</h3>
+<p>Since 0.25.0, with no node in <code>~/.config/ymir</code> and no <code>--home</code> or <code>YMIR_HOME</code>, the
+commands that only talk to the running node (<code>status</code>, <code>nodes</code>, <code>models</code>,
+<code>load</code>, <code>unload</code>, <code>drain</code>, <code>chat</code>, <code>transcribe</code>, <code>speak</code>,
+<code>group</code>) use the installed system service's node folder (the <code>--home</code> in its unit) when your
+account can, and otherwise print the command to run, such as <code>sudo -u llm ymirctl --home /var/lib/llm/ymir status</code>.
+Everything else, <code>setup</code> and <code>pool</code> included, stays on your own folder.</p>
 <p>A system service (<code>--system</code>, or your own system unit) runs <code>ymird</code> under a dedicated account,
 for example <code>ymir</code>, with its folder at <code>/var/lib/ymir</code>.
 Start the daemon with <code>ymird --home /var/lib/ymir</code> (or <code>YMIR_HOME=/var/lib/ymir</code> in the unit).
@@ -646,12 +677,42 @@ downloads and stages a new one. It connects from a fresh key that doesn't listen
 <li><code>update boot [--exec] [--installed PATH] [-- ARGS...]</code>: choose what to start (the good release, a candidate on
 trial, or a rollback) and print its path. With <code>--exec</code> it runs it, passing the arguments after <code>--</code>;
 <code>--installed</code> names the daemon to use when no release is installed (default <code>ymird</code> on
-<code>PATH</code>). This is the service's start command; <code>service install --managed-updates</code> sets it up.</li>
+<code>PATH</code>). This is the service's start command; <code>service install</code> sets it up.</li>
+<li><code>update check [--json] [--pool]</code>: is a newer release out? Read-only: compares the running version with the
+newest the source offers and stages nothing. Exit status 0 up to date, 10 an update is available, 1 the check failed.</li>
+<li><code>update now [--no-restart]</code>: take the update now (stage the bundle, or have the TAUR helper install the
+package), then drain and restart into it on trial, with no window and no jitter. <code>--no-restart</code> only stages it.</li>
+<li><code>update pool [--pin HEX --root FILE] [--check | --dry-run] [--timeout 20m]</code>: update every node of the pool
+over Weirdnet at once, each with its own trial and rollback, showing each node's progress and then a table of before,
+after and result. Nodes with no pinned root get <code>--pin</code>/<code>--root</code> first; a node pinned to another root
+refuses, and a pinned root is never replaced. <code>--check</code> shows what would happen and changes nothing. Exit
+status 2 when a node failed, rolled back or could not be reached. Nodes take it from your linked devices, or only from the
+peer ids in <code>[update] pool_callers</code>.</li>
+<li><code>sudo ymirctl update setup-taur [--user NAME]</code> (Arch, <code>ymir-bin</code> or <code>ymir-cuda-bin</code>): set
+up the root-side helper the <code>taur</code> source upgrades through, then set <code>[update] source = "taur"</code>.
+<code>ymird</code> only asks the TAUR server for the newest version and pokes the helper; the helper downloads that
+release's prebuilt package and signature from GitHub and installs it with <code>pacman -U</code> only if it is signed by
+the WeirdBrains package key built into Ymir. It never builds a recipe as root.</li>
 </ul>
+<p>Hands-off updates are on by default once a root is pinned (or the TAUR helper is set up). <code>node.toml</code>:</p>
+<pre><code>[update]
+auto = true            # check every interval and take new releases
+interval = "6h"
+restart = "auto"       # drain and restart into it under a service manager; "manual": stage only
+window = "02:00-05:00" # background restarts only in this local-time window (may wrap midnight; default any time)
+grace = "2m"           # the longest the drain waits for answers under way
+jitter = "10m"         # a random wait first, so the pool doesn't restart at once ("0s": off)
+source = "bundle"      # or "taur" (Arch packages, after setup-taur)
+pool_callers = []      # peer ids allowed to run `update pool` here (empty: any linked device)</code></pre>
+<p>A <code>ymird</code> installed by a package manager (under <code>/usr</code>, Nix or Homebrew) takes no bundles; update
+it with the package manager, or on Arch with the <code>taur</code> source.</p>
 <pre><code>ymirctl update trust --pin 3f9a...c1 --root root.signed
 ymirctl update stage ./ymir-0.3.1-bundle
 sudo systemctl restart ymird        # or restart the user service
-ymirctl update status</code></pre>
+ymirctl update status
+ymirctl update check &amp;&amp; echo "up to date"
+ymirctl update pool --check --pin 3f9a...c1 --root root.signed
+ymirctl update pool --pin 3f9a...c1 --root root.signed</code></pre>
 <p>Stage a bundle directory you built or received from the release signer, or fetch one from where it is published. A
 published bundle is the same directory over HTTPS (<code>manifest.env</code>, an optional <code>freshness.env</code>,
 root rotations as <code>roots/1.env</code>, <code>roots/2.env</code> and so on, and the files at their paths). A relay

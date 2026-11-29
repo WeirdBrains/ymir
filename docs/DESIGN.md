@@ -3429,6 +3429,24 @@ sizing (fit fixes in 0.3.0 and 0.3.1), MLX mock end-to-end tests, outside MCP se
     `interval = "6h"`, `feed`, `variant = "auto"`, `restart = true`; nothing happens without a pinned root.
     `ymirctl update check` does one check by hand. The restart doesn't wait for idle: requests in flight see the node
     go and resume elsewhere, as at any restart.
+  - Restart policy and pool updates (0.25.0, `ymir_core::{autoupdate, lifecycle, update_net, taur}`): the restart now
+    drains first. `[update] restart = "auto" | "manual"` (old `true`/`false` still read), `grace` (default `2m`, the
+    longest the drain waits for answers under way; new requests are refused so callers go elsewhere), `window`
+    (`HH:MM-HH:MM` local time, may wrap midnight) and `jitter` (default `10m`) apply to background updates only;
+    `update now`, `update pool` and `server restart` skip window and jitter. `ymird`'s run is split into
+    `lifecycle::before_start` (update trial bookkeeping, TAUR rollback), `after_start` (commit a serving trial) and
+    `serve_until_exit` (stop, update restart or requested restart → drain → `Exit::Restart` → exit 75), which the
+    testkit drives in-process with `Daemon::start_with(DaemonOptions { version, exe, managed })`. Units set
+    `RestartForceExitStatus=75`; launchd uses `KeepAlive.SuccessfulExit = false`. `ymirctl service install` starts
+    through `update boot --exec` by default. Package-managed binaries (`/usr` outside `/usr/local`, Nix, Homebrew) get
+    no bundles staged; on Arch, `[update] source = "taur"` asks the TAUR RPC for the newest `ymir-bin`/`ymir-cuda-bin`
+    and pokes a root helper (`update setup-taur`: `ymir-taur-upgrade.path`/`.service`, `/etc/ymir/taur.toml`,
+    `/var/lib/ymir-taur/request`) that installs only release packages whose detached signature `gpgv` accepts under
+    the compiled-in WeirdBrains package key. `/ymir/update/1` (roster devices, optionally `[update] pool_callers`)
+    answers status/check/now/pin over Weirdnet for `ymirctl update pool`, which runs every node in parallel, polls
+    each through its restart and reports updated / up to date / skipped / failed / rolled back (exit 2 unless all
+    are fine). A root is pinned only where none is (`--pin`/`--root`), never replaced. On boot the updater drops staged
+    and good releases not newer than the installed package (a package upgrade under an old staged update).
 - **Updating `ymirctl` and the engines with `ymird`:** the release directory may hold `ymirctl`, but only `ymird` is started from
   it; the service still calls the installed `ymirctl`.
 - **Self-update on a real machine** was not exercised: the tests run on one box with fake binaries and test keys.
