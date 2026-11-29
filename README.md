@@ -31,7 +31,9 @@ Three roles, placed freely (all on one box, or spread over any number of devices
   for Jan and scripts on `127.0.0.1`, or any `weirdnet-agent` app.
 
 Redis, Tailscale and a second machine are all optional. Models too big for one machine can be split
-across several (big mode, generalized).
+across several (big mode, generalized): a pooled model runs vLLM on a Ray cluster over a fast private
+link, starts on the first request, stops when idle, and shows in the catalog as one model served by its
+head (see "Pooled models" in [DESIGN](docs/DESIGN.md)).
 
 The chat client, **Bragi**, has its own repo. Its desktop (GPUI) and phone (Flutter) apps work exactly
 the same way: both get their models from the Ymir cloud and send prompts across it, through one
