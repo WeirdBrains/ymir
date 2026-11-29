@@ -54,6 +54,7 @@ pub mod train_job;
 pub mod train_jobs_ctl;
 pub mod train_net;
 pub mod update;
+pub mod update_net;
 pub mod update_publish;
 pub mod upload;
 pub mod upload_net;

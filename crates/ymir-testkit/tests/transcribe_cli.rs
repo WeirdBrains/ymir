@@ -81,6 +81,7 @@ async fn node(home: &Path, limits: MediaLimits) -> Supervisor {
         jobs: None,
         blobs: None,
         exit: Arc::new(tokio::sync::Notify::new()),
+        update: ymir_core::update_net::UpdateService::for_home("test", ymir_core::Paths::new(std::env::temp_dir().join("ymir-update-unused"))),
     });
     let paths = Paths::new(home.to_path_buf());
     std::fs::create_dir_all(paths.state()).unwrap();

@@ -84,6 +84,10 @@ pub struct UpdateSection {
     /// together don't restart together (`0s` turns it off). `ymirctl update check` skips it.
     #[serde(default = "ten_minutes")]
     pub jitter: String,
+    /// Who may update this node over Weirdnet (`ymirctl update pool`): peer ids of the owner's
+    /// linked devices. Empty (the default): any of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_callers: Vec<String>,
 }
 
 /// `[update] restart`.
@@ -165,6 +169,7 @@ impl Default for UpdateSection {
             window: None,
             grace: two_minutes(),
             jitter: ten_minutes(),
+            pool_callers: Vec::new(),
         }
     }
 }
@@ -727,6 +732,7 @@ pub struct UpdateControl {
     pub exe: PathBuf,
     restart: tokio::sync::Notify,
     restarting: std::sync::atomic::AtomicBool,
+    scheduled: std::sync::atomic::AtomicBool,
     busy: tokio::sync::Mutex<()>,
     http: Option<reqwest::Client>,
 }
@@ -746,6 +752,7 @@ impl UpdateControl {
             exe: std::env::current_exe().unwrap_or_default(),
             restart: tokio::sync::Notify::new(),
             restarting: std::sync::atomic::AtomicBool::new(false),
+            scheduled: std::sync::atomic::AtomicBool::new(false),
             busy: tokio::sync::Mutex::new(()),
             http,
         })
@@ -783,11 +790,20 @@ impl UpdateControl {
         check_available(&self.paths, &self.cfg, &self.running, &self.exe, self.http()?).await
     }
 
-    /// Ask `ymird` to drain and restart now (once).
-    pub fn request_restart(&self) {
+    /// Ask `ymird` to drain and restart now (once). `scheduled`: the background update, which
+    /// first waits while another node of the pool is draining (so model nodes that took a
+    /// release together don't all go down together); an operator's `update now` or `update pool`
+    /// doesn't wait.
+    pub fn request_restart(&self, scheduled: bool) {
         if !self.restarting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.scheduled.store(scheduled, std::sync::atomic::Ordering::SeqCst);
             self.restart.notify_one();
         }
+    }
+
+    /// Whether the restart asked for is the background one (see [`Self::request_restart`]).
+    pub fn scheduled(&self) -> bool {
+        self.scheduled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn restart_pending(&self) -> bool {
@@ -798,23 +814,41 @@ impl UpdateControl {
         self.restart.notified().await;
     }
 
-    /// `ymirctl update now`: update, then (with `restart`) restart right away; no jitter and no
-    /// window. Returns one line for the operator.
-    pub async fn update_now(&self, restart: bool) -> Result<String> {
+    /// `ymirctl update now` (and `update pool`): update, then (with `restart`) restart right
+    /// away; no jitter, no window and no waiting on other nodes.
+    pub async fn update_now(&self, restart: bool) -> Result<NowResult> {
         let o = self.update_once().await?;
         let line = describe(&Ok(o.clone()));
-        Ok(match o {
-            Outcome::Staged { .. } | Outcome::Installed { .. } if restart => match self.restart_blocker() {
-                None => {
-                    self.request_restart();
-                    format!("{line}; draining and restarting into it")
-                }
-                Some(why) => format!("{line}; not restarting: {why}. It runs at the next start"),
-            },
-            Outcome::Staged { .. } | Outcome::Installed { .. } => format!("{line}; it runs at the next start"),
-            _ => line,
+        let target = match &o {
+            Outcome::Staged { version, .. } => Some(version.to_string()),
+            Outcome::Installed { version } => {
+                version.split_whitespace().last().and_then(|v| crate::taur::ArchVersion::parse(v).ok()).map(|v| v.pkgver.to_string())
+            }
+            _ => None,
+        };
+        if target.is_none() {
+            return Ok(NowResult { line, target, restarting: false });
+        }
+        if !restart {
+            return Ok(NowResult { line: format!("{line}; it runs at the next start"), target, restarting: false });
+        }
+        Ok(match self.restart_blocker() {
+            None => {
+                self.request_restart(false);
+                NowResult { line: format!("{line}; draining and restarting into it"), target, restarting: true }
+            }
+            Some(why) => NowResult { line: format!("{line}; not restarting: {why}. It runs at the next start"), target, restarting: false },
         })
     }
+}
+
+/// What [`UpdateControl::update_now`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowResult {
+    pub line: String,
+    /// The version staged or installed.
+    pub target: Option<String>,
+    pub restarting: bool,
 }
 
 /// A random wait in `[0, max)`.
@@ -874,7 +908,7 @@ pub async fn run(ctl: Arc<UpdateControl>) {
                 let j = jitter(cfg.jitter().unwrap_or_default());
                 tracing::info!("self-update: {what}; draining and restarting into it in {}s (rolls back if it doesn't come up)", j.as_secs());
                 tokio::time::sleep(j).await;
-                ctl.request_restart();
+                ctl.request_restart(true);
                 return;
             }
             Err(e) => tracing::warn!("self-update check failed: {e:#}"),

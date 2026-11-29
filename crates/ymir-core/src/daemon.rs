@@ -180,6 +180,12 @@ pub struct Daemon {
     exit: Arc<tokio::sync::Notify>,
     /// This node's part of split-model groups, stopped on shutdown.
     group_workers: Option<Arc<RpcWorkers>>,
+    /// The model role, drained before an update's restart.
+    model_node: Option<Arc<LocalModelNode>>,
+    /// The app role's bridge, which finishes its requests when asked to stop.
+    bridge_task: Option<JoinHandle<()>>,
+    /// Self-update: settings, state, and the restart an update asks for.
+    update: Arc<crate::autoupdate::UpdateControl>,
 }
 
 /// (device, inode) of a file, to tell our socket from a successor's.
@@ -309,6 +315,7 @@ impl Daemon {
         }
         let mut serving: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
         let mut models_service = None;
+        let mut bridge_task = None;
 
         // Weirdnet: the roles reach the user's other devices.
         let network = Network::start(&cfg, &paths).await?;
@@ -318,6 +325,20 @@ impl Daemon {
             n.membership.set_context_sync(true);
             crate::context::ContextStore::new(n.membership.clone())
         });
+        // Updates: this node's state, `ymirctl update now`, and `/ymir/update/1` for `update pool`.
+        let update_ctl = crate::autoupdate::UpdateControl::new(
+            paths.clone(),
+            cfg.update.clone(),
+            semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is semver"),
+        );
+        let update_service = Arc::new(crate::update_net::UpdateService::new(name.clone(), update_ctl.clone()));
+        if let Some(net) = &network {
+            let svc = crate::update_net::UpdateService::new(name.clone(), update_ctl.clone());
+            match remote::serve_update(&net.node, &net.membership, &cfg.update.pool_callers, svc) {
+                Ok(server) => serving.push(Box::new(server)),
+                Err(e) => tracing::warn!("serving updates on Weirdnet: {e}"),
+            }
+        }
         if let Some(net) = &network {
             tasks.push(net.sync_loop(std::time::Duration::from_secs(cfg.network.sync_secs.max(1)), stop_rx.clone()));
             if let Some((blobs, _)) = &net.blobs {
@@ -528,7 +549,8 @@ impl Daemon {
             let addr = bridge.local_addr()?;
             bridge_addr = Some(addr);
             let mut rx = stop_rx.clone();
-            tasks.push(tokio::spawn(async move {
+            // Kept apart from `tasks`: an update's drain waits for it to finish its requests.
+            bridge_task = Some(tokio::spawn(async move {
                 let shutdown = async move {
                     let _ = rx.wait_for(|s| *s).await;
                 };
@@ -549,7 +571,7 @@ impl Daemon {
             bridge_port: bridge_addr.map(|a| a.port()),
             main_model,
             coordinator: coordinator.clone(),
-            model_node,
+            model_node: model_node.clone(),
             alerter,
             network: network.as_ref().map(|n| (n.membership.clone(), n.node.clone())),
             models: network.as_ref().map(|n| Arc::new(remote::models_hub(&n.node, &n.membership, &n.hints, &ropts, &name, models_service))),
@@ -559,10 +581,28 @@ impl Daemon {
             context,
             pool: app_pool,
             exit: exit.clone(),
+            update: update_service,
         });
         tasks.push(tokio::spawn(control::serve(listener, handler, stop_rx)));
         tracing::info!(node = %name, roles = ?roles.names(), "ymird started");
-        Ok(Self { name, bridge_addr, coordinator, paths, supervisor, stop, tasks, socket_id, reaper, serving, network, exit, group_workers })
+        Ok(Self {
+            name,
+            bridge_addr,
+            coordinator,
+            paths,
+            supervisor,
+            stop,
+            tasks,
+            socket_id,
+            reaper,
+            serving,
+            network,
+            exit,
+            group_workers,
+            model_node,
+            bridge_task,
+            update: update_ctl,
+        })
     }
 
     /// Resolves when a `shutdown` control request arrives (`ymirctl service stop` on a Windows
@@ -571,13 +611,68 @@ impl Daemon {
         self.exit.notified().await;
     }
 
+    /// This node's self-update ([`crate::autoupdate::UpdateControl`]): `ymird` runs its schedule
+    /// and waits on its restart.
+    pub fn update_control(&self) -> Arc<crate::autoupdate::UpdateControl> {
+        self.update.clone()
+    }
+
+    /// Other model nodes of the pool that are draining (restarting into an update, or drained
+    /// by an operator), as this node's inference role sees them.
+    pub fn others_draining(&self) -> Vec<String> {
+        let me = self.model_node.as_ref().map(|n| n.name().to_string()).unwrap_or_else(|| self.name.clone());
+        self.coordinator
+            .as_ref()
+            .map(|c| c.nodes().into_iter().filter(|n| n.name() != me && n.draining()).map(|n| n.name().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Before an update's restart: with `wait_for_pool` (the background update), first wait while
+    /// another model node of the pool is draining (at most `max_wait`), so nodes don't all go
+    /// down together; then stop taking new requests (the model role drains, which the pool sees,
+    /// and the bridge stops accepting) and let the ones under way finish, at most `grace`. The
+    /// leases this node holds are let go in [`Daemon::shutdown`], which comes next.
+    pub async fn drain_for_update(&mut self, grace: std::time::Duration, wait_for_pool: bool, max_wait: std::time::Duration) {
+        use std::time::Instant;
+        if wait_for_pool {
+            let until = Instant::now() + max_wait;
+            loop {
+                let busy = self.others_draining();
+                if busy.is_empty() {
+                    break;
+                }
+                if Instant::now() >= until {
+                    tracing::warn!(nodes = ?busy, "update: still draining after {}s; restarting anyway", max_wait.as_secs());
+                    break;
+                }
+                tracing::info!(nodes = ?busy, "update: waiting for other nodes to finish their restart first");
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        }
+        let deadline = Instant::now() + grace;
+        tracing::info!("update: draining (at most {}s) before the restart", grace.as_secs());
+        if let Some(n) = &self.model_node {
+            match tokio::time::timeout(grace, n.drain(true)).await {
+                Ok(Ok(())) => tracing::info!("update: the model role is drained"),
+                Ok(Err(e)) => tracing::warn!("update: draining the model role: {e}"),
+                Err(_) => tracing::warn!("update: requests still running after {}s; restarting anyway", grace.as_secs()),
+            }
+        }
+        let _ = self.stop.send(true);
+        if let Some(t) = &self.bridge_task {
+            while !t.is_finished() && Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+
     /// Stops the bridge and control socket, then every engine.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         if let Some(r) = &self.reaper {
             r.abort();
         }
-        for t in self.tasks {
+        for t in self.tasks.into_iter().chain(self.bridge_task) {
             t.abort();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
         }

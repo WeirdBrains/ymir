@@ -307,7 +307,19 @@ pub fn models_hub(
     let me = Target { peer: node.peer_id().to_string(), label: name.to_string(), local: true };
     let uploads = crate::upload_net::UploadsClient::new(Arc::new(dialer(node, hints)), Some(encode_cert(&m.our_cert())));
     let rollouts = crate::rollouts_net::RolloutsClient::new(Arc::new(dialer(node, hints)), Some(encode_cert(&m.our_cert())));
-    ModelsHub::new(local.map(|s| (me, s)), dir, client).with_uploads(uploads).with_rollouts(rollouts)
+    let updates = crate::update_net::UpdateClient::new(Arc::new(dialer(node, hints)), Some(encode_cert(&m.our_cert())));
+    ModelsHub::new(local.map(|s| (me, s)), dir, client).with_uploads(uploads).with_rollouts(rollouts).with_updates(updates)
+}
+
+/// Serves `/ymir/update/1`: the owner's linked devices (narrowed to `allow`, `[update]
+/// pool_callers`) read this node's update state and update it (`ymirctl update pool`).
+pub fn serve_update(
+    node: &Arc<SyncNode>,
+    m: &Membership,
+    allow: &[String],
+    service: crate::update_net::UpdateService,
+) -> Result<crate::update_net::UpdateServer, RemoteError> {
+    crate::update_net::UpdateServer::start(node, Arc::new(service.with_auth(role_auth(m, allow))))
 }
 
 /// The `ymird` side of `ymirctl train run --node`: runs on the user's other model nodes over

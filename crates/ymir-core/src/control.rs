@@ -221,6 +221,15 @@ pub enum ControlRequest {
     /// Stop `ymird` cleanly (engines too), as SIGTERM does. Local transport only: this is how
     /// `ymirctl service stop` stops a Windows scheduled task, which has no signal to send.
     Shutdown,
+    /// An update operation (`ymirctl update now`, `update check`, `update pool`): on this node
+    /// (`node` unset), or over Weirdnet on the device `node` names (`/ymir/update/1`).
+    Update {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        update: crate::update_net::Op,
+    },
+    /// The devices `ymirctl update pool` asks: every active device on the roster, this one too.
+    UpdateTargets,
 }
 
 fn user() -> String {
@@ -352,6 +361,12 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlResponse {
     pub ok: bool,
+    /// The answer to [`ControlRequest::Update`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<crate::update_net::Reply>,
+    /// The answer to [`ControlRequest::UpdateTargets`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_targets: Vec<crate::models::Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,6 +574,8 @@ pub struct ConversationView {
 impl ControlResponse {
     fn ok(message: impl Into<String>) -> Self {
         Self {
+            update: None,
+            update_targets: Vec::new(),
             ok: true,
             message: Some(message.into()),
             status: None,
@@ -580,6 +597,8 @@ impl ControlResponse {
     }
     fn err(message: impl Into<String>) -> Self {
         Self {
+            update: None,
+            update_targets: Vec::new(),
             ok: false,
             message: Some(message.into()),
             status: None,
@@ -735,6 +754,8 @@ pub struct ControlHandler {
     pub blobs: Option<Arc<crate::blobs_net::BlobsClient>>,
     /// Woken by [`ControlRequest::Shutdown`]; `ymird` waits on it next to its signals.
     pub exit: Arc<tokio::sync::Notify>,
+    /// This node's updates (`ymirctl update now`, `update check`, `update pool`).
+    pub update: Arc<crate::update_net::UpdateService>,
 }
 
 impl ControlHandler {
@@ -927,6 +948,34 @@ impl ControlHandler {
             ControlRequest::TranscribeTarget { model } => self.transcribe_target(model.as_deref()).await,
             ControlRequest::Speak(_) => ControlResponse::err("a speech request returns audio: send it over the control socket"),
             ControlRequest::SpeakTarget(job) => self.speak_target(job).await,
+            ControlRequest::Update { node, update: op } => {
+                let local = match &node {
+                    None => true,
+                    Some(n) => n == &self.node || self.models.as_ref().and_then(|h| h.resolve(n).ok()).is_some_and(|t| t.local),
+                };
+                let reply = if local {
+                    self.update.handle(&op).await
+                } else {
+                    let Some(hub) = &self.models else {
+                        return ControlResponse::err("updating other nodes over Weirdnet needs a device identity on this node (see `ymirctl pool link`)");
+                    };
+                    match hub.update(node.as_deref().unwrap_or_default(), op).await {
+                        Ok(r) => r,
+                        Err(e) => return ControlResponse::err(e),
+                    }
+                };
+                let mut resp = ControlResponse::ok("update");
+                resp.update = Some(reply);
+                resp
+            }
+            ControlRequest::UpdateTargets => {
+                let mut resp = ControlResponse::ok("devices");
+                resp.update_targets = match &self.models {
+                    Some(h) => h.devices(),
+                    None => vec![crate::models::Target { peer: String::new(), label: self.node.clone(), local: true }],
+                };
+                resp
+            }
             ControlRequest::Shutdown => {
                 tracing::info!("shutdown requested over the control socket");
                 self.exit.notify_one();
@@ -996,6 +1045,8 @@ impl ControlHandler {
                     .collect();
                 ControlResponse {
                     ok: true,
+                    update: None,
+                    update_targets: Vec::new(),
                     message: None,
                     chat: None,
                     conversations: Vec::new(),
