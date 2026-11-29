@@ -283,6 +283,29 @@ impl Daemon {
             let plans = crate::kvfit::plan_launches(&mut launches, &budget, &cfg.models_dir());
             crate::kvfit::log_plans(&plans);
             let explicit: std::collections::HashSet<String> = plans.iter().filter(|p| p.explicit).map(|p| p.id.clone()).collect();
+            // vLLM reserves only what its model needs at the context planned above (weights, KV
+            // for its context and sequences, runtime and CUDA graphs, a vision encoder), never
+            // vLLM's share of the whole machine; a model that can't be sized is not served.
+            let sizing = Arc::new(crate::vllm_reserve::VllmSizing::new(&launches, &cfg.vllm_overrides(), budget.pool_bytes, &cfg.models_dir()));
+            launches.retain_mut(|l| {
+                if !crate::vllm_reserve::sized_here(l) {
+                    return true;
+                }
+                match sizing.apply(l) {
+                    Ok(r) => {
+                        tracing::info!(model = %l.id, "vLLM reserves {}", r.line());
+                        true
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            model = %l.id,
+                            "not served: its vLLM reservation can't be sized ({e:#}); `ymirctl models pull {}` saves its config.json and weight size, or set gpu_memory_utilization on it",
+                            l.source
+                        );
+                        false
+                    }
+                }
+            });
             model_hw = Some((hw.clone(), budget));
             // Split models (M7): the leader's llama-server is wrapped, and appears when a group is up.
             let key = group::load_or_create_key(&paths.state().join("split.key")).with_context(|| "creating the split-model key")?;
@@ -303,10 +326,11 @@ impl Daemon {
             }
             // At load time, contexts follow what runs beside them (`ctxplan`).
             let probe = Arc::new(crate::ctxplan::SystemProbe::new(&hw, &budget));
-            let planner = Arc::new(crate::ctxplan::Planner::new(sup.clone(), budget, probe, cfg.models_dir(), &explicit));
+            let planner = Arc::new(crate::ctxplan::Planner::new(sup.clone(), budget, probe, cfg.models_dir(), &explicit).with_sizing(sizing.clone()));
             planner_task = Some(planner.spawn_keeper());
             let node = Arc::new(LocalModelNode::new(&name, sup, &launches));
             node.set_planner(planner);
+            node.set_sizing(sizing);
             node.set_revisions(cfg.revisions().into_iter().map(|(id, rev, _)| (id, rev)));
             for (id, origin, license) in cfg.origins() {
                 node.set_origin(&id, origin, license);
@@ -512,8 +536,13 @@ impl Daemon {
         // Idle unload.
         let reaper = supervisor.as_ref().map(|sup| sup.spawn_reaper(std::time::Duration::from_secs(2)));
 
-        // Keep the stand-in warm.
-        if let (Some(c), Some(standin), true) = (&coordinator, cfg.standin(), cfg.inference.standin_warm) {
+        // Keep the stand-in warm, unless it is a vLLM model here: vLLM engines start only on a
+        // request for them (they hold their reservation while up), never with the daemon.
+        let standin_is_vllm = cfg.standin().is_some_and(|id| cfg.model.local.iter().any(|m| m.id == id && m.backend.as_deref() == Some("vllm")));
+        if standin_is_vllm && cfg.inference.standin_warm {
+            tracing::info!("stand-in {} is a vLLM model: it starts on its first request, not with ymird", cfg.standin().unwrap_or_default());
+        }
+        if let (Some(c), Some(standin), true, false) = (&coordinator, cfg.standin(), cfg.inference.standin_warm, standin_is_vllm) {
             let c = c.clone();
             tasks.push(tokio::spawn(async move {
                 match c.load(&standin, None, false).await {

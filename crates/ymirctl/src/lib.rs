@@ -1160,7 +1160,11 @@ async fn status(paths: &Paths, out: &mut dyn Write, json: bool) -> Result<()> {
         if m.crashes > 0 {
             extra.push_str(&format!(", {} crashes", m.crashes));
         }
+        extra.push_str(&keep_warm_note(m));
         writeln!(out, "  {:<24} {:<10} {:<9} on {} ({}, {} in flight{extra})", m.id, m.purpose, state, m.node, m.engine.name(), m.in_flight)?;
+        if let Some(r) = &m.reservation {
+            writeln!(out, "  {:<24} {r}", "")?;
+        }
     }
     if s.nodes.len() > 1 || s.nodes.iter().any(|n| !n.local) {
         writeln!(out, "Model nodes:")?;
@@ -1236,6 +1240,17 @@ pub fn speech_line(p: Option<&weirdnet_agent::speech::SpeechProfile>) -> String 
         parts.push(format!("up to {c} characters"));
     }
     if parts.is_empty() { String::new() } else { format!(": {}", parts.join(", ")) }
+}
+
+/// `, warm for 7m 3s more (keep_warm 10m 0s)` for a loaded model counting down to its unload,
+/// `, keep_warm 10m 0s` while it serves or is unloaded, nothing when it stays loaded.
+fn keep_warm_note(m: &ymir_core::control::NodeModel) -> String {
+    let Some(k) = m.keep_warm_secs else { return String::new() };
+    let k = server_cli::uptime(k);
+    match m.unload_in_secs {
+        Some(left) => format!(", warm for {} more (keep_warm {k})", server_cli::uptime(left)),
+        None => format!(", keep_warm {k}"),
+    }
 }
 
 fn write_nodes(out: &mut dyn Write, nodes: &[control::NodeSummary]) -> Result<()> {

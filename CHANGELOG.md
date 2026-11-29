@@ -52,6 +52,11 @@ All notable changes to Ymir are listed here. The format follows
   switch directories.
 - `ymirctl status` JSON (`StatusReport`) carries `started` (Unix seconds), and the control socket takes `Restart`
   (drain, then exit 75 for the service manager).
+- vLLM keep-warm: a vLLM model stops `[model] keep_warm` after its last request finishes (default `10m`; `30s`,
+  `2h`, `off` to stay loaded), and never while a request is in flight; a model's own `keep_warm` (the same setting as
+  `idle_ttl`, which it now also accepts) wins. `ymirctl status` shows the countdown ("warm for 7m 3s more (keep_warm
+  10m 0s)") and `NodeModel` carries `keep_warm_secs` and `unload_in_secs` (`weirdnet-backends` 0.4.13). It is the
+  same idle reaper that unloaded qwen3-vl-8b on m2 after its `idle_ttl = "1800s"`: one setting now, not two.
 
 ### Changed
 
@@ -61,7 +66,26 @@ All notable changes to Ymir are listed here. The format follows
   restart happens whatever `Restart=` says. Reinstall the service (`ymirctl service install`) to get both.
 - A package-managed install (pacman, dpkg, rpm, Nix, Homebrew) no longer stages signed bundles over files the package
   manager owns; `update check` says so and points pacman installs at the `taur` source.
-- Requires `weirdnet-agent` 0.5.12 and `weirdnet-backends` 0.4.12.
+- vLLM reserves only what its model needs: Ymir sets `--gpu-memory-utilization` for every vLLM model it starts from
+  that model's weights, plus the KV cache for its planned context times its concurrent sequences (`--max-num-seqs`,
+  else `slots`, else 1; `--kv-cache-dtype` counted), plus runtime headroom (1 GiB + 5% of the weights, + 1 GiB of
+  CUDA graphs unless `--enforce-eager`), plus 3 GiB for the vision encoder of a model that reads images or video,
+  over the node's GPU memory (unified memory on a Spark), rounded up to a hundredth (at most 0.95). A transcriber or
+  embedding model counts its weights, 1 GiB of KV and the runtime. vLLM's own default (0.9 of the machine: about
+  111 GB for qwen3-vl-8b on m2) is never used: a vLLM model whose size can't be read (not in its folder, not pulled
+  with `ymirctl models pull`, not in the Hugging Face cache) is not served, and ymird logs why and how to fix it
+  (`ymirctl models pull REPO` saves its `config.json` and weight size). `gpu_memory_utilization
+  = 0.3` on the model (or `--gpu-memory-utilization` in its `args`) overrides the sizing. The reservation and its
+  breakdown are logged at start and when the context planner changes the context, and shown under the model in
+  `ymirctl status` ("reserves 26.6 GiB (0.21 of 128.0 GiB): weights 16.3 GiB + KV 4.5 GiB (32768 tokens x 1 seq) +
+  runtime 2.8 GiB + vision encoder 3.0 GiB"; `NodeModel::reservation`). The context planner holds a vLLM context to
+  the override, else 0.95 of the node, instead of 0.9.
+- vLLM engines start only on demand, on the first request for their model, never with ymird: a stand-in that is a
+  vLLM model is no longer loaded at start by `standin_warm` (placement replicas, which an operator lists on purpose,
+  still load).
+- Registering a vLLM model (`ymirctl models pull`, setup) no longer writes `idle_ttl = "1800s"`; it follows
+  `[model] keep_warm`.
+- Requires `weirdnet-agent` 0.5.12 and `weirdnet-backends` 0.4.13.
 
 ### Fixed
 
@@ -96,6 +120,12 @@ All notable changes to Ymir are listed here. The format follows
 - Testkit `update_pool`: four nodes: the asking node and a pinned node update, a node with no root is pinned and
   updates, a node pinned to another root refuses and keeps its pin, a node whose release never serves rolls back
   alone; `--check` changes nothing; exit status 2.
+- Testkit `vllm_keep_warm` (mock vLLM): not started with ymird; the first request starts it with one sized
+  `--gpu-memory-utilization` (below 0.9, the one `ymirctl status` shows); the countdown in status; a request inside
+  the window starts it again; it stops after the window and the engine exits; a stream longer than the window is never
+  cut and the window starts when it ends. `speak_e2e` checks a Qwen3-VL folder's reservation counts its vision
+  encoder. Unit tests for the sizing math (`vllm_reserve`): utilization rounding and bounds, qwen3-vl-8b at 32768
+  tokens, sequences, fp8 KV, `--enforce-eager`, transcribers, refusals, overrides and re-sizing.
 
 ## [0.24.0] - 2026-11-28
 

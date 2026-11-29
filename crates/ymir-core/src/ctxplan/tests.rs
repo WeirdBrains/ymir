@@ -30,7 +30,7 @@ fn gemma_running(in_flight: usize, idle: Duration) -> Resident {
 }
 
 fn ask<'a>(l: &'a ModelLaunch, r: &'a Resolved) -> Ask<'a> {
-    Ask { launch: l, resolved: r, explicit: false }
+    Ask { launch: l, resolved: r, explicit: false, vllm_cap: crate::vllm_reserve::MAX_UTILIZATION }
 }
 
 const LONG: Duration = Duration::from_secs(600);
@@ -130,7 +130,7 @@ fn an_explicit_context_is_kept_and_may_still_make_room() {
     let b = spark_budget();
     let (mut l, r) = ink();
     l.context = Some(1_048_576);
-    let a = Ask { launch: &l, resolved: &r, explicit: true };
+    let a = Ask { launch: &l, resolved: &r, explicit: true, vllm_cap: crate::vllm_reserve::MAX_UTILIZATION };
     // It doesn't fit beside an idle neighbour: the neighbour goes, the context stays, with a warning.
     let d = decide(&a, &[gemma_running(0, LONG)], &b, None, GRACE, true);
     assert_eq!(d.context, 1_048_576);
@@ -138,7 +138,7 @@ fn an_explicit_context_is_kept_and_may_still_make_room() {
     assert!(d.short && d.note.contains("may not fit"), "{}", d.note);
     // A small explicit context that fits: nothing unloaded.
     l.context = Some(32_768);
-    let a = Ask { launch: &l, resolved: &r, explicit: true };
+    let a = Ask { launch: &l, resolved: &r, explicit: true, vllm_cap: crate::vllm_reserve::MAX_UTILIZATION };
     let d = decide(&a, &[gemma_running(0, LONG)], &b, None, GRACE, true);
     assert!(d.evict.is_empty() && !d.short && d.context == 32_768, "{d:?}");
 }
@@ -187,7 +187,8 @@ async fn the_planner_sets_the_context_the_catalog_reports_and_keeps_explicit_one
     planner.prepare("inkling-2-mini", false).await;
     let (_, r) = ink();
     let mut l = sup.launches().into_iter().find(|l| l.id == "inkling-2-mini").unwrap();
-    let want = decide(&Ask { launch: &l, resolved: &r, explicit: false }, &[], &budget, None, GRACE, false);
+    let want =
+        decide(&Ask { launch: &l, resolved: &r, explicit: false, vllm_cap: crate::vllm_reserve::MAX_UTILIZATION }, &[], &budget, None, GRACE, false);
     assert_eq!(context("inkling-2-mini"), Some(want.context));
     assert_eq!(want.context, 437_248);
     // Its other settings survive the re-add.
@@ -351,7 +352,7 @@ fn a_loaded_model_is_sized_with_its_own_memory_counted_back() {
     let embed = Resident { id: "qwen3-embedding-0.6b".into(), swap_group: None, bytes: GIB, in_flight: 0, loading: false, idle: LONG };
     let residents = [loaded.clone(), embed.clone()];
     let measured = Some(NODE_B_FREE - own - GIB);
-    let explicit = Ask { launch: &l, resolved: &r, explicit: true };
+    let explicit = Ask { launch: &l, resolved: &r, explicit: true, vllm_cap: crate::vllm_reserve::MAX_UTILIZATION };
     let d = preview(&explicit, &residents, &b, measured);
     assert!(!d.short, "{}", d.note);
     assert!(d.evict.is_empty(), "the embedding model is not unloaded for a context that fits: {d:?}");

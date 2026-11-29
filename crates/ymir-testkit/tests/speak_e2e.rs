@@ -46,6 +46,14 @@ impl Node {
                 "merge_size": 2, "processor_class": "Qwen3VLProcessor", "image_processor_type": "Qwen2VLImageProcessorFast"}"#,
         )
         .unwrap();
+        // Its text model's shape and 1 MiB of weights, so Ymir sizes its vLLM reservation.
+        std::fs::write(
+            vl_dir.join("config.json"),
+            r#"{"text_config": {"num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "hidden_size": 4096,
+                "max_position_embeddings": 32768, "torch_dtype": "bfloat16"}}"#,
+        )
+        .unwrap();
+        std::fs::write(vl_dir.join("model.safetensors"), vec![0u8; 1 << 20]).unwrap();
         let toml = format!(
             r#"[node]
 name = "speech-node"
@@ -317,5 +325,8 @@ async fn native_video_is_published_in_the_catalog_and_v1_models() {
     let status = ctl(&node.paths.home, &["status"]).await;
     let line = status.lines().find(|l| l.trim_start().starts_with("vl ")).unwrap_or_else(|| panic!("{status}"));
     assert!(line.contains("video") && line.contains("video up to 60 s") && line.contains("120 video frames per minute"), "{line}");
+    // Its vLLM reservation, sized for it with the vision encoder, on the next line.
+    let next = status.lines().skip_while(|l| !l.trim_start().starts_with("vl ")).nth(1).unwrap_or_default();
+    assert!(next.trim_start().starts_with("reserves ") && next.contains("+ vision encoder 3.0 GiB"), "{status}");
     node.daemon.shutdown().await;
 }

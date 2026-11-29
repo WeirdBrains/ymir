@@ -81,6 +81,10 @@ ymirctl update pool --pin HEX --root FILE    # every node at once, pinning the r
 sudo ymirctl update setup-taur               # Arch (ymir-bin): updates through pacman; then [update] source = "taur"
 ```
 
+A vLLM model reserves only what it needs: Ymir sets `--gpu-memory-utilization` from its weights, the KV cache for its
+context and sequences, runtime headroom and (for vision models) the encoder, never vLLM's 0.9 of the machine;
+`ymirctl status` shows the reservation and how long an idle engine stays warm.
+
 The bridge serves `/v1/models`, `/v1/chat/completions`, `/v1/completions` and `/v1/embeddings`.
 While a big model loads, a stand-in can answer (flagged with `x-weirdnet-standin`; send
 `x-wait: true`, or `ymirctl chat --wait`, to wait for the real model). Some `node.toml` settings:
@@ -94,6 +98,14 @@ idle_ttl = "10m"                      # unload when idle
 [[model.local]]
 id = "smollm2-360m"
 role = "standin"                      # answers while the main model cold-starts
+
+[[model.local]]
+id = "qwen3-vl-8b"
+backend = "vllm"                      # starts on its first request, stops keep_warm after its last
+file = "Qwen/Qwen3-VL-8B-Instruct"
+video = true
+# keep_warm = "30m"                   # this model only; [model] keep_warm = "10m" is the default
+# gpu_memory_utilization = 0.3        # override the reservation Ymir sizes for it
 
 [[model.local]]
 id = "qwen2.5-7b"

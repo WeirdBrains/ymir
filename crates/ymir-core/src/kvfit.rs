@@ -63,8 +63,6 @@ const SCORE_COPIES: u64 = 1;
 /// mask, and the i32 relative positions where there is a bias (llama.cpp measured ~6).
 const MASK_BYTES: u64 = 4;
 const REL_POS_BYTES: u64 = 4;
-/// The share of GPU memory vLLM takes unless `--gpu-memory-utilization` says otherwise.
-const VLLM_UTILIZATION: f64 = 0.9;
 /// How many header bytes [`gguf_shape`] reads at most (tokenizer vocabularies are the bulk).
 const HEADER_LIMIT: u64 = 64 << 20;
 
@@ -615,6 +613,31 @@ fn gguf_weights(source: &Path) -> u64 {
     }
 }
 
+/// A vLLM model's `config.json` and the bytes of its weights: from its folder, from what
+/// `ymirctl models pull` recorded (`models_dir/vllm/<owner>--<name>`), or from the Hugging Face
+/// cache.
+pub fn vllm_files(l: &ModelLaunch, models_dir: &Path) -> Result<(PathBuf, u64)> {
+    let p = Path::new(&l.source);
+    if p.is_dir() {
+        return Ok((p.join("config.json"), safetensors_bytes(p)));
+    }
+    let meta = vllm_meta_dir(models_dir, &l.source);
+    if meta.join("config.json").is_file() {
+        let w = std::fs::read_to_string(meta.join("weights")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        return Ok((meta.join("config.json"), w));
+    }
+    let repo = hf_hub_cache().map(|c| c.join(format!("models--{}", l.source.replace('/', "--")))).ok_or_else(|| anyhow!("no Hugging Face cache"))?;
+    let rev = std::fs::read_to_string(repo.join("refs/main")).ok().map(|s| s.trim().to_string());
+    let snap = match rev {
+        Some(r) => repo.join("snapshots").join(r),
+        None => std::fs::read_dir(repo.join("snapshots"))
+            .ok()
+            .and_then(|mut rd| rd.find_map(|e| e.ok().map(|e| e.path())))
+            .ok_or_else(|| anyhow!("{} is not in {} or the Hugging Face cache", l.source, meta.display()))?,
+    };
+    Ok((snap.join("config.json"), safetensors_bytes(&snap)))
+}
+
 /// Reads `l`'s shape: the GGUF header for llama.cpp; for vLLM the `config.json` in a local model
 /// folder, the one `ymirctl models pull` saved, or the Hugging Face cache's.
 pub fn resolve(l: &ModelLaunch, models_dir: &Path) -> Result<Resolved> {
@@ -627,29 +650,7 @@ pub fn resolve(l: &ModelLaunch, models_dir: &Path) -> Result<Resolved> {
             Ok(Resolved { shape, weights: gguf_weights(p) + mmproj + crate::adapters::bytes(l) })
         }
         EngineKind::Vllm => {
-            let p = Path::new(&l.source);
-            let (config, weights) = if p.is_dir() {
-                (p.join("config.json"), safetensors_bytes(p))
-            } else {
-                let meta = vllm_meta_dir(models_dir, &l.source);
-                if meta.join("config.json").is_file() {
-                    let w = std::fs::read_to_string(meta.join("weights")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-                    (meta.join("config.json"), w)
-                } else {
-                    let repo = hf_hub_cache()
-                        .map(|c| c.join(format!("models--{}", l.source.replace('/', "--"))))
-                        .ok_or_else(|| anyhow!("no Hugging Face cache"))?;
-                    let rev = std::fs::read_to_string(repo.join("refs/main")).ok().map(|s| s.trim().to_string());
-                    let snap = match rev {
-                        Some(r) => repo.join("snapshots").join(r),
-                        None => std::fs::read_dir(repo.join("snapshots"))
-                            .ok()
-                            .and_then(|mut rd| rd.find_map(|e| e.ok().map(|e| e.path())))
-                            .ok_or_else(|| anyhow!("{} is not in {} or the Hugging Face cache", l.source, meta.display()))?,
-                    };
-                    (snap.join("config.json"), safetensors_bytes(&snap))
-                }
-            };
+            let (config, weights) = vllm_files(l, models_dir)?;
             let text = std::fs::read_to_string(&config).with_context(|| format!("reading {}", config.display()))?;
             let v: Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", config.display()))?;
             if weights == 0 {
@@ -699,15 +700,12 @@ pub fn cost(r: &Resolved, l: &ModelLaunch) -> u64 {
 
 /// The bytes `l`'s context may grow into when `free` bytes are free for it (its weights still to
 /// load): its weights and their 10% come off, [`context_budget`] keeps the headroom, and vLLM is
-/// also held to its own pool (`--gpu-memory-utilization`, default 0.9, of the memory pool).
-pub fn room_for_context(r: &Resolved, l: &ModelLaunch, budget: &Budget, free: u64) -> u64 {
+/// also held to `vllm_cap` of the memory pool (the operator's `gpu_memory_utilization`, else
+/// [`crate::vllm_reserve::MAX_UTILIZATION`]; Ymir then sizes vLLM's reservation to the context).
+pub fn room_for_context(r: &Resolved, l: &ModelLaunch, budget: &Budget, free: u64, vllm_cap: f64) -> u64 {
     let mut free = free.saturating_sub(footprint(r.weights, 0));
     if l.engine == EngineKind::Vllm {
-        let util = arg_value(&l.extra_args, &["--gpu-memory-utilization", "--gpu_memory_utilization"])
-            .and_then(|u| u.parse::<f64>().ok())
-            .filter(|u| *u > 0.0 && *u <= 1.0)
-            .unwrap_or(VLLM_UTILIZATION);
-        let pool = (budget.pool_bytes as f64 * util) as u64;
+        let pool = (budget.pool_bytes as f64 * vllm_cap.clamp(0.0, 1.0)) as u64;
         free = free.min(pool.saturating_sub(footprint(r.weights, 0)));
     }
     context_budget(free)
@@ -740,8 +738,9 @@ fn gib(b: u64) -> String {
 /// `budget` is the node's model memory. Models that can be resident together share it: each
 /// other swap group (or ungrouped model) counts with its largest member's weights (and KV, for an
 /// explicit context), and the memory left is split evenly among the automatic models that can be
-/// resident at once. vLLM is also held to its own pool (`--gpu-memory-utilization`, default 0.9,
-/// of the memory pool). Wrapped servers and MLX are left alone.
+/// resident at once. vLLM is also held to the operator's `--gpu-memory-utilization` when set, else
+/// [`crate::vllm_reserve::MAX_UTILIZATION`] of the memory pool; [`crate::vllm_reserve`] then
+/// sizes its reservation to the context planned here. Wrapped servers and MLX are left alone.
 pub fn plan_launches(launches: &mut [ModelLaunch], budget: &Budget, models_dir: &Path) -> Vec<Plan> {
     struct Item {
         resolved: Option<Resolved>,
@@ -829,7 +828,8 @@ pub fn plan_launches(launches: &mut [ModelLaunch], budget: &Budget, models_dir: 
             }
             continue;
         };
-        let kv_budget = room_for_context(&r, l, budget, budget.usable_bytes.saturating_sub(fixed)) / sharers;
+        let cap = crate::vllm_reserve::override_of(l, None).unwrap_or(crate::vllm_reserve::MAX_UTILIZATION);
+        let kv_budget = room_for_context(&r, l, budget, budget.usable_bytes.saturating_sub(fixed), cap) / sharers;
         let (fit, clamped) = fit_context(&r.shape, kv_budget, run);
         let trained = r.shape.trained;
         let full = trained.map_or(String::from("its trained length is unknown, so the fallback"), |t| format!("the trained length is {t}"));

@@ -332,6 +332,17 @@ pub struct NodeModel {
     /// else closed for a restricted license).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guests: Option<bool>,
+    /// For vLLM: the memory Ymir reserves for it and how (`weights 16.3 GiB + KV 4.5 GiB (32768
+    /// tokens x 1 seq) + runtime 1.8 GiB + vision 3.0 GiB = 25.6 GiB: 0.21 of 128.0 GiB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<String>,
+    /// How long it stays loaded after its last request finishes (`[model] keep_warm` or the
+    /// model's `idle_ttl`); absent when it stays loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_warm_secs: Option<u64>,
+    /// Seconds until it unloads, while it is loaded with no request in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unload_in_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1020,6 +1031,9 @@ impl ControlHandler {
                     .flat_map(|n| {
                         n.status().into_iter().map(|s| NodeModel {
                             revision: n.revision(&s.id),
+                            reservation: n.reservation(&s.id),
+                            keep_warm_secs: s.keep_warm_secs,
+                            unload_in_secs: s.unload_in_secs,
                             license: n.origin(&s.id).1.or_else(|| {
                                 crate::model_node::speaks(&s)
                                     .then(|| {

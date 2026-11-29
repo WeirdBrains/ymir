@@ -227,8 +227,8 @@ async fn ymird_bridge_serves_audio_routes() {
     let toml = format!(
         "[node]\nname = \"audio-node\"\n[roles]\nmodel = true\ninference = true\napp = true\n\
          [model]\nllamacpp = \"off\"\nvllm = \"system:{MOCK}\"\nmodels_dir = \"{}\"\n\
-         [[model.local]]\nid = \"whisper\"\nbackend = \"vllm\"\nfile = \"openai/whisper-large-v3\"\nrole = \"transcribe\"\n\
-         [[model.local]]\nid = \"chatty\"\nbackend = \"vllm\"\nfile = \"org/chatty\"\n\
+         [[model.local]]\nid = \"whisper\"\nbackend = \"vllm\"\nfile = \"openai/whisper-large-v3\"\nrole = \"transcribe\"\ngpu_memory_utilization = 0.1\n\
+         [[model.local]]\nid = \"chatty\"\nbackend = \"vllm\"\nfile = \"org/chatty\"\ngpu_memory_utilization = 0.3\n\
          [inference]\n[inference.alerts]\nprobe_secs = 3600\n[app.bridge]\nport = 0\nmax_request_bytes = {LIMIT}\n",
         models.display()
     );

@@ -170,7 +170,7 @@ async fn directories_adapters_and_projectors_are_uploaded_and_saved() -> Result<
     let lap_h = home(root, "lap", "inference", &[], &[], "")?;
     let first = Membership::create(&lap_h.paths.pool(), "lap")?;
     let gpu_h = home(root, "gpu", "model", &[], &["base"], "upload_keep_free = \"0\"\n")?;
-    let vbase = "[[model.local]]\nid = \"vbase\"\nbackend = \"vllm\"\nfile = \"Qwen/Qwen3-8B\"\nrole = \"main\"\nlora_slots = 2\n";
+    let vbase = "[[model.local]]\nid = \"vbase\"\nbackend = \"vllm\"\nfile = \"Qwen/Qwen3-8B\"\nrole = \"main\"\nlora_slots = 2\ngpu_memory_utilization = 0.3\n";
     let vl_h = home_with(
         root,
         "vl",

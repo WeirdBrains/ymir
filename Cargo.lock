@@ -5385,9 +5385,9 @@ dependencies = [
 
 [[package]]
 name = "weirdnet-backends"
-version = "0.4.12"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cff0f95aefa979639a720eecea46ceac4f774ad453b32880a9d47c672e0f23e"
+checksum = "a9f210b1213c979f96fb425a0a6114025c0c9ecc1f2859827eccfdc290b7f1d4"
 dependencies = [
  "async-trait",
  "axum",
