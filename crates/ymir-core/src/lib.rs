@@ -46,6 +46,7 @@ pub mod semcache_net;
 pub mod service;
 pub mod setup;
 pub mod tasks;
+pub mod taur;
 pub mod token;
 pub mod train;
 pub mod train_board;

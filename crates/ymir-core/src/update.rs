@@ -461,6 +461,42 @@ impl Updater {
         result
     }
 
+    /// Drops what an installed binary at `installed` has made obsolete: a staged (or on-trial)
+    /// update that is not newer, and a good release that is not newer (the installed binary
+    /// then runs again). This is what a package upgrade (pacman, dpkg, rpm, Homebrew) leaves
+    /// behind: without it a staged update that is never booted blocks every later check, and
+    /// `update boot` would start an older good release instead of the newer package. Returns
+    /// what was dropped, one line each.
+    pub fn reconcile(&mut self, installed: &Version) -> Result<Vec<String>> {
+        let mut dropped = Vec::new();
+        let pending = match &self.health.state {
+            HealthState::Staged { update_id } | HealthState::Trial { update_id, .. } => Some(update_id.clone()),
+            _ => None,
+        };
+        if let Some(id) = pending {
+            let v = self.active.pending.as_ref().filter(|p| p.id == id).map(|p| p.manifest.version.clone()).or_else(|| id_version(&id));
+            if let Some(v) = v.filter(|v| v <= installed) {
+                self.health.state = HealthState::Idle;
+                self.active.pending = None;
+                self.save_health()?;
+                self.save_active()?;
+                if self.active.good.as_deref() != Some(id.as_str()) {
+                    let _ = std::fs::remove_dir_all(self.release(&id));
+                }
+                dropped.push(format!("staged {id} ({v}) is not newer than the installed {installed}"));
+            }
+        }
+        if let Some(id) = self.active.good.clone()
+            && let Some(v) = id_version(&id).filter(|v| v <= installed)
+        {
+            self.active.good = None;
+            self.save_active()?;
+            let _ = std::fs::remove_dir_all(self.release(&id));
+            dropped.push(format!("good release {id} ({v}) is not newer than the installed {installed}"));
+        }
+        Ok(dropped)
+    }
+
     /// Call at the very start of each launch; the state is saved before the answer is acted on.
     pub fn boot(&mut self) -> Result<Boot> {
         let choice = self.health.begin_boot();
@@ -506,6 +542,29 @@ impl Updater {
             }
         }
         Ok(Some(id))
+    }
+}
+
+/// The version a published update id stands for (`com.weirdbrains.ymir-stable-SEQ`, see
+/// [`crate::update_publish::seq_for`]); `None` for other ids.
+pub fn id_version(id: &str) -> Option<Version> {
+    let seq: u64 = id.strip_prefix(&format!("{APP}-{CHANNEL}-"))?.parse().ok()?;
+    Some(Version::new(seq / 1_000_000, seq / 1_000 % 1_000, seq % 1_000))
+}
+
+/// For an installed binary (not one from `updates/releases/`): drops staged and good releases it
+/// made obsolete ([`Updater::reconcile`]), logging each. Does nothing without updater state.
+pub fn reconcile_installed(paths: &Paths, installed: &Version) {
+    if !dir(paths).join("health.json").exists() && !dir(paths).join("active.json").exists() {
+        return;
+    }
+    match Updater::open(paths, Timestamp::now()).and_then(|mut u| u.reconcile(installed)) {
+        Ok(lines) => {
+            for l in lines {
+                tracing::info!("self-update: dropped {l}");
+            }
+        }
+        Err(e) => tracing::warn!("self-update: checking staged releases: {e:#}"),
     }
 }
 
