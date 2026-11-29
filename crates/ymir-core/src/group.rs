@@ -555,6 +555,48 @@ impl RpcWorkers {
         }
     }
 
+    /// Every `every`: a group part here with a process that stopped by itself (or a Ray listener
+    /// off the link) is stopped whole, and `on_lost` is told, so the record drops the group and
+    /// the inference node takes the other members down (NCCL can't survive a lost member).
+    pub fn spawn_watch(self: &Arc<Self>, every: Duration, on_lost: Arc<dyn Fn(&str) + Send + Sync>) -> tokio::task::JoinHandle<()> {
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(w) = me.upgrade() else { return };
+                for (group, why) in w.reap_dead().await {
+                    tracing::warn!(group = %group, "group part here lost: {why}; stopping the rest of it");
+                    on_lost(&group);
+                }
+            }
+        })
+    }
+
+    /// Stops and forgets every group part here that has a process gone (or off the link).
+    pub async fn reap_dead(&self) -> Vec<(String, String)> {
+        let mut dead = Vec::new();
+        {
+            let mut g = self.groups.lock().await;
+            let names: Vec<String> = g.keys().cloned().collect();
+            for name in names {
+                let Some(procs) = g.get_mut(&name) else { continue };
+                let why = procs
+                    .iter_mut()
+                    .find_map(|p| if !p.running() { Some(format!("its {} exited", p.role)) } else { self.binds_ok(p).err().map(|e| e.to_string()) });
+                if let Some(why) = why {
+                    dead.push((name.clone(), why, g.remove(&name).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (name, why, procs) in dead {
+            self.parts.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+            stop_all(procs).await;
+            out.push((name, why));
+        }
+        out
+    }
+
     /// Stops every group here (the daemon is stopping).
     pub async fn down_all(&self) {
         self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1370,9 +1412,9 @@ impl crate::Coordinator {
                     continue;
                 }
                 tracing::warn!(model = %info.model, "split model group lost: {reason}; taking it down");
-                self.tear_down(&info).await;
                 let loss = GroupLoss { model: info.model.clone(), reason, at_ms: now_ms(), idle: false };
                 self.note_stop(loss.clone());
+                self.tear_down(&info).await;
                 lost.push(loss);
             }
         }
@@ -1416,7 +1458,6 @@ impl crate::Coordinator {
                 }
             }
             tracing::info!(model = %info.model, keep_warm_secs = keep.as_secs(), "pooled model idle: stopping every member");
-            self.tear_down(&info).await;
             let loss = GroupLoss {
                 model: info.model.clone(),
                 reason: format!("idle for {} (keep_warm)", crate::pooled::human_secs(keep.as_secs())),
@@ -1424,6 +1465,7 @@ impl crate::Coordinator {
                 idle: true,
             };
             self.note_stop(loss.clone());
+            self.tear_down(&info).await;
             out.push(loss);
         }
         out
@@ -1546,6 +1588,65 @@ mod tests {
         assert_eq!(plan_group(&policy(None), 12 * GIB, &c).unwrap().len(), 2);
         c[0].group_jobs = false;
         assert!(matches!(plan_group(&policy(None), 12 * GIB, &c), Err(PlanError::TooSmall { .. })));
+    }
+
+    #[test]
+    fn a_ray_group_wants_a_fast_link_unless_forced_and_members_check_unrated_links_themselves() {
+        let mut p = policy(None);
+        p.backend = RAY_BACKEND.into();
+        // 25 Gb/s passes llama.cpp RPC's 10 but not vllm-ray's 100.
+        let c = [cand("m1", 96, "10.100.40.1", None), cand("m2", 96, "10.100.40.2", Some(25.0))];
+        let e = plan_group(&p, 150 * GIB, &c).unwrap_err();
+        assert_eq!(e, PlanError::SlowLink("m2".into(), 25.0, RAY_MIN_GBPS));
+        assert!(e.to_string().contains("force = true"), "{e}");
+        p.force = true;
+        let g = plan_group(&p, 150 * GIB, &c).unwrap();
+        assert_eq!(plan_for(&p, &g, &g[1]).extra.get("force").map(String::as_str), Some("true"));
+        // An unrated link is planned; the member reads its interface's speed (link.min_gbps).
+        p.force = false;
+        let c = [cand("m1", 96, "10.100.40.1", None), cand("m2", 96, "10.100.40.2", None)];
+        let g = plan_group(&p, 150 * GIB, &c).unwrap();
+        let mut c2 = g[1].clone();
+        c2.interface = Some("enp1s0f1np1".into());
+        p.nccl_ib_hca = Some("rocep1s0f1,roceP2p1s0f1".into());
+        p.env.insert("NCCL_DEBUG".into(), "INFO".into());
+        let g = vec![g[0].clone(), c2];
+        let plan = plan_for(&p, &g, &g[1]);
+        assert_eq!(plan.extra["link.min_gbps"], "100");
+        assert_eq!(plan.extra["iface.m2"], "enp1s0f1np1");
+        assert!(!plan.extra.contains_key("iface.m1"), "m1 uses the interface that holds its link");
+        assert_eq!(plan.extra["hca.m1"], "rocep1s0f1,roceP2p1s0f1");
+        assert_eq!(plan.extra["env.NCCL_DEBUG"], "INFO");
+        assert_eq!((plan.extra["gpus.m2"].as_str(), plan.extra["memory.m2"].as_str()), ("1", (96 * GIB).to_string().as_str()));
+        // keep_warm: 10 minutes unless set; `off` keeps it up.
+        assert_eq!(p.keep_warm(), Some(Duration::from_secs(600)));
+        p.keep_warm = Some("off".into());
+        assert_eq!(p.keep_warm(), None);
+        // llama.cpp RPC keeps its 10 Gb/s floor.
+        assert_eq!(policy(None).min_gbps(), RPC_MIN_GBPS);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_member_refuses_an_interface_it_lacks() {
+        let w = RpcWorkers::new(WorkerConfig { ray: Some("/bin/true".into()), private_link: Some("127.0.0.1".into()), ..Default::default() });
+        let mut plan = GroupPlan::new("split-x", "lead")
+            .with_members(vec!["lead".into(), "w".into()])
+            .with_model("x")
+            .with_link("127.0.0.1")
+            .with_worker(RAY_WORKER);
+        plan.extra.insert("link.lead".into(), "127.0.0.1".into());
+        plan.extra.insert("iface.w".into(), "nosuchif0".into());
+        let e = w.link_setup("w", &plan, "127.0.0.1".parse().unwrap()).unwrap_err();
+        assert!(e.to_string().contains("nosuchif0"), "{e}");
+        plan.extra.insert("iface.w".into(), "lo".into());
+        plan.extra.insert("env.LD_PRELOAD".into(), "/x.so".into());
+        assert!(w.link_setup("w", &plan, "127.0.0.1".parse().unwrap()).is_err(), "env outside NCCL_ and friends is refused");
+        plan.extra.remove("env.LD_PRELOAD");
+        plan.extra.insert("hca.w".into(), "rocep1s0f1".into());
+        let (env, iface, _) = w.link_setup("w", &plan, "127.0.0.1".parse().unwrap()).unwrap();
+        assert_eq!(iface.as_deref(), Some("lo"));
+        assert!(env.contains(&("NCCL_IB_HCA".into(), "rocep1s0f1".into())));
     }
 
     #[test]

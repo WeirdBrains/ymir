@@ -483,6 +483,17 @@ impl Daemon {
                     service.set_model_origin(&id, origin, license);
                 }
                 let node_service = service.clone();
+                // A group part here whose process stopped by itself is cleaned up and leaves the
+                // record at once, so the inference node takes the other members down too.
+                if let Some(w) = &group_workers {
+                    let svc = service.clone();
+                    tasks.push(w.spawn_watch(
+                        std::time::Duration::from_secs(2),
+                        Arc::new(move |g: &str| {
+                            svc.group_lost(g);
+                        }),
+                    ));
+                }
                 serving.push(Box::new(server));
                 serving.push(Box::new(service));
                 if cfg.model.remote_manage {
