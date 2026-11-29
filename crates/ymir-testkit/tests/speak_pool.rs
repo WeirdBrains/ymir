@@ -1,8 +1,8 @@
 //! A speaker on a model-only node, reached through another node's inference role (a report from
 //! 0.24.0: kokoro-82m showed as `chat` in the merged catalog and speech was refused). The model
 //! node's capability record carries `capabilities.speak`; the inference node's merged catalog
-//! gives it purpose `speak`; `ymirctl speak` there loads it on the model node and speaks, and
-//! `/v1/audio/speech` on that node's bridge speaks with it. Separate
+//! gives it purpose `speak`; `/v1/audio/speech` on that node's bridge speaks with it while it
+//! is still cold (loading it on the model node), and so does `ymirctl speak`. Separate
 //! `ymird`s over Weirdnet on 127.0.0.1 with the mock engine.
 
 use anyhow::Result;
@@ -56,7 +56,36 @@ async fn a_speaker_on_a_model_only_node_is_a_speaker_in_the_pool() -> Result<()>
     let s = control::request(&inf_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
     assert!(s.models.iter().filter(|m| m.id == "tts").all(|m| m.purpose == "speak"), "{:?}", s.models);
 
-    // `ymirctl speak` on the inference node (its coordinator loads it on the model node).
+    // Cold (never loaded, so its voices aren't known yet), it speaks through that node's bridge
+    // with a preset voice: the bridge leaves the voice to the node (weirdnet-agent 0.5.12),
+    // which loads it first.
+    let (http, url, token) = bridge(&inf, &inf_h);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let r = http.post(format!("{url}/audio/speech")).bearer_auth(&token).json(&json!({"model": "tts", "input": "Hello there.", "voice": "af_heart", "response_format": "wav"})).send().await?;
+        let status = r.status();
+        let body = r.bytes().await?;
+        if status == 200 {
+            assert!(body.starts_with(b"RIFF"), "a WAV file");
+            break;
+        }
+        let last = format!("{status}: {}", String::from_utf8_lossy(&body));
+        assert!(!last.contains("does not speak"), "refused as a non-speaker: {last}");
+        assert!(!last.contains("no preset voices"), "the voice was refused before the speaker loaded: {last}");
+        if std::time::Instant::now() > deadline {
+            let s = control::request(&inf_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
+            let o = control::request(&ms_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
+            panic!("no speech: {last}\ninference: {:?}\nmodel node: {:?}", s.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>(), o.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // A voice the engine doesn't have is still refused, by the node, naming what it has.
+    let r = http.post(format!("{url}/audio/speech")).bearer_auth(&token).json(&json!({"model": "tts", "input": "Hi.", "voice": "nobody"})).send().await?;
+    let (status, body) = (r.status(), r.text().await?);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("nobody") && body.contains("af_heart"), "{body}");
+
+    // `ymirctl speak` on the inference node.
     let o = ymirctl::speak::Options {
         text: Some(ymirctl::speak::Text::Plain("Hello from the model node.".into())),
         model: Some("tts".into()),
@@ -82,26 +111,6 @@ async fn a_speaker_on_a_model_only_node_is_a_speaker_in_the_pool() -> Result<()>
     })
     .await?;
 
-    // And it speaks through that node's bridge.
-    let (http, url, token) = bridge(&inf, &inf_h);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        let r = http.post(format!("{url}/audio/speech")).bearer_auth(&token).json(&json!({"model": "tts", "input": "Hello there.", "voice": "af_heart", "response_format": "wav"})).send().await?;
-        let status = r.status();
-        let body = r.bytes().await?;
-        if status == 200 {
-            assert!(body.starts_with(b"RIFF"), "a WAV file");
-            break;
-        }
-        let last = format!("{status}: {}", String::from_utf8_lossy(&body));
-        assert!(!last.contains("does not speak"), "refused as a non-speaker: {last}");
-        if std::time::Instant::now() > deadline {
-            let s = control::request(&inf_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
-            let o = control::request(&ms_h.paths.socket(), &ControlRequest::Status).await?.status.unwrap();
-            panic!("no speech: {last}\ninference: {:?}\nmodel node: {:?}", s.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>(), o.models.iter().filter(|m| m.id == "tts").collect::<Vec<_>>());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
     inf.shutdown().await;
     ms.shutdown().await;
     Ok(())
