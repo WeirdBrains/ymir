@@ -326,6 +326,7 @@ impl Daemon {
             }
             // At load time, contexts follow what runs beside them (`ctxplan`).
             let probe = Arc::new(crate::ctxplan::SystemProbe::new(&hw, &budget));
+            let gpu_pool = budget.pool_bytes;
             let planner = Arc::new(crate::ctxplan::Planner::new(sup.clone(), budget, probe, cfg.models_dir(), &explicit).with_sizing(sizing.clone()));
             planner_task = Some(planner.spawn_keeper());
             let node = Arc::new(LocalModelNode::new(&name, sup, &launches));
@@ -335,7 +336,9 @@ impl Daemon {
             for (id, origin, license) in cfg.origins() {
                 node.set_origin(&id, origin, license);
             }
-            let workers: Arc<RpcWorkers> = Arc::new(RpcWorkers::new(cfg.worker_config(&paths, key)));
+            let mut worker_cfg = cfg.worker_config(&paths, key);
+            worker_cfg.gpu_pool = gpu_pool;
+            let workers: Arc<RpcWorkers> = Arc::new(RpcWorkers::new(worker_cfg));
             node.set_group_workers(workers.clone());
             group_workers = Some(workers);
             model_node = Some(node);
@@ -634,6 +637,7 @@ impl Daemon {
             pool: app_pool,
             exit: exit.clone(),
             update: update_service,
+            group_workers: group_workers.clone(),
         });
         tasks.push(tokio::spawn(control::serve(listener, handler, stop_rx)));
         tracing::info!(node = %name, roles = ?roles.names(), "ymird started");

@@ -609,8 +609,9 @@ pub struct InferenceSection {
     pub standin_warm: bool,
     #[serde(default)]
     pub alerts: weirdnet_alerts::AlertsConfig,
-    /// Models that may be split across model nodes (M7). Off unless listed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Models that may be split across model nodes (M7; pooled models, v0.26.0). Off unless
+    /// listed. `[[inference.pooled]]` is the same list.
+    #[serde(default, alias = "pooled", skip_serializing_if = "Vec::is_empty")]
     pub split: Vec<crate::group::SplitPolicy>,
     /// Placement and replication (M6): models to keep loaded on a number of model nodes.
     #[serde(default, skip_serializing_if = "crate::placement::PlacementPolicy::is_empty")]
@@ -1047,6 +1048,24 @@ impl NodeConfig {
             if p.nodes.is_empty() {
                 bail!("inference.split `{}` lists no node", p.id);
             }
+            if let Some(k) = &p.keep_warm {
+                keep_warm(k).with_context(|| format!("inference.split `{}`: keep_warm", p.id))?;
+            }
+            if p.min_link_gbps.is_some_and(|g| g.is_nan() || g <= 0.0) {
+                bail!("inference.split `{}`: min_link_gbps must be above 0", p.id);
+            }
+            crate::pooled::check_env(&p.env).map_err(|e| anyhow::anyhow!("inference.split `{}`: {e}", p.id))?;
+            let ifaces = p.interface.iter().chain(p.nodes.iter().filter_map(|n| n.interface.as_ref()));
+            for i in ifaces {
+                if !crate::pooled::valid_iface(i) {
+                    bail!("inference.split `{}`: interface `{i}` is not an interface name", p.id);
+                }
+            }
+            for h in p.nccl_ib_hca.iter().chain(p.nodes.iter().filter_map(|n| n.nccl_ib_hca.as_ref())) {
+                if !crate::pooled::valid_hca(h) {
+                    bail!("inference.split `{}`: nccl_ib_hca `{h}` is not a list of RDMA devices like rocep1s0f1,roceP2p1s0f1", p.id);
+                }
+            }
             for n in &p.nodes {
                 crate::group::parse_link(&n.link).map_err(|e| anyhow::anyhow!("inference.split `{}` node `{}`: {e}", p.id, n.node))?;
                 if weirdnet_model::hw::parse_size(&n.memory).is_none() {
@@ -1143,6 +1162,7 @@ impl NodeConfig {
             vllm: resolve_vllm(&self.model, paths),
             ray_trust_firewall: self.model.ray_trust_firewall,
             ray_trusted_ports: self.model.ray_trusted_ports.clone(),
+            gpu_pool: 0,
         }
     }
 

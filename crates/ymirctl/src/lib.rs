@@ -542,11 +542,18 @@ pub struct SetupArgs {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum GroupCmd {
-    /// Plan and start the group for MODEL (marked `split` in the pool policy).
-    Up { model: String },
+    /// Plan and start the group for MODEL (marked `split` in the pool policy). A pooled model
+    /// with `on_demand` (the default) also comes up by itself on its first request.
+    Up {
+        model: String,
+        /// Start it even on a link slower than its `min_link_gbps`, or one whose speed can't be read.
+        #[arg(long)]
+        force: bool,
+    },
     /// Stop the group; its members return to normal placement.
     Down { model: String },
-    /// The groups that are up, and why the last ones went down.
+    /// Every pooled model (up, starting or stopped), its head and members, its keep-warm
+    /// countdown, and why the last groups went down.
     Status,
 }
 
@@ -647,10 +654,10 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
         Cmd::Drain { node, resume } => admin(&paths, out, ControlRequest::Drain { node, on: !resume }).await,
         Cmd::Context { cmd } => context_cmd(&paths, out, cmd).await,
         Cmd::Group { cmd } => match cmd {
-            GroupCmd::Up { model } => admin(&paths, out, ControlRequest::Group { action: "up".into(), model: Some(model) }).await,
-            GroupCmd::Down { model } => admin(&paths, out, ControlRequest::Group { action: "down".into(), model: Some(model) }).await,
+            GroupCmd::Up { model, force } => admin(&paths, out, ControlRequest::Group { action: "up".into(), model: Some(model), force }).await,
+            GroupCmd::Down { model } => admin(&paths, out, ControlRequest::Group { action: "down".into(), model: Some(model), force: false }).await,
             GroupCmd::Status => {
-                let r = control::request(&paths.socket(), &ControlRequest::Group { action: "status".into(), model: None }).await?;
+                let r = control::request(&paths.socket(), &ControlRequest::Group { action: "status".into(), model: None, force: false }).await?;
                 if !r.ok {
                     bail!("{}", r.message.unwrap_or_default());
                 }
@@ -660,8 +667,18 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
                 for g in &r.groups {
                     writeln!(out, "{}  leader {}  members {}", g.model, g.leader, g.members.join(", "))?;
                 }
+                for p in r.pooled.iter().filter(|p| p.state != "up") {
+                    writeln!(out, "{}", pooled_line(p))?;
+                }
+                for p in r.pooled.iter().filter(|p| p.state == "up") {
+                    writeln!(out, "{}", pooled_line(p))?;
+                }
                 for l in &r.group_losses {
-                    writeln!(out, "lost  {}  {}", l.model, l.reason)?;
+                    if l.idle {
+                        writeln!(out, "stopped  {}  {}", l.model, l.reason)?;
+                    } else {
+                        writeln!(out, "lost  {}  {}", l.model, l.reason)?;
+                    }
                 }
                 Ok(())
             }
@@ -1166,6 +1183,31 @@ async fn status(paths: &Paths, out: &mut dyn Write, json: bool) -> Result<()> {
             writeln!(out, "  {:<24} {r}", "")?;
         }
     }
+    if !s.pooled.is_empty() {
+        writeln!(out, "Pooled models:")?;
+        for p in &s.pooled {
+            writeln!(out, "  {}", pooled_line(p))?;
+        }
+    }
+    for g in &s.group_parts {
+        let link = match (&g.interface, g.gbps) {
+            (Some(i), Some(gb)) => format!(", NCCL on {i} ({gb} Gb/s)"),
+            (Some(i), None) => format!(", NCCL on {i}"),
+            _ => String::new(),
+        };
+        writeln!(
+            out,
+            "Group {} here: {} of {}, {} ({}){link}",
+            g.group,
+            g.role,
+            g.model.as_deref().unwrap_or("?"),
+            if g.alive { "running" } else { "a process exited" },
+            g.processes.join(", ")
+        )?;
+        if let Some(r) = &g.reservation {
+            writeln!(out, "  {r}")?;
+        }
+    }
     if s.nodes.len() > 1 || s.nodes.iter().any(|n| !n.local) {
         writeln!(out, "Model nodes:")?;
         write_nodes(out, &s.nodes)?;
@@ -1253,6 +1295,35 @@ fn keep_warm_note(m: &ymir_core::control::NodeModel) -> String {
     }
 }
 
+/// One pooled model: `big  up  vllm-ray  head m1, members m1, m2  tp 2 x pp 1  stops in 7m (keep_warm 10m)`.
+pub fn pooled_line(p: &ymir_core::pooled::PooledStatus) -> String {
+    let mut l = format!("{}  {}  {}", p.model, p.state, p.backend);
+    if let Some(h) = &p.head {
+        l.push_str(&format!("  head {h}"));
+    }
+    if !p.members.is_empty() {
+        l.push_str(&format!(", members {}", p.members.join(", ")));
+    }
+    if let (Some(tp), Some(pp)) = (p.tp, p.pp) {
+        l.push_str(&format!("  tp {tp} x pp {pp}"));
+    }
+    if p.in_flight > 0 {
+        l.push_str(&format!("  {} in flight", p.in_flight));
+    }
+    match (p.stop_in_secs, p.keep_warm_secs) {
+        (Some(left), Some(k)) => l.push_str(&format!("  stops in {} (keep_warm {})", server_cli::uptime(left), server_cli::uptime(k))),
+        (None, Some(k)) => l.push_str(&format!("  keep_warm {}", server_cli::uptime(k))),
+        (_, None) => l.push_str("  stays up"),
+    }
+    if p.state == "stopped" {
+        l.push_str(if p.on_demand { ", starts on the first request" } else { ", starts with `ymirctl group up`" });
+    }
+    if let Some(why) = p.last_stop.as_ref().filter(|_| p.state != "up") {
+        l.push_str(&format!("; last stopped: {why}"));
+    }
+    l
+}
+
 fn write_nodes(out: &mut dyn Write, nodes: &[control::NodeSummary]) -> Result<()> {
     for n in nodes {
         let state = match (&n.reserved, n.draining) {
@@ -1261,7 +1332,10 @@ fn write_nodes(out: &mut dyn Write, nodes: &[control::NodeSummary]) -> Result<()
             (None, false) => "serving",
         };
         let here = if n.local { " (this box)" } else { "" };
-        let holder = n.reserved.as_ref().map(|h| format!(" (held by {h})")).unwrap_or_default();
+        let mut holder = n.reserved.as_ref().map(|h| format!(" (held by {h})")).unwrap_or_default();
+        if !n.groups.is_empty() {
+            holder.push_str(&format!(", pooled: {}", n.groups.join(", ")));
+        }
         match &n.label {
             Some(label) if *label != n.name => writeln!(
                 out,

@@ -36,6 +36,7 @@ pub mod model_node;
 pub mod models;
 pub mod paths;
 pub mod placement;
+pub mod pooled;
 pub mod ray;
 pub mod remote;
 pub mod rollout;

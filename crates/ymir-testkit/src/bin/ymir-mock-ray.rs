@@ -8,7 +8,8 @@
 //!   raylet starts Ray's workers) that listens on all interfaces at `P+2`, and prints
 //!   `mock ray: worker PID`. It prints `mock ray env K=V` for the link pinning variables it got.
 //! - `ray start --block --address HOST:P --node-ip-address IP`: joins the head and holds the
-//!   connection until killed; exits 1 when the head goes away.
+//!   connection until killed; exits 1 when the head goes away, and 3 after `--mock-die-after
+//!   SECS` (a member that fails mid-run). It prints its `mock ray env` lines too.
 //! - `ray status --address HOST:P`: prints Ray's "Active:" block, one `node_` line per node.
 //!
 //! Protocol with the head: a line `join` (held open) or `status` (answered with the node count).
@@ -46,11 +47,7 @@ fn main() {
             let mut child = child.spawn().expect("child");
             eprintln!("mock ray: child {}", child.id());
             std::thread::spawn(move || child.wait());
-            for k in ["VLLM_HOST_IP", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME"] {
-                if let Ok(v) = std::env::var(k) {
-                    eprintln!("mock ray env {k}={v}");
-                }
-            }
+            print_env();
             if has("--mock-worker-bind-any") {
                 let mut w = std::process::Command::new(&args[0]);
                 w.args(["__child", "--listen-any", &(port + 2).to_string()]);
@@ -80,6 +77,15 @@ fn main() {
             };
             s.write_all(b"join\n").expect("join");
             eprintln!("mock ray worker joined {addr}");
+            print_env();
+            // A member that fails after joining (a crashed raylet, a dead GPU).
+            if let Some(secs) = flag("--mock-die-after").and_then(|s| s.parse::<u64>().ok()) {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    eprintln!("mock ray worker dies");
+                    std::process::exit(3);
+                });
+            }
             let mut buf = [0u8; 64];
             while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
             eprintln!("the head went away");
@@ -104,6 +110,15 @@ fn main() {
         other => {
             eprintln!("mock ray: unsupported {other:?}");
             std::process::exit(2);
+        }
+    }
+}
+
+/// The link pinning and NCCL variables this process got, one `mock ray env K=V` line each.
+fn print_env() {
+    for k in ["VLLM_HOST_IP", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "NCCL_IB_HCA", "NCCL_DEBUG"] {
+        if let Ok(v) = std::env::var(k) {
+            eprintln!("mock ray env {k}={v}");
         }
     }
 }
