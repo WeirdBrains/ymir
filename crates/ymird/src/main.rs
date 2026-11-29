@@ -61,26 +61,8 @@ fn main() -> Result<()> {
     }
     let rt = tokio::runtime::Runtime::new()?;
     let restart = rt.block_on(async {
-        let (mut daemon, _paths, update) = start(&args).await?;
-        let ctl = daemon.update_control();
-        if update.auto {
-            tokio::spawn(ymir_core::autoupdate::run(ctl.clone()));
-        }
-        let restart_now = tokio::select! {
-            _ = wait_for_signal() => false,
-            _ = daemon.exit_requested() => false,
-            _ = ctl.restart_requested() => true,
-        };
-        if restart_now {
-            if !ctl.scheduled() {
-                // Let the answer to `ymirctl update now` reach the operator first.
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
-            let grace = update.grace().unwrap_or(std::time::Duration::from_secs(120));
-            daemon.drain_for_update(grace, ctl.scheduled(), std::time::Duration::from_secs(3600)).await;
-        }
-        daemon.shutdown().await;
-        anyhow::Ok(restart_now)
+        let (daemon, _paths, update) = start(&args).await?;
+        anyhow::Ok(ymir_core::lifecycle::serve_until_exit(daemon, &update, wait_for_signal()).await == ymir_core::lifecycle::Exit::Restart)
     })?;
     if restart {
         // The service manager starts ymird again (through `ymirctl update boot` for a bundle,
@@ -103,13 +85,9 @@ async fn start(args: &Args) -> Result<(Daemon, Paths, ymir_core::autoupdate::Upd
     let update = cfg.update.clone();
     let running = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
     let exe = std::env::current_exe().unwrap_or_default();
-    // An installed binary (a package, or the one `update boot` falls back to): drop staged and
-    // good releases that are not newer than it.
-    if !exe.starts_with(ymir_core::update::dir(&paths).join("releases")) {
-        ymir_core::update::reconcile_installed(&paths, &running);
-    }
-    // A package update on trial: count this start, and roll back after two that never served.
-    if let ymir_core::taur::TrialBoot::RollBack(t) = ymir_core::taur::trial_boot(&paths, 2) {
+    // Drop releases an installed binary made obsolete; a package update on trial that failed
+    // two starts is rolled back.
+    if let Some(t) = ymir_core::lifecycle::before_start(&paths, &running, &exe, 2) {
         taur_rollback(&paths, &t).await;
     }
     // A release on trial that never comes up exits, so the next start can roll it back.
@@ -118,12 +96,7 @@ async fn start(args: &Args) -> Result<(Daemon, Paths, ymir_core::autoupdate::Upd
     let daemon = Daemon::start_at(cfg, paths.clone(), config).await?;
     // Serving: an update on trial passes its health check (see `ymirctl update boot`).
     serving.store(true, std::sync::atomic::Ordering::SeqCst);
-    ymir_core::update::commit_if_on_trial(&paths);
-    if let Some(t) = ymir_core::taur::read_trial(&paths) {
-        ymir_core::taur::clear_trial(&paths);
-        ymir_core::autoupdate::record(&paths, &format!("package {} committed after a healthy start (was {})", t.target, t.previous));
-        tracing::info!(package = %t.target, "package update committed after a healthy start");
-    }
+    ymir_core::lifecycle::after_start(&paths);
     Ok((daemon, paths, update))
 }
 

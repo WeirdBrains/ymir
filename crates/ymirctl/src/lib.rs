@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod mcp_servers;
 pub mod models;
 pub mod pool;
+pub mod server_cli;
 pub mod speak;
 pub mod train;
 pub mod transcribe;
@@ -345,6 +346,13 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
+    /// Control the installed ymird service, whichever kind is in use: status (with the running
+    /// version, uptime and roles), start, stop, restart (drains first), enable and disable at
+    /// boot or login.
+    Server {
+        #[command(subcommand)]
+        cmd: server_cli::ServerCmd,
+    },
 }
 
 #[derive(clap::Args, Debug, Default, Clone)]
@@ -602,6 +610,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
         Cmd::Models { cmd: Some(cmd) } => models::run(&paths, out, input, cmd).await,
         Cmd::Load { model, node } => admin(&paths, out, ControlRequest::Load { model, node }).await,
         Cmd::Service { cmd } => service_cmd(cli_home.as_deref(), paths, out, cmd).await,
+        Cmd::Server { cmd } => server_cli::run(cli_home.as_deref(), paths, out, cmd).await,
         Cmd::Update { cmd: UpdateCmd::Watch { relay, fetch, once, wait_secs } } => {
             let o = update_fetch::watch::Options { relay, fetch, once, wait: std::time::Duration::from_secs(wait_secs) };
             update_fetch::watch::run(&paths, out, o).await
@@ -955,7 +964,7 @@ async fn mlx_setup(paths: &Paths, p: &mut setup::Proposal, yes: bool, out: &mut 
 
 /// A path for a service definition: absolute, symlinks resolved on Unix. On Windows `canonicalize`
 /// gives `\\?\` paths, which some tools reject, so it is only made absolute there.
-fn service_path(p: &std::path::Path) -> PathBuf {
+pub(crate) fn service_path(p: &std::path::Path) -> PathBuf {
     if cfg!(windows) {
         std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
     } else {
@@ -974,7 +983,7 @@ fn service_spec(paths: &Paths, ymird: Option<PathBuf>, managed: bool, scope: Sco
 
 /// The node directory a service command acts on: `--home`/`YMIR_HOME` when given, else the user
 /// default, or with `--system` the machine default.
-fn service_paths(explicit_home: Option<&std::path::Path>, paths: Paths, scope: Scope) -> Paths {
+pub(crate) fn service_paths(explicit_home: Option<&std::path::Path>, paths: Paths, scope: Scope) -> Paths {
     match (explicit_home, scope) {
         (None, Scope::System) => Paths::new(service::system_home(service::Os::current())),
         _ => paths,
@@ -1050,7 +1059,7 @@ fn home_flag(explicit_home: Option<&std::path::Path>, scope: Scope, paths: &Path
 
 /// Asks the `ymird` at `paths` to shut down and waits (up to a minute) until it stops answering.
 /// Returns whether it was running.
-async fn stop_over_control(paths: &Paths) -> bool {
+pub(crate) async fn stop_over_control(paths: &Paths) -> bool {
     if control::request(&paths.socket(), &ControlRequest::Shutdown).await.is_err() {
         return false;
     }

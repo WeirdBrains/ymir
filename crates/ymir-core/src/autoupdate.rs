@@ -735,10 +735,20 @@ pub struct UpdateControl {
     scheduled: std::sync::atomic::AtomicBool,
     busy: tokio::sync::Mutex<()>,
     http: Option<reqwest::Client>,
+    /// Whether something starts this daemon again after it exits for an update: `None` works
+    /// it out ([`under_service_manager`], [`booted_by_updater`]); tests that play the service
+    /// manager say so.
+    managed: Option<bool>,
 }
 
 impl UpdateControl {
     pub fn new(paths: Paths, cfg: UpdateSection, running: Version) -> Arc<Self> {
+        Self::new_for(paths, cfg, running, std::env::current_exe().unwrap_or_default(), None)
+    }
+
+    /// [`Self::new`] for the binary `exe`, with `managed` saying whether a restart is picked up
+    /// (`None`: work it out from the environment).
+    pub fn new_for(paths: Paths, cfg: UpdateSection, running: Version, exe: PathBuf, managed: Option<bool>) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("ymird/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
@@ -749,12 +759,13 @@ impl UpdateControl {
             paths,
             cfg,
             running,
-            exe: std::env::current_exe().unwrap_or_default(),
+            exe,
             restart: tokio::sync::Notify::new(),
             restarting: std::sync::atomic::AtomicBool::new(false),
             scheduled: std::sync::atomic::AtomicBool::new(false),
             busy: tokio::sync::Mutex::new(()),
             http,
+            managed,
         })
     }
 
@@ -762,8 +773,22 @@ impl UpdateControl {
         self.http.as_ref().ok_or_else(|| anyhow!("no HTTP client"))
     }
 
+    /// Why nothing would start this daemon again after it exits, if nothing would (it isn't
+    /// under a service manager).
+    pub fn service_blocker(&self) -> Option<String> {
+        match self.managed {
+            Some(true) => None,
+            Some(false) => Some("nothing starts ymird again after it exits".into()),
+            None if under_service_manager() => None,
+            None => Some("ymird is not running under a service manager (`ymirctl service install`), so nothing would start it again".into()),
+        }
+    }
+
     /// Why this daemon can't restart itself into an update, if it can't.
     pub fn restart_blocker(&self) -> Option<String> {
+        if let Some(m) = self.managed {
+            return (!m).then(|| "nothing starts ymird again after it exits".to_string());
+        }
         if !under_service_manager() {
             return Some("ymird is not running under a service manager (`ymirctl service install`), so nothing would start it again".into());
         }
@@ -962,6 +987,77 @@ mod tests {
         }
         assert_eq!(parse_duration("1d").unwrap(), Duration::from_secs(86_400));
         assert_eq!(parse_duration("90").unwrap(), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn restart_source_window_grace_and_jitter() {
+        let d = UpdateSection::default();
+        assert_eq!((d.grace().unwrap(), d.jitter().unwrap(), d.window().unwrap()), (Duration::from_secs(120), Duration::from_secs(600), None));
+        let parse = |t: &str| toml::from_str::<crate::NodeConfig>(t).map(|c| c.update);
+        assert_eq!(parse("[update]\nrestart = \"manual\"\n").unwrap().restart, RestartMode::Manual);
+        assert_eq!(parse("[update]\nrestart = \"auto\"\n").unwrap().restart, RestartMode::Auto);
+        assert_eq!(parse("[update]\nrestart = false\n").unwrap().restart, RestartMode::Manual);
+        assert_eq!(parse("[update]\nrestart = true\n").unwrap().restart, RestartMode::Auto);
+        let e = parse("[update]\nrestart = \"later\"\n").unwrap_err().to_string();
+        assert!(e.contains("auto or manual"), "{e}");
+        let u = parse("[update]\nsource = \"taur\"\nwindow = \"23:30-01:15\"\ngrace = \"30s\"\njitter = \"0s\"\npool_callers = [\"12D3KooWabc\"]\n").unwrap();
+        u.validate().unwrap();
+        assert_eq!(u.source().unwrap(), SourceKind::Taur);
+        assert_eq!((u.grace().unwrap(), u.jitter().unwrap()), (Duration::from_secs(30), Duration::ZERO));
+        assert_eq!(u.pool_callers, ["12D3KooWabc"]);
+        // Round trip: the defaults stay out of a written node.toml, the rest survive.
+        let back: UpdateSection = toml::from_str(&toml::to_string(&u).unwrap()).unwrap();
+        assert_eq!(back, u);
+        assert!(!toml::to_string(&d).unwrap().contains("window"));
+
+        // A window that wraps midnight.
+        let w = u.window().unwrap().unwrap();
+        assert_eq!((w.start, w.end), (23 * 60 + 30, 75));
+        assert!(w.contains(23 * 60 + 30) && w.contains(0) && w.contains(74) && !w.contains(75) && !w.contains(12 * 60));
+        assert_eq!(w.until_open(23 * 60 + 45), Duration::ZERO);
+        assert_eq!(w.until_open(23 * 60), Duration::from_secs(30 * 60));
+        assert_eq!(w.until_open(2 * 60), Duration::from_secs((21 * 60 + 30) * 60));
+        let day = Window::parse("02:00-05:00").unwrap();
+        assert!(day.contains(120) && day.contains(299) && !day.contains(300) && !day.contains(119));
+        assert_eq!(day.until_open(6 * 60), Duration::from_secs(20 * 3600));
+        for bad in ["02:00", "2-5", "24:00-01:00", "01:60-02:00", "03:00-03:00", "a:b-c:d"] {
+            assert!(Window::parse(bad).is_err(), "{bad}");
+        }
+
+        for bad in [
+            UpdateSection { source: "apt".into(), ..d.clone() },
+            UpdateSection { taur: "http://pkg.example.com".into(), ..d.clone() },
+            UpdateSection { window: Some("noon".into()), ..d.clone() },
+            UpdateSection { grace: "2h".into(), ..d.clone() },
+            UpdateSection { grace: "a while".into(), ..d.clone() },
+            UpdateSection { jitter: "7h".into(), ..d.clone() },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn jitter_stays_under_its_bound() {
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+        for _ in 0..200 {
+            assert!(jitter(Duration::from_secs(600)) <= Duration::from_secs(600));
+        }
+    }
+
+    #[test]
+    fn package_managed_installs_are_recognized() {
+        assert_eq!(package_manager(Path::new("/nix/store/abc-ymir-0.25.0/bin/ymird")).as_deref(), Some("Nix"));
+        assert_eq!(package_manager(Path::new("/opt/homebrew/Cellar/ymir/0.25.0/bin/ymird")).as_deref(), Some("Homebrew"));
+        assert_eq!(package_manager(Path::new("/usr/local/Cellar/ymir/0.25.0/bin/ymird")).as_deref(), Some("Homebrew"));
+        if cfg!(unix) && std::env::var_os("YMIR_UPDATE_NOT_PACKAGED").is_none() {
+            assert!(package_manager(Path::new("/usr/bin/ymird-not-here")).is_some(), "a binary under /usr belongs to the system");
+        }
+        for own in ["/usr/local/bin/ymird", "/home/u/.local/bin/ymird", "/opt/ymir/bin/ymird"] {
+            assert_eq!(package_manager(Path::new(own)), None, "{own}");
+        }
+        let note = package_note("pacman", Path::new("/usr/bin/ymird"));
+        assert!(note.contains("pacman") && note.contains("setup-taur") && note.contains("source = \"taur\""), "{note}");
+        assert!(!package_note("dpkg", Path::new("/usr/bin/ymird")).contains("taur"));
     }
 
     #[test]

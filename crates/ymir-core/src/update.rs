@@ -754,6 +754,79 @@ mod tests {
     }
 
     #[test]
+    fn update_ids_carry_their_version() {
+        assert_eq!(id_version("com.weirdbrains.ymir-stable-17000"), Some(v("0.17.0")));
+        assert_eq!(id_version("com.weirdbrains.ymir-stable-1002003"), Some(v("1.2.3")));
+        assert_eq!(id_version("u1"), None);
+        assert_eq!(id_version("com.weirdbrains.ymir-stable-x"), None);
+    }
+
+    /// alien-blue's stuck state: a good 0.17.0 and a staged 0.19.0 from the bundle updater, then
+    /// pacman installed 0.24.0 and the service ran that binary directly, so neither was ever
+    /// booted or dropped, and every later check stopped at the staged one.
+    #[test]
+    fn a_package_upgrade_drops_the_older_staged_and_good_releases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let o = org();
+        let home = tmp.path().join("home");
+        let (good, staged) = ("com.weirdbrains.ymir-stable-17000", "com.weirdbrains.ymir-stable-19000");
+        {
+            let mut u = open(tmp.path(), &o);
+            bundle(&tmp.path().join("b17"), &o.release, good, 17_000, "0.17.0", b"0.17", here());
+            u.stage(&tmp.path().join("b17"), &v("0.16.0"), NOW).unwrap();
+            u.boot().unwrap();
+            u.ready().unwrap();
+            bundle(&tmp.path().join("b19"), &o.release, staged, 19_000, "0.19.0", b"0.19", here());
+            u.stage(&tmp.path().join("b19"), &v("0.17.0"), NOW).unwrap();
+            let s = u.status();
+            assert_eq!(s.good.as_deref(), Some(good));
+            assert!(matches!(&s.health, HealthState::Staged { update_id } if update_id == staged));
+        }
+        let releases = dir(&Paths::new(&home)).join("releases");
+        assert!(releases.join(good).is_dir() && releases.join(staged).is_dir());
+
+        // An installed 0.18.0 would only make the good release obsolete.
+        {
+            let mut u = Updater::open(&Paths::new(&home), NOW).unwrap();
+            let snapshot = tmp.path().join("snapshot");
+            copy_dir(&home, &snapshot);
+            let dropped = u.reconcile(&v("0.18.0")).unwrap();
+            assert_eq!(dropped.len(), 1, "{dropped:?}");
+            assert!(dropped[0].contains(good), "{dropped:?}");
+            assert!(matches!(u.status().health, HealthState::Staged { .. }));
+            std::fs::remove_dir_all(&home).unwrap();
+            copy_dir(&snapshot, &home);
+        }
+
+        // The installed 0.24.0: both go, the installed binary runs, and a newer update stages.
+        reconcile_installed(&Paths::new(&home), &v("0.24.0"));
+        let mut u = Updater::open(&Paths::new(&home), NOW).unwrap();
+        let s = u.status();
+        assert_eq!(s.good, None);
+        assert!(matches!(s.health, HealthState::Idle), "{:?}", s.health);
+        assert!(!releases.join(good).exists() && !releases.join(staged).exists());
+        assert!(matches!(u.boot().unwrap(), Boot::Installed));
+        assert!(u.reconcile(&v("0.24.0")).unwrap().is_empty(), "nothing left to drop");
+        bundle(&tmp.path().join("b25"), &o.release, "com.weirdbrains.ymir-stable-25000", 25_000, "0.25.0", b"0.25", here());
+        u.stage(&tmp.path().join("b25"), &v("0.24.0"), NOW).unwrap();
+        assert!(u.reconcile(&v("0.24.0")).unwrap().is_empty(), "a newer staged update stays");
+        assert!(matches!(u.boot().unwrap(), Boot::Run { trial: true, .. }));
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let dst = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &dst);
+            } else {
+                std::fs::copy(e.path(), &dst).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn what_is_not_signed_by_the_pinned_org_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let o = org();

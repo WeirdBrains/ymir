@@ -28,6 +28,7 @@ pub mod group;
 pub mod guests;
 pub mod host;
 pub mod kvfit;
+pub mod lifecycle;
 pub mod mcp_servers;
 pub mod membership;
 pub mod mlx;

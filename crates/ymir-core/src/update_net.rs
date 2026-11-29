@@ -121,11 +121,31 @@ pub struct UpdateService {
     name: String,
     ctl: Arc<UpdateControl>,
     auth: Option<Arc<dyn Authorize>>,
+    started: std::time::SystemTime,
 }
 
 impl UpdateService {
     pub fn new(name: impl Into<String>, ctl: Arc<UpdateControl>) -> Self {
-        Self { name: name.into(), ctl, auth: None }
+        Self { name: name.into(), ctl, auth: None, started: std::time::SystemTime::now() }
+    }
+
+    /// The ymird version running here.
+    pub fn running(&self) -> String {
+        self.ctl.running.to_string()
+    }
+
+    /// `ymirctl server restart`: drain and exit for the service manager to start ymird again.
+    pub fn restart(&self) -> Result<String> {
+        if let Some(why) = self.ctl.service_blocker() {
+            bail!("not restarting: {why}; restart it yourself");
+        }
+        self.ctl.request_restart(false);
+        Ok("draining, then restarting (the service manager starts ymird again)".into())
+    }
+
+    /// When this daemon started (seconds since the Unix epoch).
+    pub fn started_unix(&self) -> u64 {
+        self.started.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
     }
 
     /// A service for `paths` with the default `[update]` settings (tests and tools).

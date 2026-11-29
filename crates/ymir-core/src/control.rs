@@ -221,6 +221,10 @@ pub enum ControlRequest {
     /// Stop `ymird` cleanly (engines too), as SIGTERM does. Local transport only: this is how
     /// `ymirctl service stop` stops a Windows scheduled task, which has no signal to send.
     Shutdown,
+    /// Drain, then exit for the service manager to start `ymird` again (`ymirctl server
+    /// restart`): the same path an update's restart takes. Refused when nothing would start it
+    /// again (not under a service manager).
+    Restart,
     /// An update operation (`ymirctl update now`, `update check`, `update pool`): on this node
     /// (`node` unset), or over Weirdnet on the device `node` names (`/ymir/update/1`).
     Update {
@@ -320,6 +324,9 @@ pub struct StatusReport {
     pub node: String,
     pub version: String,
     pub pid: u32,
+    /// When ymird started (seconds since the Unix epoch); absent from ymird before 0.25.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
     pub roles: Vec<String>,
     /// The loopback bridge port, when the app role is on.
     pub bridge_port: Option<u16>,
@@ -976,6 +983,10 @@ impl ControlHandler {
                 };
                 resp
             }
+            ControlRequest::Restart => match self.update.restart() {
+                Ok(m) => ControlResponse::ok(m),
+                Err(e) => ControlResponse::err(format!("{e:#}")),
+            },
             ControlRequest::Shutdown => {
                 tracing::info!("shutdown requested over the control socket");
                 self.exit.notify_one();
@@ -1064,8 +1075,9 @@ impl ControlHandler {
                     speaker: None,
                     status: Some(StatusReport {
                         node: self.node.clone(),
-                        version: env!("CARGO_PKG_VERSION").into(),
+                        version: self.update.running(),
                         pid: std::process::id(),
+                        started: Some(self.update.started_unix()),
                         roles: self.roles.clone(),
                         bridge_port: self.bridge_port,
                         main_model: self.main_model.clone(),

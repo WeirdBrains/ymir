@@ -201,6 +201,26 @@ fn file_id(p: &std::path::Path) -> Option<(u64, u64)> {
     }
 }
 
+/// How [`Daemon::start_with`] runs: the version and binary its self-update reports and
+/// compares, and whether a restart into an update is picked up by a service manager.
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    pub version: semver::Version,
+    pub exe: std::path::PathBuf,
+    /// `None`: worked out from the environment ([`crate::autoupdate::UpdateControl::restart_blocker`]).
+    pub managed: Option<bool>,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            version: semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is semver"),
+            exe: std::env::current_exe().unwrap_or_default(),
+            managed: None,
+        }
+    }
+}
+
 impl Daemon {
     /// Starts the enabled roles. Returns once the control socket and the bridge are listening;
     /// models load on first use or on `ymirctl load`.
@@ -212,6 +232,12 @@ impl Daemon {
     /// [`Daemon::start`] with `cfg` read from `config` (`ymird --config`): an upload saved into
     /// this node's config (`/ymir/uploads/1`) edits that file.
     pub async fn start_at(cfg: NodeConfig, paths: Paths, config: std::path::PathBuf) -> Result<Self> {
+        Self::start_with(cfg, paths, config, DaemonOptions::default()).await
+    }
+
+    /// [`Daemon::start_at`] with `opts` (`ymird` passes the defaults; tests that play the
+    /// service manager across an update pass the release's version and binary).
+    pub async fn start_with(cfg: NodeConfig, paths: Paths, config: std::path::PathBuf, opts: DaemonOptions) -> Result<Self> {
         cfg.validate()?;
         paths.ensure_state().with_context(|| format!("creating {}", paths.state().display()))?;
         let name = cfg.name();
@@ -326,11 +352,7 @@ impl Daemon {
             crate::context::ContextStore::new(n.membership.clone())
         });
         // Updates: this node's state, `ymirctl update now`, and `/ymir/update/1` for `update pool`.
-        let update_ctl = crate::autoupdate::UpdateControl::new(
-            paths.clone(),
-            cfg.update.clone(),
-            semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is semver"),
-        );
+        let update_ctl = crate::autoupdate::UpdateControl::new_for(paths.clone(), cfg.update.clone(), opts.version.clone(), opts.exe.clone(), opts.managed);
         let update_service = Arc::new(crate::update_net::UpdateService::new(name.clone(), update_ctl.clone()));
         if let Some(net) = &network {
             let svc = crate::update_net::UpdateService::new(name.clone(), update_ctl.clone());
