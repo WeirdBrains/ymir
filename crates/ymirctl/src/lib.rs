@@ -14,6 +14,7 @@ pub mod pool;
 pub mod speak;
 pub mod train;
 pub mod transcribe;
+pub mod update_cli;
 pub mod update_fetch;
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +27,19 @@ use ymir_core::control::{self, ControlRequest, ModelState, StatusReport};
 use ymir_core::service::{self, Scope, ServiceSpec, Target};
 use ymir_core::setup::{self, SetupOptions};
 use ymir_core::{NodeConfig, Paths};
+
+/// An exit status other than 0 or 1, for scripts (`update check`: 10 when an update is
+/// available). `main` exits with it and prints nothing more.
+#[derive(Debug)]
+pub struct Exit(pub i32);
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit status {}", self.0)
+    }
+}
+
+impl std::error::Error for Exit {}
 
 #[derive(Parser, Debug)]
 #[command(name = "ymirctl", version, about = "Ymir: a private cloud of LLM models on your own machines")]
@@ -103,11 +117,69 @@ pub enum UpdateCmd {
         #[arg(long, default_value_t = 90)]
         valid_days: u64,
     },
-    /// Check the `[update]` feed once and stage a newer release for this machine (what `ymird`
-    /// does on its own every `[update] interval`). The running ymird takes it at its next start.
-    Check,
-    /// What is pinned, the good release, a trial under way, and releases marked bad.
+    /// Compare the running version with the newest the `[update]` source offers (signed bundles
+    /// from the feed, or the TAUR package). Stages and installs nothing. Exit status: 0 up to
+    /// date, 10 an update is available, 1 the check failed.
+    Check {
+        #[arg(long)]
+        json: bool,
+        /// Check every node of the pool instead (the same as `update pool --check`).
+        #[arg(long)]
+        pool: bool,
+    },
+    /// Update now: stage the newer bundle (or have the TAUR helper install the newer package),
+    /// then have the running ymird drain and restart into it on trial (it rolls back if the new
+    /// version doesn't serve). No jitter and no `[update] window`.
+    Now {
+        /// Take the update but don't restart; it runs at the next start.
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// Update every node of the pool over Weirdnet at once, each with its own trial and rollback,
+    /// and show each node's progress and result. Needs this device linked to the pool (and
+    /// allowed by each node's `[update] pool_callers`). Exit status 2 when a node failed, rolled
+    /// back or could not be reached.
+    Pool {
+        /// Pin this org root (hex fingerprint) on nodes that have none (with --root). A node
+        /// pinned to a different root refuses; a pinned root is never replaced.
+        #[arg(long, requires = "root")]
+        pin: Option<String>,
+        /// The first signed root file for --pin.
+        #[arg(long, requires = "pin")]
+        root: Option<PathBuf>,
+        /// Check every node and show what would happen; changes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only check every node (exit status 10 when any has an update).
+        #[arg(long)]
+        check: bool,
+        /// How long a node may take to come back healthy on the new version.
+        #[arg(long, default_value = "20m")]
+        timeout: String,
+    },
+    /// What is pinned, the update source and restart settings, the good release, a trial under
+    /// way, and releases marked bad.
     Status,
+    /// Arch Linux, as root: set up the helper the `taur` source upgrades `ymir-bin` or
+    /// `ymir-cuda-bin` through (a system path unit and a one-shot service that install only
+    /// release packages signed by the WeirdBrains package key). Then set `[update] source =
+    /// "taur"` in node.toml.
+    SetupTaur {
+        /// The account that runs ymird (default: $SUDO_USER).
+        #[arg(long)]
+        user: Option<String>,
+        /// The TAUR server.
+        #[arg(long, default_value = ymir_core::taur::DEFAULT_SERVER)]
+        server: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove the helper instead.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// The TAUR helper itself (root, started by `ymir-taur-upgrade.service`).
+    #[command(hide = true)]
+    TaurApply,
     /// Choose what to start (the good release, a candidate on trial, or a rollback) and print its path;
     /// with `--exec`, run it with the arguments after `--`. Use this as the service's ExecStart.
     Boot {
@@ -357,8 +429,14 @@ pub enum ServiceCmd {
         /// The ymird binary (default: next to ymirctl, else on PATH).
         #[arg(long)]
         ymird: Option<PathBuf>,
-        /// Start through `ymirctl update boot`, so a staged update gets a trial and a rollback.
+        /// Start ymird directly instead of through `ymirctl update boot --exec` (the default,
+        /// which runs a staged update on trial and rolls it back if it doesn't serve). Without
+        /// it the bundle source only stages updates. A package-managed ymird (/usr/bin) and the
+        /// Windows service always start directly.
         #[arg(long)]
+        no_managed_updates: bool,
+        /// The default since 0.25.0 (kept for scripts).
+        #[arg(long, hide = true)]
         managed_updates: bool,
         /// With --system on Linux, macOS and FreeBSD: the account ymird runs as (default: $SUDO_USER).
         #[arg(long)]
@@ -528,7 +606,22 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
             let o = update_fetch::watch::Options { relay, fetch, once, wait: std::time::Duration::from_secs(wait_secs) };
             update_fetch::watch::run(&paths, out, o).await
         }
-        Cmd::Update { cmd: UpdateCmd::Check } => update_check(&paths, out).await,
+        Cmd::Update { cmd: UpdateCmd::Check { json, pool } } => {
+            if pool {
+                let o = update_cli::PoolOptions { pin: None, root: None, check: true, timeout: std::time::Duration::ZERO, poll: std::time::Duration::from_secs(3) };
+                update_cli::pool(&paths, out, o).await
+            } else {
+                update_cli::check(&paths, out, json).await
+            }
+        }
+        Cmd::Update { cmd: UpdateCmd::Now { no_restart } } => update_cli::now(&paths, out, no_restart).await,
+        Cmd::Update { cmd: UpdateCmd::Pool { pin, root, dry_run, check, timeout } } => {
+            let timeout = ymir_core::autoupdate::parse_duration(&timeout).context("--timeout")?;
+            let poll = std::time::Duration::from_millis(std::env::var("YMIR_UPDATE_POOL_POLL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000));
+            update_cli::pool(&paths, out, update_cli::PoolOptions { pin, root, check: dry_run || check, timeout, poll }).await
+        }
+        Cmd::Update { cmd: UpdateCmd::SetupTaur { user, server, dry_run, remove } } => update_cli::setup_taur(out, user, server, dry_run, remove),
+        Cmd::Update { cmd: UpdateCmd::TaurApply } => update_cli::taur_apply(out).await,
         Cmd::Update { cmd } => update_cmd(&paths, out, cmd),
         Cmd::Unload { model } => admin(&paths, out, ControlRequest::Unload { model }).await,
         Cmd::Move { model, to, from, grace } => admin(&paths, out, ControlRequest::Move { model, to, from, grace_secs: grace }).await,
@@ -872,6 +965,9 @@ fn service_path(p: &std::path::Path) -> PathBuf {
 
 fn service_spec(paths: &Paths, ymird: Option<PathBuf>, managed: bool, scope: Scope, run_as: Option<String>) -> Result<ServiceSpec> {
     let ymird = ymird.or_else(service::find_ymird).context("ymird not found next to ymirctl or on PATH; pass --ymird")?;
+    // A package-managed ymird is updated by its package manager (or the `taur` source), not by
+    // staged releases: start it directly.
+    let managed = managed && ymir_core::autoupdate::package_manager(&ymird).is_none();
     let ymirctl = if managed { Some(service_path(&std::env::current_exe().context("finding ymirctl")?)) } else { None };
     Ok(ServiceSpec { ymird: service_path(&ymird), home: service_path(&paths.home), ymirctl, scope, run_as })
 }
@@ -906,12 +1002,13 @@ pub(crate) async fn service_lines(explicit_home: Option<&std::path::Path>, paths
     let t = Target::current(scope, args.unit_dir.as_deref(), &service_path(&paths.home))?;
     let windows_task = t.os == service::Os::Windows && scope == Scope::User && !t.custom;
     let lines = match cmd {
-        ServiceCmd::Install { no_start, ymird, managed_updates, run_as, .. } => {
+        ServiceCmd::Install { no_start, ymird, no_managed_updates, managed_updates: _, run_as, .. } => {
             if !paths.config().exists() && !args.dry_run {
                 bail!("{} does not exist; run `ymirctl{} setup` first", paths.config().display(), home_flag(explicit_home, scope, &paths));
             }
             let run_as = run_as.or_else(|| std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty()));
-            let spec = service_spec(&paths, ymird, managed_updates, scope, run_as)?;
+            let windows_service = t.os == service::Os::Windows && scope == Scope::System;
+            let spec = service_spec(&paths, ymird, !no_managed_updates && !windows_service, scope, run_as)?;
             if windows_task && !args.dry_run && control::reachable(&paths.socket()).await {
                 // Reinstalling over a running task: let the old ymird stop cleanly first.
                 stop_over_control(&paths).await;
@@ -1372,33 +1469,8 @@ async fn chat(
     Ok(())
 }
 
-async fn update_check(paths: &Paths, out: &mut dyn Write) -> Result<()> {
-    use ymir_core::autoupdate::{self as au, Outcome};
-    let cfg = NodeConfig::load(&paths.config()).map(|c| c.update).unwrap_or_default();
-    cfg.validate()?;
-    let http = reqwest_client()?;
-    // The version and build of the ymird that runs here decide what is newer and which bundle.
-    let running = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let exe = std::env::current_exe().unwrap_or_default();
-    let o = au::check_once(paths, &cfg, &running, &exe, &http).await;
-    au::record(paths, &au::describe(&o));
-    match o? {
-        Outcome::UpToDate { latest } => writeln!(out, "up to date: the feed's latest is {latest}")?,
-        Outcome::Skipped(why) => writeln!(out, "nothing taken: {why}")?,
-        Outcome::Staged { update_id, version } => writeln!(out, "staged {update_id} {version}; it runs on trial at the next start")?,
-    }
-    Ok(())
-}
-
-fn reqwest_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(concat!("ymirctl/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .build()?)
-}
-
 fn update_cmd(paths: &Paths, out: &mut dyn Write, cmd: UpdateCmd) -> Result<()> {
-    use ymir_core::update::{Boot, Updater};
+    use ymir_core::update::Updater;
     let now = weirdnet_update::Timestamp::now();
     if let UpdateCmd::SignBundle { dir, key, root, pin, version, seq, os, arch, notes, valid_days } = cmd {
         use ymir_core::update_publish as p;
@@ -1419,6 +1491,13 @@ fn update_cmd(paths: &Paths, out: &mut dyn Write, cmd: UpdateCmd) -> Result<()> 
         UpdateCmd::Trust { pin, root } => {
             u.trust(&pin, &std::fs::read(&root).with_context(|| format!("reading {}", root.display()))?, now)?;
             writeln!(out, "pinned: updates must chain to {pin}")?;
+            let exe = std::env::current_exe().unwrap_or_default();
+            if let Some(pm) = ymir_core::autoupdate::package_manager(&exe) {
+                writeln!(out, "note: {}", ymir_core::autoupdate::package_note(&pm, &exe))?;
+                if pm == "pacman" {
+                    writeln!(out, "      Arch: `sudo ymirctl update setup-taur`, then [update] source = \"taur\" in node.toml, updates this install from TAUR (signed packages only)")?;
+                }
+            }
         }
         UpdateCmd::Stage { bundle } => {
             let running = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
@@ -1457,9 +1536,13 @@ fn update_cmd(paths: &Paths, out: &mut dyn Write, cmd: UpdateCmd) -> Result<()> 
         }
         UpdateCmd::SignBundle { .. } => unreachable!("handled before the updater opens"),
         UpdateCmd::Watch { .. } => bail!("`update watch` runs in the async dispatcher"),
-        UpdateCmd::Check => bail!("`update check` runs in the async dispatcher"),
+        UpdateCmd::Check { .. } | UpdateCmd::Now { .. } | UpdateCmd::Pool { .. } | UpdateCmd::SetupTaur { .. } | UpdateCmd::TaurApply => {
+            bail!("this update command runs in the async dispatcher")
+        }
         UpdateCmd::Status => {
             let s = u.status();
+            writeln!(out, "running: {}", env!("CARGO_PKG_VERSION"))?;
+            update_cli::status_lines(paths, out)?;
             writeln!(out, "root: {}", if s.trusted { "pinned" } else { "not pinned" })?;
             writeln!(out, "good release: {}", s.good.as_deref().unwrap_or("none (the installed binary)"))?;
             writeln!(out, "health: {:?}", s.health)?;
@@ -1478,28 +1561,8 @@ fn update_cmd(paths: &Paths, out: &mut dyn Write, cmd: UpdateCmd) -> Result<()> 
             }
         }
         UpdateCmd::Boot { exec, installed, args } => {
-            let boot = u.boot()?;
-            let (path, note) = match &boot {
-                Boot::Installed => (installed, "installed binary".to_string()),
-                Boot::Run { id, path, trial } => (path.clone(), format!("release {id}{}", if *trial { " (on trial)" } else { "" })),
-                Boot::RolledBack { failed, run } => (run.as_ref().map(|r| r.1.clone()).unwrap_or(installed), format!("rolled back from {failed}")),
-            };
-            if !exec {
-                writeln!(out, "{}", path.display())?;
-                return Ok(());
-            }
-            eprintln!("ymirctl update boot: starting {note}");
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                let e = std::process::Command::new(&path).args(&args).env(ymir_core::autoupdate::BOOT_ENV, "1").exec();
-                bail!("starting {}: {e}", path.display());
-            }
-            #[cfg(not(unix))]
-            {
-                let st = std::process::Command::new(&path).args(&args).status()?;
-                std::process::exit(st.code().unwrap_or(1));
-            }
+            drop(u);
+            update_cli::boot(paths, out, exec, installed, args)?;
         }
     }
     Ok(())

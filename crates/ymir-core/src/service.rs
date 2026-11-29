@@ -182,6 +182,8 @@ pub fn win_command_line(args: &[String]) -> String {
 
 /// The systemd unit: a user unit, or with system scope a system unit running as `run_as`.
 pub fn systemd_unit(spec: &ServiceSpec) -> String {
+    // ymird exits with this after an update's drain; it is restarted whatever `Restart=` says.
+    const RESTART: i32 = crate::autoupdate::RESTART_EXIT_CODE;
     let (user, wanted, hardening) = match spec.scope {
         Scope::User => (String::new(), "default.target", ""),
         Scope::System => {
@@ -204,6 +206,7 @@ Type=simple\n\
 {user}\
 ExecStart={}\n\
 Restart=on-failure\n\
+RestartForceExitStatus={RESTART}\n\
 RestartSec=5\n\
 KillMode=mixed\n\
 TimeoutStopSec=30\n\

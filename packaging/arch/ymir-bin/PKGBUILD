@@ -45,6 +45,7 @@ StartLimitBurst=5
 Type=simple
 ExecStart=/usr/bin/ymird
 Restart=on-failure
+RestartForceExitStatus=75
 RestartSec=5
 KillMode=mixed
 TimeoutStopSec=30

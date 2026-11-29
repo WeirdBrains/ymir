@@ -921,8 +921,11 @@ pub async fn run(ctl: Arc<UpdateControl>) {
 /// the service manager restarts it and `update boot` counts the failed start (and rolls back
 /// after two). `serving` is set once the daemon serves.
 pub fn trial_watchdog(paths: &Paths, timeout: Duration, serving: Arc<std::sync::atomic::AtomicBool>) {
-    let Ok(u) = Updater::open(paths, Timestamp::now()) else { return };
-    let HealthState::Trial { update_id, .. } = u.status().health else { return };
+    let bundle = Updater::open(paths, Timestamp::now()).ok().and_then(|u| match u.status().health {
+        HealthState::Trial { update_id, .. } => Some(update_id),
+        _ => None,
+    });
+    let Some(update_id) = bundle.or_else(|| crate::taur::read_trial(paths).map(|t| format!("package {}", t.target))) else { return };
     std::thread::spawn(move || {
         std::thread::sleep(timeout);
         if !serving.load(std::sync::atomic::Ordering::SeqCst) {
