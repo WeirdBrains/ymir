@@ -37,6 +37,15 @@ impl Node {
         std::fs::create_dir_all(&models).unwrap();
         std::fs::write(models.join("tts.gguf"), b"GGUF mock").unwrap();
         std::fs::write(models.join("mmproj-tts.gguf"), b"GGUF mock projector").unwrap();
+        // Qwen3-VL-8B-Instruct's image processor settings, as its Hugging Face directory has them.
+        let vl_dir = models.join("qwen3-vl-8b");
+        std::fs::create_dir_all(&vl_dir).unwrap();
+        std::fs::write(
+            vl_dir.join("preprocessor_config.json"),
+            r#"{"size": {"longest_edge": 16777216, "shortest_edge": 65536}, "patch_size": 16, "temporal_patch_size": 2,
+                "merge_size": 2, "processor_class": "Qwen3VLProcessor", "image_processor_type": "Qwen2VLImageProcessorFast"}"#,
+        )
+        .unwrap();
         let toml = format!(
             r#"[node]
 name = "speech-node"
@@ -67,7 +76,7 @@ guests = false
 [[model.local]]
 id = "vl"
 backend = "vllm"
-file = "Qwen/Qwen3-VL-8B-Instruct"
+file = "{vl}"
 video = true
 limits = {{ max_images = 8, video_max_seconds = 60, video_max_bytes = 50000000, video_frames_per_minute = 120 }}
 [inference]
@@ -76,7 +85,8 @@ probe_secs = 3600
 [app.bridge]
 port = 0
 "#,
-            models = models.display()
+            models = models.display(),
+            vl = vl_dir.display()
         );
         std::fs::write(home.join("node.toml"), toml).unwrap();
         let paths = Paths::new(&home);
@@ -298,6 +308,10 @@ async fn native_video_is_published_in_the_catalog_and_v1_models() {
     assert!(m.inputs.video);
     assert_eq!((m.limits.video_max_seconds, m.limits.video_max_bytes, m.limits.video_frames_per_minute), (Some(60), Some(50_000_000), Some(120)));
     assert_eq!(m.limits.max_images, Some(8));
+    // A video model takes images too, and its image cost comes from its processor settings
+    // (before it ever loads), so Bragi can size frames (weirdnet-backends 0.4.12).
+    assert!(m.inputs.vision, "{m:?}");
+    assert_eq!((m.limits.image_patch, m.limits.image_tokens), (Some(32), Some(16384)), "{m:?}");
 
     // `ymirctl status` names it.
     let status = ctl(&node.paths.home, &["status"]).await;
