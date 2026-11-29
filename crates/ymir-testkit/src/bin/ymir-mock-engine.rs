@@ -80,6 +80,11 @@ async fn main() {
         let tp: usize = flag("--tensor-parallel-size").and_then(|p| p.parse().ok()).unwrap_or(1);
         let nodes = ray_nodes(&addr);
         eprintln!("mock vllm: ray {addr} nodes={nodes} tp={tp} pp={pp}");
+        eprintln!(
+            "mock vllm: gpu-memory-utilization={} max-model-len={}",
+            flag("--gpu-memory-utilization").unwrap_or_else(|| "default".into()),
+            flag("--max-model-len").unwrap_or_else(|| "default".into())
+        );
         if nodes < pp {
             eprintln!("mock vllm: the Ray cluster has {nodes} nodes; pipeline parallel {pp} needs {pp}");
             std::process::exit(1);

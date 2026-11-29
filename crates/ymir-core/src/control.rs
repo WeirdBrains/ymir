@@ -130,6 +130,9 @@ pub enum ControlRequest {
         action: String,
         #[serde(default)]
         model: Option<String>,
+        /// `up`: start it on a slow link, or one whose speed can't be read, anyway. Since 0.26.0.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Fan `prompts` out over the pool at batch priority and wait for all the answers.
     Batch {
@@ -281,6 +284,9 @@ pub struct NodeSummary {
     pub models: usize,
     pub ready: usize,
     pub in_flight: usize,
+    /// The pooled models it takes part in now, such as `big (head)`. Since 0.26.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -374,6 +380,13 @@ pub struct StatusReport {
     /// The semantic answer cache, when it is on (M6; pool mode shows its members and counters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<crate::semantic::CacheStatus>,
+    /// The pooled (split) models this inference node runs: up, starting or stopped, their head and
+    /// members and keep-warm countdown. Since 0.26.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pooled: Vec<crate::pooled::PooledStatus>,
+    /// This node's part in groups that are up (Ray head or member). Since 0.26.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_parts: Vec<crate::pooled::GroupPart>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -424,6 +437,9 @@ pub struct ControlResponse {
     /// Groups that went down by themselves, newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_losses: Vec<crate::group::GroupLoss>,
+    /// Every pooled model, up or not (`ymirctl group status`). Since 0.26.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pooled: Vec<crate::pooled::PooledStatus>,
     /// The rollouts in force, for [`ControlRequest::Rollouts`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollouts: Option<Vec<crate::rollout::Rollout>>,
@@ -622,6 +638,7 @@ impl ControlResponse {
             batch: Vec::new(),
             groups: Vec::new(),
             group_losses: Vec::new(),
+            pooled: Vec::new(),
             rollouts: None,
             remote_rollouts: None,
             train_status: None,
@@ -645,6 +662,7 @@ impl ControlResponse {
             batch: Vec::new(),
             groups: Vec::new(),
             group_losses: Vec::new(),
+            pooled: Vec::new(),
             rollouts: None,
             remote_rollouts: None,
             train_status: None,
@@ -793,6 +811,8 @@ pub struct ControlHandler {
     pub exit: Arc<tokio::sync::Notify>,
     /// This node's updates (`ymirctl update now`, `update check`, `update pool`).
     pub update: Arc<crate::update_net::UpdateService>,
+    /// This node's parts of split-model groups (model role).
+    pub group_workers: Option<Arc<crate::group::RpcWorkers>>,
 }
 
 impl ControlHandler {
@@ -1092,9 +1112,24 @@ impl ControlHandler {
                             models: st.len(),
                             ready: st.iter().filter(|s| s.state == ModelState::Ready).count(),
                             in_flight: st.iter().map(|s| s.in_flight).sum(),
+                            groups: self
+                                .coordinator
+                                .as_ref()
+                                .map(|c| {
+                                    c.groups()
+                                        .into_iter()
+                                        .filter(|g| g.members.iter().any(|m| m == n.name()))
+                                        .map(|g| format!("{} ({})", g.model, if g.leader == n.name() { "head" } else { "member" }))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         }
                     })
                     .collect();
+                let group_parts = match &self.group_workers {
+                    Some(w) => w.parts().await,
+                    None => Vec::new(),
+                };
                 ControlResponse {
                     ok: true,
                     update: None,
@@ -1106,6 +1141,7 @@ impl ControlHandler {
                     batch: Vec::new(),
                     groups: Vec::new(),
                     group_losses: Vec::new(),
+                    pooled: Vec::new(),
                     rollouts: None,
                     remote_rollouts: None,
                     train_status: None,
@@ -1135,6 +1171,8 @@ impl ControlHandler {
                         alerts: self.alerter.as_ref().map(|a| a.failing()).unwrap_or_default(),
                         network: self.network_status(),
                         cache: self.coordinator.as_ref().and_then(|c| c.semantic()).map(|s| s.status()),
+                        pooled: self.coordinator.as_ref().map(|c| c.pooled_status()).unwrap_or_default(),
+                        group_parts,
                     }),
                 }
             }
@@ -1305,12 +1343,12 @@ impl ControlHandler {
                     Err(i) => ControlResponse::err(format!("{} (after {} characters)", i.error, i.partial.text.chars().count())),
                 }
             }
-            ControlRequest::Group { action, model } => {
+            ControlRequest::Group { action, model, force } => {
                 let Some(c) = &self.coordinator else {
                     return ControlResponse::err("split models are decided by an inference node; this one has no inference role");
                 };
                 match (action.as_str(), model) {
-                    ("up", Some(m)) => match c.group_up(&m).await {
+                    ("up", Some(m)) => match c.group_up_with(&m, force).await {
                         Ok(i) => {
                             let mut r = ControlResponse::ok(format!(
                                 "{m} is up: {} leads, with {}",
@@ -1330,6 +1368,7 @@ impl ControlHandler {
                         let mut r = ControlResponse::ok("groups");
                         r.groups = c.groups();
                         r.group_losses = c.group_losses();
+                        r.pooled = c.pooled_status();
                         r
                     }
                     _ => ControlResponse::err("usage: group up MODEL | group down MODEL | group status"),

@@ -342,6 +342,11 @@ pub fn listeners_of_tree(_root: i32) -> Vec<Listener> {
     Vec::new()
 }
 
+/// The names of this machine's interfaces.
+pub fn iface_names() -> Vec<String> {
+    if_addrs::get_if_addrs().map(|v| v.into_iter().map(|i| i.name).collect()).unwrap_or_default()
+}
+
 /// The network interface that holds `ip` (`lo` for loopback), for pinning NCCL and Gloo to it.
 pub fn iface_of(ip: IpAddr) -> Option<String> {
     if_addrs::get_if_addrs().ok()?.into_iter().find(|i| i.ip() == ip).map(|i| i.name)

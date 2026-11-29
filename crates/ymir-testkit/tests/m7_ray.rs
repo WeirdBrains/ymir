@@ -125,7 +125,12 @@ fn member(h: &Home, leader_port: Option<u16>, ray_args: &[&str]) -> Result<()> {
         ),
     )?;
     if let Some(port) = leader_port {
-        append(h, &format!("[[model.split]]\nid = \"big\"\nengine = \"vllm\"\nfile = \"org/Big-Instruct\"\nserve_port = {port}\n"))?;
+        append(
+            h,
+            &format!(
+                "[[model.split]]\nid = \"big\"\nengine = \"vllm\"\nfile = \"org/Big-Instruct\"\nserve_port = {port}\nargs = [\"--gpu-memory-utilization\", \"0.5\"]\n"
+            ),
+        )?;
     }
     Ok(())
 }

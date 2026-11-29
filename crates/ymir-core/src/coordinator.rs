@@ -144,6 +144,10 @@ fn retryable(e: &RemoteError) -> bool {
 /// it is still alive.
 pub const LOAD_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a request waits for a pooled model's group to come up (Ray on every member, then
+/// vLLM loading a model too big for one machine).
+pub const POOLED_START: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
 /// The least time an answer is given to start (its prompt processed) before the asker is no
 /// longer kept alive and its own stall timer may end it.
 const PREFILL_FLOOR: Duration = Duration::from_secs(60);
@@ -556,8 +560,12 @@ impl Coordinator {
                         c.license = speaker_license(&m.id, m.speech.as_ref());
                     }
                 }
-                if !m.embedding && !m.transcribe && !m.speak {
+                if !m.embedding && !m.transcribe && !m.speak && !self.starts_on_demand(&m.id) {
                     c.standin = standin.filter(|s| *s != m.id).map(str::to_string);
+                }
+                // A pooled model is one entry, answered by its head, with every member listed.
+                if let Some(p) = self.pooled_entry(&m.id) {
+                    c = c.with_pooled(p);
                 }
                 c
             })
@@ -805,7 +813,12 @@ impl Coordinator {
         if status.state == ModelState::Ready {
             return Ok((Target { node, model: model.into(), standin: None }, false));
         }
-        if !wait && let Some(t) = self.standin_for(model, &node, &status, needed) {
+        // A pooled model's group comes up for the request itself (all members together), so its
+        // stand-in would only start a load that can't bring the group up.
+        if !wait
+            && !self.starts_on_demand(model)
+            && let Some(t) = self.standin_for(model, &node, &status, needed)
+        {
             self.load_in_background(node, model.to_string());
             return Ok((t, false));
         }
@@ -902,6 +915,8 @@ impl Coordinator {
             Err(pending) => pending,
         };
         let _running = Running::start(&self.running);
+        // A pooled model's group stays up while this runs, and counts it as used when it ends.
+        let _pooled = self.group_use(&p.model);
         let mut tried: HashSet<String> = HashSet::new();
         let mut reloaded = false;
         // What this answer has streamed so far (after any prefix the asker sent), and how many
@@ -975,8 +990,16 @@ impl Coordinator {
         if cold {
             tracing::info!(model = %model, node = node.name(), "cold start: loading");
             // A load can take minutes (vLLM); tell the asker it's still on, well inside its
-            // stall timeout (15-25 s), or it gives up on this node mid-load.
-            let load = node.load(model, false);
+            // stall timeout (15-25 s), or it gives up on this node mid-load. A pooled model
+            // brings its whole group up (Ray on every member, then vLLM on the head).
+            let load = async {
+                if self.starts_on_demand(model) {
+                    tracing::info!(model = %model, "pooled model: starting its group for this request");
+                    self.group_up_for_request(model, POOLED_START).await.map(|_| ())
+                } else {
+                    node.load(model, false).await
+                }
+            };
             tokio::pin!(load);
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + LOAD_KEEPALIVE, LOAD_KEEPALIVE);
             loop {

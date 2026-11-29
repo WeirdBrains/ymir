@@ -589,15 +589,33 @@ impl ModelNode for RemoteModelNode {
     fn group_up<'a>(&'a self, plan: &'a weirdnet_backends::node::GroupPlan) -> BoxFuture<'a, Result<(), RemoteError>> {
         Box::pin(async move {
             self.permitted()?;
-            self.client.group_up(&self.peer, plan.clone()).await
+            self.client.group_up(&self.peer, plan.clone()).await?;
+            // The record catches up with the next update; take the group now so the group watch
+            // doesn't read the old record as a loss.
+            if let Some(c) = self.record.write().unwrap_or_else(|e| e.into_inner()).as_mut()
+                && !c.groups.contains(&plan.group)
+            {
+                c.groups.push(plan.group.clone());
+            }
+            Ok(())
         })
     }
 
     fn group_down<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Result<(), RemoteError>> {
         Box::pin(async move {
             self.permitted()?;
-            self.client.group_down(&self.peer, group).await
+            self.client.group_down(&self.peer, group).await?;
+            if let Some(c) = self.record.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                c.groups.retain(|g| g != group);
+            }
+            Ok(())
         })
+    }
+
+    /// Whether the node still runs its part of `group`: its record lists the group (a member
+    /// whose Ray or `rpc-server` stopped by itself drops it, `NodeService::group_lost`).
+    fn group_alive<'a>(&'a self, group: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move { self.record().is_some_and(|c| c.groups.iter().any(|g| g == group)) })
     }
 
     /// A model node continues an assistant prefix (llama.cpp prefill, vLLM `continue_final_message`),

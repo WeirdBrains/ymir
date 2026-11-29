@@ -2198,7 +2198,7 @@ Each milestone lands its `weirdnet-*` crate work first (Weirdnet lead), publishe
   (`ymirctl move`, `[inference.placement]`, 2026-11-26). A semantic answer cache on each inference node is built (`[inference.cache] embedding_model`, `weirdnet-semcache` 0.2.2, 2026-11-26). The published placement plan with holder-side fencing and cloud-wide swap are built (2026-11-27). The pool-mode (shared) semantic cache is built (`weirdnet-semcache` 0.2.3, 2026-11-27). Fencing on model nodes is built (`weirdnet-backends` 0.4.11, 2026-11-28). Still to do: replication on queue wait and prefix warming. Exit
   test: two inference nodes, three model nodes, two replicas of one model, mixed interactive and batch
   load from two app devices; interactive p95 wait stays under target and neither device starves.
-- **M7 Split models** (in progress 2026-11-20; see [M7 status](#m7-status-built-2026-11-20-llamacpp-rpc-only) and [vLLM with Ray](#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only)). llama.cpp RPC groups and vLLM-on-Ray groups are built (opt-in pool policy, private-link-only planning and binds, group up and down, teardown when a member is lost). Still to do: a `vllm-ray` run on real GPUs, and the big-mode reproduction on server-a/server-b.
+- **M7 Split models** (in progress 2026-11-20; pooled models 0.26.0, see [Pooled models](#pooled-models-0260); see [M7 status](#m7-status-built-2026-11-20-llamacpp-rpc-only) and [vLLM with Ray](#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only)). llama.cpp RPC groups and vLLM-on-Ray groups are built (opt-in pool policy, private-link-only planning and binds, group up and down, teardown when a member is lost). Still to do: a `vllm-ray` run on real GPUs, and the big-mode reproduction on server-a/server-b.
 - **M8 server-a/server-b migration** (done 2026-11-20; each step approved by m3talsmith).
 - **M9 Breadth and hardening** (in progress; see [M9 status](#m9-status-in-progress-2026-11-20)). Built: self-update via `weirdnet-update` with rollback; agent tasks; the Windows service (2026-11-20, see [Running as a service](#running-as-a-service)); a security review of the roster check, role boundaries and backend ports; Inkling 2 Mini; automatic context sizing (fit fixes in 0.3.0 and 0.3.1); MLX mock end-to-end tests; outside MCP servers for tasks; and a bundle fetcher (`update fetch`, `update watch`). Still to do: push wake-ups (once the `weirdnet-push` front end exists), BSD packages, and MLX-LM for Inkling 2 Mini once mlx-lm#2086 is in a release.
 - **M10 Cert-only server link** (built 2026-11-24; see [M10 status](#m10-status-built-2026-11-24)).
@@ -2995,6 +2995,112 @@ a LAN (192.168.x) or Tailscale (100.x) address on either node; Ray's workers and
 outside the firewalled ranges on m1, `*:42477` (a RayWorkerProc, vLLM's) and `0.0.0.0:44217` (a Ray
 Python agent), and `ray_trust_firewall` let them through; that is why the check now allows
 all-interface listeners only on `ray_trusted_ports` and Ymir pins Ray's and vLLM's ports there.
+
+## Pooled models (0.26.0)
+
+A pooled model is a `vllm-ray` group that the pool runs like any other model: one model, too big for
+any one machine, served by vLLM on a Ray cluster across a few nodes. It builds on the M7 groups above
+(same planner, processes, bind checks and teardown) and adds what makes it a model rather than a
+manual `group up`: starting on demand, sizing each member, stopping when idle, and showing it in the
+catalog, `status` and `nodes` ([`pooled.rs`](../crates/ymir-core/src/pooled.rs),
+[`group.rs`](../crates/ymir-core/src/group.rs)).
+
+**Config.** `[[inference.pooled]]` is another name for `[[inference.split]]`; `head` is another name
+for `leader`.
+
+```toml
+# Inference node: the pool policy (m1 and m2, two DGX Sparks on their 200 Gb/s ConnectX link).
+[[inference.pooled]]
+id = "big"
+backend = "vllm-ray"
+size = "200GiB"              # more than one member's memory, or the planner keeps it on one node
+head = "m1"
+tensor_parallel = 2
+pipeline_parallel = 1
+interface = "enp1s0f1np1"    # NCCL/Gloo interface; default: the one holding the member's link
+nccl_ib_hca = "rocep1s0f1,roceP2p1s0f1"   # optional: NCCL_IB_HCA for RoCE
+# min_link_gbps = 100        # vllm-ray default 100, llamacpp-rpc 10
+# force = false              # true: plan and start over a slower link (warns)
+# on_demand = true           # start on the first request
+# keep_warm = "10m"          # stop after this long idle; "off" keeps it up
+# env = { NCCL_DEBUG = "INFO" }   # NCCL_, GLOO_, UCX_, TORCH_, CUDA_ only
+[[inference.pooled.node]]
+node = "m1"
+link = "10.100.40.1"
+memory = "110GiB"
+gpus = 1
+gbps = 200
+[[inference.pooled.node]]
+node = "m2"
+link = "10.100.40.2"
+memory = "110GiB"
+gpus = 1
+gbps = 200
+# interface = "enp1s0f1np1"  # per member, when the names differ
+# nccl_ib_hca = "rocep1s0f1"
+
+# m1 (the head) only: what `vllm serve` runs. The same folder must be at the same path on every member.
+[[model.split]]
+id = "big"
+engine = "vllm"
+file = "Org/Big-Model-FP4"   # a folder under models_dir (needed for sizing), or absolute
+serve_port = 18090
+context = 32768
+```
+
+Each member still needs `[model] private_link`, Ray (`ray = "auto"` or `system:`) and, because real
+Ray's GCS listens on every interface, the host firewall and `ray_trust_firewall = true` described in
+"Security boundary" above.
+
+**On demand.** With `on_demand` (the default) the model is in the catalog while nothing runs. The
+first request for it plans and brings up the group (Ray head, workers, then vLLM on the head), with up
+to 45 minutes for weights to load (`POOLED_START`); requests that arrive meanwhile wait for the same
+start rather than starting another. Requests hold a use on the group, and it stops `keep_warm` (default
+10 minutes) after the last one ends. A pooled model has no stand-in: a request waits for it or fails.
+`ymirctl group up MODEL` and `group down MODEL` still work by hand.
+
+**Together or not at all.** Members start together and stop together. Any member's Ray worker or the
+head's vLLM dying, a member's node leaving, or a member refusing tears the whole group down at once
+(NCCL can't survive a lost rank). Each member watches its own group processes every 2 s and drops the
+group from its node record when one dies, so the coordinator sees remote deaths, not only lost nodes.
+`group status` says whether a group was stopped (idle, by hand) or lost (and why).
+
+**Link speed.** A `vllm-ray` group wants at least 100 Gb/s between members (`min_link_gbps`; llama.cpp
+RPC keeps 10). A configured `gbps` below that is refused at planning unless `force = true` (then it
+warns). With no `gbps`, each member reads its interface's speed from `/sys/class/net/IF/speed` when the
+group starts and refuses below the floor unless forced; `lo` counts as fast.
+
+**Sizing per member.** The head reads the model folder (weights, shape, trained context) the way
+single-node vLLM sizing does (`kvfit`, `vllm_reserve`), then splits it over `TP x PP` ranks: each rank
+holds weights / world and KV / world, plus vLLM's runtime and CUDA-graph reserve (and the vision
+encoder when it reads images). Each rank must fit one GPU at utilization 0.95 or less, and each
+member's ranks must fit its `memory`, filled in order. A model that doesn't fit is refused before vLLM
+starts, naming the member short of room; otherwise the head passes `--gpu-memory-utilization` (and
+`--max-model-len` from `context` or the trained context). Setting `--gpu-memory-utilization` in the
+split's `args` skips sizing (a Hub id can only be served that way, since it can't be read first). The
+sizing line is logged and shown on the head's `ymirctl status`.
+
+**NCCL.** Members get `NCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` for `interface` (or the link's
+interface), `NCCL_IB_HCA` when `nccl_ib_hca` is set, and `env`. Names are checked (interface names up to 15
+characters of `[A-Za-z0-9._@-]`, and the interface must exist on the member; HCA lists of device
+names with an optional `:port`), `env` may only set `NCCL_*`, `GLOO_*`, `UCX_*`, `TORCH_*` and
+`CUDA_*`, and it may not override the socket interfaces.
+
+**What you see.** The catalog lists the model once, served by the head, with `pooled { served_by,
+members, backend, up }` (weirdnet-agent 0.5.13). `ymirctl status` and `group status` have a "Pooled models"
+line per model (stopped, starting or up; head and members; `tp x pp`; requests in flight; when it
+stops, or "stays up"; why it last stopped), and on a member a "Group X here" line (its role, its
+processes, the NCCL interface and its speed, and on the head the sizing). `ymirctl nodes` marks
+members (`pooled: big (head)`).
+
+**Tested (mocks).** [`pooled_models.rs`](../crates/ymir-testkit/tests/pooled_models.rs): three daemons
+(an inference node, a head and a member over loopback). A request starts the cold model; the catalog,
+`status`, `nodes` and the member's parts show it; the head gets `--gpu-memory-utilization` and
+`--max-model-len` from the sizing and the member the NCCL env; it stops after `keep_warm` and starts
+again on the next request. A member whose Ray worker dies (`--mock-die-after`) takes the whole group
+down. A member short of room is refused before vLLM starts. Unit tests cover the sizing math, link
+speed and name checks, planning with and without `force`, and the plan's per-member fields. Not yet
+run on GPUs with a model too big for one Spark: the model is Michael's pick.
 
 ## B1 status (built 2026-11-19)
 

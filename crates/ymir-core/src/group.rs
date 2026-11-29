@@ -47,8 +47,14 @@ fn default_backend() -> String {
     BACKEND.into()
 }
 
-fn default_min_gbps() -> f64 {
-    10.0
+/// The slowest link a `llamacpp-rpc` group accepts by default, in Gb/s.
+pub const RPC_MIN_GBPS: f64 = 10.0;
+/// The slowest link a `vllm-ray` group accepts by default, in Gb/s: tensor and pipeline traffic
+/// over NCCL wants a direct high-speed cable (two DGX Sparks' ConnectX ports run at 200).
+pub const RAY_MIN_GBPS: f64 = 100.0;
+
+fn yes() -> bool {
+    true
 }
 
 /// A split model the leader can serve (`[[model.split]]` in `node.toml`). The model node
@@ -99,6 +105,13 @@ pub struct SplitNode {
     /// GPUs the group may use there (`vllm-ray` sizing); default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpus: Option<u32>,
+    /// `vllm-ray`: the interface NCCL and Gloo use there (`enp1s0f1np1`); default the policy's
+    /// `interface`, else the one that holds `link`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// `vllm-ray`: `NCCL_IB_HCA` there (`rocep1s0f1,roceP2p1s0f1`); default the policy's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nccl_ib_hca: Option<String>,
 }
 
 /// The pool policy for one split model (`[[inference.split]]`). Off unless listed.
@@ -110,12 +123,35 @@ pub struct SplitPolicy {
     pub backend: String,
     /// Memory the whole model needs, such as `7GiB`.
     pub size: String,
-    /// The node that serves it; default the candidate with the most memory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The node that serves it (vLLM's head, `head` is the same setting); default the candidate
+    /// with the most memory.
+    #[serde(default, alias = "head", skip_serializing_if = "Option::is_none")]
     pub leader: Option<String>,
-    /// Slowest link accepted, in Gb/s.
-    #[serde(default = "default_min_gbps")]
-    pub min_link_gbps: f64,
+    /// Slowest link accepted, in Gb/s; default [`RPC_MIN_GBPS`], or [`RAY_MIN_GBPS`] for `vllm-ray`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_link_gbps: Option<f64>,
+    /// Start it on a slow link, or one whose speed can't be read, anyway (logged as a warning).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+    /// Bring the group up on the first request for the model (default), rather than only by
+    /// `ymirctl group up`.
+    #[serde(default = "yes")]
+    pub on_demand: bool,
+    /// Take the group down after this long with no request (`10m`, the default; `30s`, `2h`;
+    /// `off` keeps it up until `ymirctl group down`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_warm: Option<String>,
+    /// `vllm-ray`: the interface NCCL and Gloo use on every member (each node's `interface` wins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// `vllm-ray`: `NCCL_IB_HCA` on every member (each node's `nccl_ib_hca` wins); unset lets
+    /// NCCL use every active RDMA port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nccl_ib_hca: Option<String>,
+    /// `vllm-ray`: more environment for Ray and vLLM on every member, `NCCL_*`, `GLOO_*`,
+    /// `UCX_*`, `TORCH_*` or `CUDA_*` only (such as `NCCL_DEBUG = "INFO"`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
     /// `vllm-ray`: the head's Ray (GCS) port on its private link; default 6379.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ray_port: Option<u16>,
@@ -132,6 +168,16 @@ pub struct SplitPolicy {
 impl SplitPolicy {
     pub fn is_ray(&self) -> bool {
         self.backend == RAY_BACKEND
+    }
+
+    /// The slowest link accepted, in Gb/s.
+    pub fn min_gbps(&self) -> f64 {
+        self.min_link_gbps.unwrap_or(if self.is_ray() { RAY_MIN_GBPS } else { RPC_MIN_GBPS })
+    }
+
+    /// How long the group stays up with no request; `None` keeps it up.
+    pub fn keep_warm(&self) -> Option<Duration> {
+        crate::config::keep_warm(self.keep_warm.as_deref().unwrap_or("10m")).ok().flatten()
     }
 }
 
@@ -170,6 +216,10 @@ pub struct Candidate {
     pub drop: Vec<String>,
     /// GPUs it gives the group (`vllm-ray`).
     pub gpus: u32,
+    /// The interface NCCL and Gloo use there (`vllm-ray`), when set.
+    pub interface: Option<String>,
+    /// `NCCL_IB_HCA` there (`vllm-ray`), when set.
+    pub nccl_ib_hca: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,8 +240,11 @@ impl std::fmt::Display for PlanError {
             PlanError::TooSmall { need, have } => write!(f, "the model needs {need} bytes and the candidate nodes have {have} between them"),
             PlanError::UnknownLeader(l) => write!(f, "`{l}` is not a candidate node of this model"),
             PlanError::BadLink(n, m) => write!(f, "{n}: link {m}"),
-            PlanError::SlowLink(n, g, min) => write!(f, "{n}: its link ({g} Gb/s) is slower than the {min} Gb/s this model asks for"),
-            PlanError::UnknownSpeed(n) => write!(f, "{n}: link speed unknown (set `gbps` on the node)"),
+            PlanError::SlowLink(n, g, min) => write!(
+                f,
+                "{n}: its link ({g} Gb/s) is slower than the {min} Gb/s this model asks for (a model split over a slow link crawls; `force = true` in its [[inference.split]], or `ymirctl group up --force`, starts it anyway)"
+            ),
+            PlanError::UnknownSpeed(n) => write!(f, "{n}: link speed unknown (set `gbps` on the node, or `force = true`)"),
             PlanError::Sizing(m) => write!(f, "vLLM sizing: {m}"),
         }
     }
@@ -224,8 +277,13 @@ pub fn plan_group(policy: &SplitPolicy, need: u64, cands: &[Candidate]) -> Resul
         }
         match (c.gbps, c.link.is_loopback()) {
             (_, true) => {}
+            // A vllm-ray member reads its own link's speed when it joins (`link.min_gbps`).
+            (None, false) if policy.is_ray() || policy.force => {}
             (None, false) => return Err(PlanError::UnknownSpeed(c.name.clone())),
-            (Some(g), false) if g < policy.min_link_gbps => return Err(PlanError::SlowLink(c.name.clone(), g, policy.min_link_gbps)),
+            (Some(g), false) if g < policy.min_gbps() && policy.force => {
+                tracing::warn!(model = %policy.id, node = %c.name, gbps = g, min = policy.min_gbps(), "starting on a slow link anyway (force = true)");
+            }
+            (Some(g), false) if g < policy.min_gbps() => return Err(PlanError::SlowLink(c.name.clone(), g, policy.min_gbps())),
             _ => {}
         }
         have += c.memory;
@@ -263,6 +321,28 @@ pub fn plan_for(policy: &SplitPolicy, group: &[Candidate], member: &Candidate) -
         plan.extra.insert("ray.port".into(), policy.ray_port.unwrap_or(crate::ray::DEFAULT_PORT).to_string());
         plan.extra.insert("vllm.tp".into(), tp.to_string());
         plan.extra.insert("vllm.pp".into(), pp.to_string());
+        for c in group {
+            plan.extra.insert(format!("gpus.{}", c.name), c.gpus.to_string());
+            plan.extra.insert(format!("memory.{}", c.name), c.memory.to_string());
+            if let Some(i) = c.interface.as_ref().or(policy.interface.as_ref()) {
+                plan.extra.insert(format!("iface.{}", c.name), i.clone());
+            }
+            if let Some(h) = c.nccl_ib_hca.as_ref().or(policy.nccl_ib_hca.as_ref()) {
+                plan.extra.insert(format!("hca.{}", c.name), h.clone());
+            }
+        }
+        if let Some(size) = weirdnet_model::hw::parse_size(&policy.size) {
+            plan.extra.insert("size".into(), size.to_string());
+        }
+        for (k, v) in &policy.env {
+            plan.extra.insert(format!("env.{k}"), v.clone());
+        }
+        if policy.force {
+            plan.extra.insert("force".into(), "true".into());
+        } else if !member.link.is_loopback() && member.gbps.is_none() {
+            // No rated speed: the member reads its interface's and refuses a slow one.
+            plan.extra.insert("link.min_gbps".into(), policy.min_gbps().to_string());
+        }
     }
     plan
 }
@@ -324,6 +404,9 @@ pub struct WorkerConfig {
     /// `[model] ray_trusted_ports`: where `ray_trust_firewall` allows them (default
     /// [`crate::ray::TRUSTED_PORTS`]).
     pub ray_trusted_ports: Vec<String>,
+    /// One GPU's memory here (the first GPU's VRAM, or unified memory on Spark-class machines),
+    /// which a pooled model's `--gpu-memory-utilization` is a share of; 0 when unknown.
+    pub gpu_pool: u64,
 }
 
 /// One process of a group, the leader of its own process group: stopping it signals the whole
@@ -403,6 +486,9 @@ async fn stop_all(procs: Vec<Proc>) {
     }
 }
 
+/// A member's link environment, the interface NCCL uses and its speed in Gb/s.
+type LinkSetup = (Vec<(String, String)>, Option<String>, Option<f64>);
+
 /// Starts and stops a node's part of a group.
 pub struct RpcWorkers {
     cfg: WorkerConfig,
@@ -411,6 +497,8 @@ pub struct RpcWorkers {
     stopping: std::sync::atomic::AtomicBool,
     /// All-interface listeners already logged (role, ports), so a watch tick doesn't repeat them.
     trusted_logged: std::sync::Mutex<std::collections::HashSet<(&'static str, Vec<u16>)>>,
+    /// What each group here is (for `ymirctl status`).
+    parts: std::sync::Mutex<HashMap<String, crate::pooled::GroupPart>>,
 }
 
 fn refused(m: impl Into<String>) -> RemoteError {
@@ -428,7 +516,34 @@ impl RpcWorkers {
             groups: tokio::sync::Mutex::new(HashMap::new()),
             stopping: std::sync::atomic::AtomicBool::new(false),
             trusted_logged: std::sync::Mutex::new(std::collections::HashSet::new()),
+            parts: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The groups this node takes part in now, for `ymirctl status`.
+    pub async fn parts(&self) -> Vec<crate::pooled::GroupPart> {
+        let mut g = self.groups.lock().await;
+        let info = self.parts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut out: Vec<crate::pooled::GroupPart> = g
+            .iter_mut()
+            .map(|(name, procs)| {
+                let mut p = info.get(name).cloned().unwrap_or_else(|| crate::pooled::GroupPart {
+                    group: name.clone(),
+                    model: None,
+                    role: "member".into(),
+                    processes: Vec::new(),
+                    alive: false,
+                    interface: None,
+                    gbps: None,
+                    reservation: None,
+                });
+                p.processes = procs.iter().map(|x| x.role.to_string()).collect();
+                p.alive = procs.iter_mut().all(|x| x.running());
+                p
+            })
+            .collect();
+        out.sort_by(|a, b| a.group.cmp(&b.group));
+        out
     }
 
     /// Whether every process of `group` here is still running.
@@ -438,6 +553,48 @@ impl RpcWorkers {
             Some(procs) => procs.iter_mut().all(|p| p.running() && self.binds_ok(p).is_ok()),
             None => false,
         }
+    }
+
+    /// Every `every`: a group part here with a process that stopped by itself (or a Ray listener
+    /// off the link) is stopped whole, and `on_lost` is told, so the record drops the group and
+    /// the inference node takes the other members down (NCCL can't survive a lost member).
+    pub fn spawn_watch(self: &Arc<Self>, every: Duration, on_lost: Arc<dyn Fn(&str) + Send + Sync>) -> tokio::task::JoinHandle<()> {
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(w) = me.upgrade() else { return };
+                for (group, why) in w.reap_dead().await {
+                    tracing::warn!(group = %group, "group part here lost: {why}; stopping the rest of it");
+                    on_lost(&group);
+                }
+            }
+        })
+    }
+
+    /// Stops and forgets every group part here that has a process gone (or off the link).
+    pub async fn reap_dead(&self) -> Vec<(String, String)> {
+        let mut dead = Vec::new();
+        {
+            let mut g = self.groups.lock().await;
+            let names: Vec<String> = g.keys().cloned().collect();
+            for name in names {
+                let Some(procs) = g.get_mut(&name) else { continue };
+                let why = procs
+                    .iter_mut()
+                    .find_map(|p| if !p.running() { Some(format!("its {} exited", p.role)) } else { self.binds_ok(p).err().map(|e| e.to_string()) });
+                if let Some(why) = why {
+                    dead.push((name.clone(), why, g.remove(&name).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (name, why, procs) in dead {
+            self.parts.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+            stop_all(procs).await;
+            out.push((name, why));
+        }
+        out
     }
 
     /// Stops every group here (the daemon is stopping).
@@ -627,7 +784,20 @@ impl RpcWorkers {
             let tp = plan.extra.get("vllm.tp").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
             let pp = plan.extra.get("vllm.pp").and_then(|v| v.parse::<u32>().ok()).unwrap_or(plan.members.len() as u32);
             let head = crate::ray::endpoint(ip, port);
-            let link_env = crate::ray::link_env(ip, crate::ray::iface_of(ip).as_deref());
+            let (link_env, iface, gbps) = self.link_setup(me, plan, ip)?;
+            let sized = self.size_leader(split, &model, plan, tp, pp)?;
+            let mut vllm_args = crate::ray::vllm_args(split, &model, tp, pp);
+            let mut reservation = None;
+            if let Some((s, context)) = &sized {
+                tracing::info!(model = %split.id, "pooled vLLM reserves {}", s.line());
+                vllm_args = crate::kvfit::strip_arg(&vllm_args, crate::vllm_reserve::UTIL_FLAGS);
+                vllm_args.extend([crate::vllm_reserve::UTIL_FLAGS[0].to_string(), format!("{:.2}", s.utilization)]);
+                if split.context.is_none() {
+                    vllm_args.extend(["--max-model-len".to_string(), context.to_string()]);
+                }
+                reservation = Some(s.line());
+            }
+            self.note_part(plan, me, "head", iface.clone(), gbps, reservation);
             let link: Vec<(&str, &str)> = link_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let mut h = self.spawn(ray, &crate::ray::head_args(ip, port, &self.cfg.ray_args), "ray-head", &plan.group, &link)?;
             h.ray_link = Some(ip);
@@ -644,7 +814,7 @@ impl RpcWorkers {
             }
             let mut env = vec![("VLLM_API_KEY", self.cfg.key.as_str()), ("RAY_ADDRESS", head.as_str())];
             env.extend(link.iter().copied());
-            let mut v = match self.spawn(vllm, &crate::ray::vllm_args(split, &model, tp, pp), "leader", &plan.group, &env) {
+            let mut v = match self.spawn(vllm, &vllm_args, "leader", &plan.group, &env) {
                 Ok(v) => v,
                 Err(e) => {
                     h.stop().await;
@@ -677,7 +847,8 @@ impl RpcWorkers {
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            let link_env = crate::ray::link_env(ip, crate::ray::iface_of(ip).as_deref());
+            let (link_env, iface, gbps) = self.link_setup(me, plan, ip)?;
+            self.note_part(plan, me, "member", iface, gbps, None);
             let link: Vec<(&str, &str)> = link_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let mut w = self.spawn(ray, &crate::ray::worker_args(&head, ip, &self.cfg.ray_args), "ray-worker", &plan.group, &link)?;
             w.ray_link = Some(ip);
@@ -690,6 +861,128 @@ impl RpcWorkers {
             }
             Ok(vec![w])
         }
+    }
+
+    fn note_part(&self, plan: &GroupPlan, _me: &str, role: &str, interface: Option<String>, gbps: Option<f64>, reservation: Option<String>) {
+        let part = crate::pooled::GroupPart {
+            group: plan.group.clone(),
+            model: plan.model.clone(),
+            role: role.into(),
+            processes: Vec::new(),
+            alive: true,
+            interface,
+            gbps: gbps.filter(|g| g.is_finite()),
+            reservation,
+        };
+        self.parts.lock().unwrap_or_else(|e| e.into_inner()).insert(plan.group.clone(), part);
+    }
+
+    /// The environment that holds this member's Ray, NCCL and Gloo to its link (the plan's
+    /// interface for it, else the one with its link address), `NCCL_IB_HCA`, and the policy's
+    /// extra `env`; and the link's speed, refused when it is slower than the plan asks (unless
+    /// the policy forces it).
+    fn link_setup(&self, me: &str, plan: &GroupPlan, ip: IpAddr) -> Result<LinkSetup, RemoteError> {
+        let iface = match plan.extra.get(&format!("iface.{me}")) {
+            Some(i) => {
+                if !crate::pooled::iface_exists(i) {
+                    return Err(refused(format!("the pool policy pins NCCL to interface `{i}`, which this node does not have")));
+                }
+                Some(i.clone())
+            }
+            None => crate::ray::iface_of(ip),
+        };
+        let gbps = iface.as_deref().and_then(crate::pooled::link_speed);
+        if let Some(min) = plan.extra.get("link.min_gbps").and_then(|v| v.parse::<f64>().ok())
+            && !ip.is_loopback()
+        {
+            let name = iface.as_deref().unwrap_or("?");
+            match gbps {
+                None => {
+                    return Err(refused(format!(
+                        "{me}: the speed of {name} (the private link {ip}) can't be read; set `gbps` for this node in [[inference.split.node]], or `force = true`"
+                    )));
+                }
+                Some(g) if g < min => {
+                    return Err(refused(format!(
+                        "{me}: {name} runs at {g} Gb/s, slower than the {min} Gb/s this model asks for (a model split over a slow link crawls; `force = true` in its [[inference.split]], or `ymirctl group up --force`, starts it anyway)"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        let mut env = crate::ray::link_env(ip, iface.as_deref());
+        if let Some(h) = plan.extra.get(&format!("hca.{me}")) {
+            if !crate::pooled::valid_hca(h) {
+                return Err(refused(format!("nccl_ib_hca `{h}` is not a list of RDMA devices")));
+            }
+            env.push(("NCCL_IB_HCA".into(), h.clone()));
+        }
+        let extra: std::collections::BTreeMap<String, String> =
+            plan.extra.iter().filter_map(|(k, v)| Some((k.strip_prefix("env.")?.to_string(), v.clone()))).collect();
+        crate::pooled::check_env(&extra).map_err(refused)?;
+        env.extend(extra);
+        tracing::info!(group = %plan.group, interface = iface.as_deref().unwrap_or("?"), gbps = ?gbps.filter(|g| g.is_finite()), "pooled model: NCCL and Ray on the private link {ip}");
+        Ok((env, iface, gbps))
+    }
+
+    /// The head's sizing of a pooled model: each rank's share of the weights and KV cache plus its
+    /// runtime, checked against every member's room (`memory.NODE`, `gpus.NODE` in the plan), and
+    /// the context it was sized for. `None` when the model's args set `--gpu-memory-utilization`
+    /// themselves. `Err` when it can't be sized: like a one-node vLLM model, it is not started.
+    fn size_leader(
+        &self,
+        split: &SplitModel,
+        model: &str,
+        plan: &GroupPlan,
+        tp: u32,
+        pp: u32,
+    ) -> Result<Option<(crate::pooled::GroupSizing, u32)>, RemoteError> {
+        if crate::kvfit::arg_value(&split.args, crate::vllm_reserve::UTIL_FLAGS).is_some() {
+            tracing::info!(model = %split.id, "pooled vLLM: --gpu-memory-utilization set in its args; not sized");
+            return Ok(None);
+        }
+        let cant = |e: String| {
+            refused(format!(
+                "{}: can't size the pooled model ({e}); put its folder (config.json and safetensors) under models_dir or run `ymirctl models pull`, or set --gpu-memory-utilization in its args",
+                split.id
+            ))
+        };
+        let mut l = weirdnet_backends::ModelLaunch::new(&split.id, weirdnet_backends::EngineKind::Vllm, model);
+        l.slots = split.slots;
+        l.extra_args = split.args.clone();
+        let r = crate::kvfit::resolve(&l, &self.cfg.models_dir).map_err(|e| cant(format!("{e:#}")))?;
+        let context = match split.context.or_else(|| r.shape.trained.map(|t| t.min(u64::from(u32::MAX)) as u32)) {
+            Some(c) if c > 0 => c,
+            _ => return Err(cant("no context: set `context` on its [[model.split]]".into())),
+        };
+        l.context = Some(context);
+        let sequences = crate::kvfit::arg_value(&split.args, &["--max-num-seqs", "--max_num_seqs"])
+            .and_then(|v| v.parse::<u32>().ok())
+            .or(split.slots)
+            .filter(|n| *n > 0)
+            .unwrap_or(1);
+        let cache = crate::kvfit::cache_type(weirdnet_backends::EngineKind::Vllm, &split.args);
+        let kv = r.shape.kv_bytes(u64::from(context) * u64::from(sequences), u64::from(sequences), cache);
+        let need = crate::pooled::GroupNeed {
+            weights: r.weights,
+            kv,
+            context,
+            sequences,
+            vision: crate::vllm_reserve::reads_images(&l),
+            eager: split.args.iter().any(|a| a == "--enforce-eager"),
+        };
+        let members: Vec<crate::pooled::MemberRoom> = plan
+            .members
+            .iter()
+            .map(|m| crate::pooled::MemberRoom {
+                name: m.clone(),
+                gpus: plan.extra.get(&format!("gpus.{m}")).and_then(|v| v.parse().ok()).unwrap_or(1),
+                memory: plan.extra.get(&format!("memory.{m}")).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX),
+            })
+            .collect();
+        let gpu = self.cfg.gpu_pool;
+        let s = crate::pooled::size_group(&need, tp, pp, &members, gpu).map_err(|e| refused(format!("{}: pooled vLLM sizing: {e}", split.id)))?;
+        Ok(Some((s, context)))
     }
 
     /// What `vllm serve` gets: a model directory (absolute or under `models_dir`), else a Hub id.
@@ -761,6 +1054,7 @@ impl GroupWorkers for RpcWorkers {
     }
 
     async fn down(&self, group: &str) -> Result<(), RemoteError> {
+        self.parts.lock().unwrap_or_else(|e| e.into_inner()).remove(group);
         let procs = self.groups.lock().await.remove(group).unwrap_or_default();
         stop_all(procs).await;
         Ok(())
@@ -783,6 +1077,32 @@ pub struct GroupLoss {
     pub model: String,
     pub reason: String,
     pub at_ms: u64,
+    /// It stopped after its keep-warm time with no request (not a failure). Since 0.26.0.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
+}
+
+/// Requests for a pooled model: in flight now, and when the last one started or finished.
+#[derive(Debug, Default, Clone, Copy)]
+struct Usage {
+    active: u32,
+    last_ms: u64,
+}
+
+/// Counts a request against a pooled model while it runs (its group is not stopped for idleness
+/// meanwhile), and marks the model used when it ends.
+pub struct GroupUse<'a> {
+    coordinator: &'a crate::Coordinator,
+    model: String,
+}
+
+impl Drop for GroupUse<'_> {
+    fn drop(&mut self) {
+        let mut b = self.coordinator.book();
+        let u = b.usage.entry(self.model.clone()).or_default();
+        u.active = u.active.saturating_sub(1);
+        u.last_ms = now_ms();
+    }
 }
 
 /// The coordinator's record of its groups.
@@ -792,6 +1112,7 @@ pub struct GroupBook {
     lost: Vec<GroupLoss>,
     /// Models being brought up or down now, so two requests don't race.
     busy: std::collections::HashSet<String>,
+    usage: HashMap<String, Usage>,
 }
 
 fn now_ms() -> u64 {
@@ -819,13 +1140,122 @@ impl crate::Coordinator {
         self.book().lost.clone()
     }
 
+    /// The pool policy for `model`, when it is a split (pooled) model.
+    pub fn split_policy(&self, model: &str) -> Option<SplitPolicy> {
+        self.options().splits.iter().find(|p| p.id == model).cloned()
+    }
+
+    /// Whether a request for `model` brings its group up (a pooled model with `on_demand`).
+    pub fn starts_on_demand(&self, model: &str) -> bool {
+        self.options().splits.iter().any(|p| p.id == model && p.on_demand)
+    }
+
+    /// Marks a request for `model` (a pooled model) as running until the guard drops.
+    pub fn group_use(&self, model: &str) -> Option<GroupUse<'_>> {
+        if !self.options().splits.iter().any(|p| p.id == model) {
+            return None;
+        }
+        let mut b = self.book();
+        let u = b.usage.entry(model.to_string()).or_default();
+        u.active += 1;
+        u.last_ms = now_ms();
+        Some(GroupUse { coordinator: self, model: model.to_string() })
+    }
+
+    /// Brings the group for `model` up for a request: waits while another request is already
+    /// bringing it up (up to `within`), then returns once it is up or failed.
+    pub async fn group_up_for_request(&self, model: &str, within: Duration) -> Result<GroupInfo, RemoteError> {
+        let deadline = Instant::now() + within;
+        loop {
+            match self.group_up(model).await {
+                Err(RemoteError::Busy) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(RemoteError::Busy) => return Err(unavailable(format!("{model}: its group is still starting"))),
+                r => {
+                    if r.is_ok() {
+                        let mut b = self.book();
+                        b.usage.entry(model.to_string()).or_default().last_ms = now_ms();
+                    }
+                    return r;
+                }
+            }
+        }
+    }
+
+    /// Every pooled model in the pool policy, up or not, for `ymirctl status` and `group status`.
+    pub fn pooled_status(&self) -> Vec<crate::pooled::PooledStatus> {
+        let policies = self.options().splits.clone();
+        let b = self.book();
+        let now = now_ms();
+        policies
+            .iter()
+            .map(|p| {
+                let usage = b.usage.get(&p.id).copied().unwrap_or_default();
+                let keep = p.keep_warm();
+                let up = b.up.get(&p.id);
+                let (state, head, members, tpp, since) = match up {
+                    Some((info, _, group)) => {
+                        let tpp = if p.is_ray() { sizing(p, group).ok() } else { None };
+                        ("up", Some(info.leader.clone()), info.members.clone(), tpp, Some(info.since_ms))
+                    }
+                    None => {
+                        let state = if b.busy.contains(&p.id) { "starting" } else { "stopped" };
+                        let head = p.leader.clone().or_else(|| p.nodes.first().map(|n| n.node.clone()));
+                        let tpp = (p.is_ray() && p.tensor_parallel.is_some() && p.pipeline_parallel.is_some())
+                            .then(|| (p.tensor_parallel.unwrap_or(1), p.pipeline_parallel.unwrap_or(1)));
+                        (state, head, p.nodes.iter().map(|n| n.node.clone()).collect(), tpp, None)
+                    }
+                };
+                let stop_in_secs = match (up, keep) {
+                    (Some((info, ..)), Some(k)) if usage.active == 0 => {
+                        let last = usage.last_ms.max(info.since_ms);
+                        Some((k.as_millis() as u64).saturating_sub(now.saturating_sub(last)) / 1000)
+                    }
+                    _ => None,
+                };
+                crate::pooled::PooledStatus {
+                    model: p.id.clone(),
+                    backend: p.backend.clone(),
+                    state: state.into(),
+                    head,
+                    members,
+                    tp: tpp.map(|t| t.0),
+                    pp: tpp.map(|t| t.1),
+                    on_demand: p.on_demand,
+                    keep_warm_secs: keep.map(|k| k.as_secs()),
+                    stop_in_secs,
+                    in_flight: usage.active,
+                    since_ms: since,
+                    last_stop: b.lost.iter().rev().find(|l| l.model == p.id).map(|l| l.reason.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Catalog details for a pooled model: its head and members, and whether it is up.
+    pub fn pooled_entry(&self, model: &str) -> Option<weirdnet_agent::remote::catalog::Pooled> {
+        let p = self.split_policy(model)?;
+        let b = self.book();
+        let (head, members, up) = match b.up.get(model) {
+            Some((info, ..)) => (info.leader.clone(), info.members.clone(), true),
+            None => (p.leader.clone().or_else(|| p.nodes.first().map(|n| n.node.clone()))?, p.nodes.iter().map(|n| n.node.clone()).collect(), false),
+        };
+        Some(weirdnet_agent::remote::catalog::Pooled::new(head, members).with_backend(p.backend.clone()).with_up(up))
+    }
+
     /// Brings up the group for `model`: plans it from the pool policy and the nodes now in the
     /// pool, starts the workers, then the leader, and has the leader's node advertise the model.
     pub async fn group_up(&self, model: &str) -> Result<GroupInfo, RemoteError> {
-        let policy =
+        self.group_up_with(model, false).await
+    }
+
+    /// [`group_up`](Self::group_up); `force` starts it on a slow link, or one whose speed can't
+    /// be read, anyway.
+    pub async fn group_up_with(&self, model: &str, force: bool) -> Result<GroupInfo, RemoteError> {
+        let mut policy =
             self.options().splits.iter().find(|p| p.id == model).cloned().ok_or_else(|| RemoteError::Refused {
                 message: format!("`{model}` is not marked `split` in the pool policy ([[inference.split]])"),
             })?;
+        policy.force |= force;
         {
             let mut b = self.book();
             if let Some((i, ..)) = b.up.get(model) {
@@ -860,6 +1290,8 @@ impl crate::Coordinator {
                 draining: node.draining(),
                 drop: n.drop.clone(),
                 gpus: n.gpus.unwrap_or(1),
+                interface: n.interface.clone(),
+                nccl_ib_hca: n.nccl_ib_hca.clone(),
             });
         }
         let group = plan_group(policy, need, &cands).map_err(|e| unavailable(format!("{}: {e}", policy.id)))?;
@@ -980,16 +1412,63 @@ impl crate::Coordinator {
                     continue;
                 }
                 tracing::warn!(model = %info.model, "split model group lost: {reason}; taking it down");
+                let loss = GroupLoss { model: info.model.clone(), reason, at_ms: now_ms(), idle: false };
+                self.note_stop(loss.clone());
                 self.tear_down(&info).await;
-                let loss = GroupLoss { model: info.model.clone(), reason, at_ms: now_ms() };
-                let mut b = self.book();
-                b.lost.push(loss.clone());
-                let n = b.lost.len();
-                b.lost.drain(..n.saturating_sub(8));
                 lost.push(loss);
             }
         }
+        lost.extend(self.stop_idle_groups().await);
         lost
+    }
+
+    fn note_stop(&self, loss: GroupLoss) {
+        let mut b = self.book();
+        b.lost.push(loss);
+        let n = b.lost.len();
+        b.lost.drain(..n.saturating_sub(8));
+    }
+
+    /// Takes down every group that has had no request for its `keep_warm` (default 10 minutes):
+    /// all members stop together, as for `ymirctl group down`.
+    pub async fn stop_idle_groups(&self) -> Vec<GroupLoss> {
+        let now = now_ms();
+        let idle: Vec<(GroupInfo, Duration)> = {
+            let b = self.book();
+            b.up.iter()
+                .filter_map(|(model, (info, policy, _))| {
+                    let keep = policy.keep_warm()?;
+                    let u = b.usage.get(model).copied().unwrap_or_default();
+                    let last = u.last_ms.max(info.since_ms);
+                    (u.active == 0 && !b.busy.contains(model) && now.saturating_sub(last) >= keep.as_millis() as u64).then(|| (info.clone(), keep))
+                })
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (info, keep) in idle {
+            {
+                let mut b = self.book();
+                // A request may have come in since the look above.
+                let u = b.usage.get(&info.model).copied().unwrap_or_default();
+                if u.active > 0 || now_ms().saturating_sub(u.last_ms.max(info.since_ms)) < keep.as_millis() as u64 {
+                    continue;
+                }
+                if b.up.remove(&info.model).is_none() {
+                    continue;
+                }
+            }
+            tracing::info!(model = %info.model, keep_warm_secs = keep.as_secs(), "pooled model idle: stopping every member");
+            let loss = GroupLoss {
+                model: info.model.clone(),
+                reason: format!("idle for {} (keep_warm)", crate::pooled::human_secs(keep.as_secs())),
+                at_ms: now_ms(),
+                idle: true,
+            };
+            self.note_stop(loss.clone());
+            self.tear_down(&info).await;
+            out.push(loss);
+        }
+        out
     }
 
     /// Runs [`check_groups`](crate::coordinator::Coordinator::check_groups) every `every`.
@@ -1045,6 +1524,8 @@ mod tests {
             draining: false,
             drop: vec![],
             gpus: 1,
+            interface: None,
+            nccl_ib_hca: None,
         }
     }
 
@@ -1054,7 +1535,13 @@ mod tests {
             backend: BACKEND.into(),
             size: "100GiB".into(),
             leader: leader.map(Into::into),
-            min_link_gbps: 10.0,
+            min_link_gbps: None,
+            force: false,
+            on_demand: true,
+            keep_warm: None,
+            interface: None,
+            nccl_ib_hca: None,
+            env: Default::default(),
             ray_port: None,
             tensor_parallel: None,
             pipeline_parallel: None,
@@ -1101,6 +1588,65 @@ mod tests {
         assert_eq!(plan_group(&policy(None), 12 * GIB, &c).unwrap().len(), 2);
         c[0].group_jobs = false;
         assert!(matches!(plan_group(&policy(None), 12 * GIB, &c), Err(PlanError::TooSmall { .. })));
+    }
+
+    #[test]
+    fn a_ray_group_wants_a_fast_link_unless_forced_and_members_check_unrated_links_themselves() {
+        let mut p = policy(None);
+        p.backend = RAY_BACKEND.into();
+        // 25 Gb/s passes llama.cpp RPC's 10 but not vllm-ray's 100.
+        let c = [cand("m1", 96, "10.100.40.1", None), cand("m2", 96, "10.100.40.2", Some(25.0))];
+        let e = plan_group(&p, 150 * GIB, &c).unwrap_err();
+        assert_eq!(e, PlanError::SlowLink("m2".into(), 25.0, RAY_MIN_GBPS));
+        assert!(e.to_string().contains("force = true"), "{e}");
+        p.force = true;
+        let g = plan_group(&p, 150 * GIB, &c).unwrap();
+        assert_eq!(plan_for(&p, &g, &g[1]).extra.get("force").map(String::as_str), Some("true"));
+        // An unrated link is planned; the member reads its interface's speed (link.min_gbps).
+        p.force = false;
+        let c = [cand("m1", 96, "10.100.40.1", None), cand("m2", 96, "10.100.40.2", None)];
+        let g = plan_group(&p, 150 * GIB, &c).unwrap();
+        let mut c2 = g[1].clone();
+        c2.interface = Some("enp1s0f1np1".into());
+        p.nccl_ib_hca = Some("rocep1s0f1,roceP2p1s0f1".into());
+        p.env.insert("NCCL_DEBUG".into(), "INFO".into());
+        let g = vec![g[0].clone(), c2];
+        let plan = plan_for(&p, &g, &g[1]);
+        assert_eq!(plan.extra["link.min_gbps"], "100");
+        assert_eq!(plan.extra["iface.m2"], "enp1s0f1np1");
+        assert!(!plan.extra.contains_key("iface.m1"), "m1 uses the interface that holds its link");
+        assert_eq!(plan.extra["hca.m1"], "rocep1s0f1,roceP2p1s0f1");
+        assert_eq!(plan.extra["env.NCCL_DEBUG"], "INFO");
+        assert_eq!((plan.extra["gpus.m2"].as_str(), plan.extra["memory.m2"].as_str()), ("1", (96 * GIB).to_string().as_str()));
+        // keep_warm: 10 minutes unless set; `off` keeps it up.
+        assert_eq!(p.keep_warm(), Some(Duration::from_secs(600)));
+        p.keep_warm = Some("off".into());
+        assert_eq!(p.keep_warm(), None);
+        // llama.cpp RPC keeps its 10 Gb/s floor.
+        assert_eq!(policy(None).min_gbps(), RPC_MIN_GBPS);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_member_refuses_an_interface_it_lacks() {
+        let w = RpcWorkers::new(WorkerConfig { ray: Some("/bin/true".into()), private_link: Some("127.0.0.1".into()), ..Default::default() });
+        let mut plan = GroupPlan::new("split-x", "lead")
+            .with_members(vec!["lead".into(), "w".into()])
+            .with_model("x")
+            .with_link("127.0.0.1")
+            .with_worker(RAY_WORKER);
+        plan.extra.insert("link.lead".into(), "127.0.0.1".into());
+        plan.extra.insert("iface.w".into(), "nosuchif0".into());
+        let e = w.link_setup("w", &plan, "127.0.0.1".parse().unwrap()).unwrap_err();
+        assert!(e.to_string().contains("nosuchif0"), "{e}");
+        plan.extra.insert("iface.w".into(), "lo".into());
+        plan.extra.insert("env.LD_PRELOAD".into(), "/x.so".into());
+        assert!(w.link_setup("w", &plan, "127.0.0.1".parse().unwrap()).is_err(), "env outside NCCL_ and friends is refused");
+        plan.extra.remove("env.LD_PRELOAD");
+        plan.extra.insert("hca.w".into(), "rocep1s0f1".into());
+        let (env, iface, _) = w.link_setup("w", &plan, "127.0.0.1".parse().unwrap()).unwrap();
+        assert_eq!(iface.as_deref(), Some("lo"));
+        assert!(env.contains(&("NCCL_IB_HCA".into(), "rocep1s0f1".into())));
     }
 
     #[test]

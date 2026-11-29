@@ -256,6 +256,19 @@ see the design document's security notes.</p>
 </ul>
 <pre><code>ymirctl group up big-model-70b
 ymirctl group status</code></pre>
+<h3 id="pooled">Pooled models</h3>
+<p>A <code>vllm-ray</code> group listed as <code>[[inference.pooled]]</code> is a pooled model: it is in the catalog as one model
+served by its head, with its members listed, even while nothing runs. The first request starts the Ray head, the workers
+and vLLM on the head, and it stops after <code>keep_warm</code> (default 10 minutes) with no requests. Its members start and
+stop together; any of them failing takes the whole group down. The head sizes each member from the model folder and
+refuses a model that won't fit before vLLM starts. A link under 100 Gb/s is refused unless the policy sets
+<code>force = true</code> or you pass <code>--force</code>.</p>
+<ul>
+<li><code>ymirctl status</code>: a "Pooled models" line per model (stopped, starting or up; head and members;
+<code>tp x pp</code>; requests in flight; when it stops), and on a member, what part of the group runs there.</li>
+<li><code>ymirctl nodes</code>: members are marked, e.g. <code>pooled: big (head)</code>.</li>
+<li><code>ymirctl group up MODEL --force</code>: start it now, over a slower link if need be.</li>
+</ul>
 
 <h2 id="engines">Engines: vLLM and Ray</h2>
 <p><code>ymirctl engines install vllm</code> installs vLLM and Ray into a venv under Ymir's engines folder

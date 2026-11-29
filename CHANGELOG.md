@@ -6,6 +6,36 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Pooled models: one model too big for any one machine, served by vLLM on a Ray cluster across a few nodes and run
+  by the pool like any other model. `[[inference.pooled]]` (another name for `[[inference.split]]`, with `head` for
+  `leader`) names the members, the head, `tensor_parallel` / `pipeline_parallel`, the NCCL/Gloo `interface` (per
+  policy or per member), an optional `nccl_ib_hca` and `env` (`NCCL_*`, `GLOO_*`, `UCX_*`, `TORCH_*`, `CUDA_*`).
+  With `on_demand` (the default) the first request starts the Ray head, the workers and then vLLM on the head (up to
+  45 minutes for weights to load; requests meanwhile wait for the same start), and it stops `keep_warm` (default
+  `10m`, `"off"` keeps it up) after the last request. Members start and stop together: any member's Ray worker or
+  vLLM dying, or a member leaving, tears the whole group down at once.
+- Per-member sizing for pooled vLLM: the head reads the model folder and splits weights and KV over the `TP x PP`
+  ranks, adding vLLM's runtime and CUDA-graph reserve; every rank must fit its GPU and every member its `memory`,
+  or the group is refused before vLLM starts, naming the member. It passes `--gpu-memory-utilization` and
+  `--max-model-len` (`--gpu-memory-utilization` in the args skips it).
+- Link speed: a `vllm-ray` group wants 100 Gb/s or more (`min_link_gbps`; llama.cpp RPC keeps 10). A slower link is
+  refused unless `force = true` (or `ymirctl group up --force`); with no `gbps` set, members read their interface's
+  speed when the group starts.
+- The catalog lists a pooled model once, served by the head, with its members (weirdnet-agent 0.5.13
+  `CatalogModel::pooled`). `ymirctl status` and `group status` show each pooled model's state, members, `tp x pp`,
+  requests in flight and when it stops; members show their part ("Group X here", with the NCCL interface and, on
+  the head, the sizing); `ymirctl nodes` marks members.
+
+### Changed
+
+- `group status` says whether a group was stopped (idle or by hand) or lost.
+- Members report their own group processes dying (weirdnet-backends 0.4.14 `NodeService::group_lost`), so a dead
+  remote Ray worker takes its group down, not only a lost node.
+- A `vllm-ray` leader whose model can't be sized (a Hub id not on disk) is refused unless its args set
+  `--gpu-memory-utilization`.
+
 ## [0.25.0] - 2026-11-29
 
 ### Added
