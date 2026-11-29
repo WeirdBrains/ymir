@@ -2,6 +2,16 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-11-29 08:03 EST: v0.24.0 released
+
+**Release:** [v0.24.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.24.0) (release commit 052cb79; Release run 46150877441 green). 41 files on GitHub: leak scan 31 files, 0 hits (sums ok 30), then 4 Arch `.sig`s and 5 signed update bundles plus their sums (`com.weirdbrains.ymir-stable-24000`); `weirdnet_release.py assets 0.24.0` ok for linux, macos, windows and both FreeBSD files. Arch recipes d6d91b1, merged `--no-ff` as [c87eb8f](https://github.com/WeirdBrains/ymir/commit/c87eb8f) on main; TAUR ymir-bin and ymir-cuda-bin 0.24.0-1 (dry-run first). No live nodes touched.
+
+- alien-blue's ymir clone was clean and behind origin/main; fast-forwarded to 79939df after backing up the previous main tip as `backup/main-before-v0.24.0-publish` (ac8aa63). The 2026-11-24 stash and other local branches were left in place.
+- CI on 79939df (run 46150911480): the first linux attempt failed on the known p3b flake `on_the_synced_board_a_run_that_loses_its_lease_stops_and_writes_nothing_more` ("the takeover: no quorum among the voters (1 of 2 grants)" at `p3b.rs:455`); the rerun (attempt 2) was green on linux, macos and windows. Pages 46150911458 green.
+- `gh release create` with every asset at once hit a GitHub 504; the release was created with the changelog notes first, then `weirdnet_release.py github 0.24.0` uploaded the 31 files.
+
+**Next:** none for this release. Homebrew is listed as a macOS channel but was not published (same as prior releases). Linux lists format/channel `nix`; `flake.nix` is in the repo at the tag, and there is no separate nix asset on the GitHub release (the assets check does not require one).
+
 ## 2026-11-28 08:55 EST: v0.24.0 tagged (GitHub release and TAUR waiting on signing)
 
 **Release:** `scripts/weirdnet_release.py cut` (minor) from `f07b113` (CI green on Linux, macOS and Windows, run 46148589074): release commit [`052cb79`](https://github.com/WeirdBrains/ymir/commit/052cb79dcb3b7ac12206263de3ad14354f42001c), tag [`v0.24.0`](https://github.com/WeirdBrains/ymir/tree/v0.24.0), pushed atomically; the script's checks (fmt, clippy `-D warnings`, `cargo test --workspace --locked`) passed. Contents: M6 model-node fencing on `weirdnet-backends` 0.4.11 (merge `2e80027`), Intel macOS dropped (first release without an Intel Mac build), the `vllm-ray` port hardening, `ymirctl models rollout list` without an inference role (merge `16b192a`). The Release workflow (run 46150877441) builds the files on the tag. Before the release, `f07b113` merged `changelog-0.24.0`, which folds the duplicate `### Added`/`### Changed` headings in `[Unreleased]` into one section per kind.
