@@ -1122,9 +1122,13 @@ impl GroupWorkers for RpcWorkers {
         let remnant = {
             let mut groups = self.groups.lock().await;
             match groups.get_mut(&plan.group) {
-                Some(procs) if procs.iter_mut().all(|p| p.running()) => return Ok(()),
-                // A dead remnant: start over.
-                Some(_) => groups.remove(&plan.group),
+                Some(procs) => {
+                    if procs.iter_mut().all(|p| p.running()) {
+                        return Ok(());
+                    }
+                    // A dead remnant: start over.
+                    groups.remove(&plan.group)
+                }
                 None => None,
             }
         };

@@ -6,6 +6,25 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Pooled vLLM picks the model's reasoning and tool-call parsers: the head reads `architectures` in the model's
+  `config.json` and passes `--reasoning-parser` / `--tool-call-parser` (with `--enable-auto-tool-choice`) for
+  MiniMax-M2 (`minimax_m2`) and GLM-4.5+ (`glm45`), so reasoning streams separately from the answer.
+  `reasoning_parser` and `tool_parser` on `[[model.split]]` set them for any model (`"none"` turns one off); a parser
+  flag in `args` still wins. The head logs `pooled vLLM parsers: ...`.
+- `ymirctl status`, `nodes` and `group status` show pooled members by device name (`m2`) instead of peer id
+  (`PooledStatus::names` in the JSON; `head` and `members` are unchanged).
+
+### Fixed
+
+- `ymirctl status`, `models`, `nodes` and `group status` no longer hang while a pooled model starts (a member held
+  its group table locked for the whole start). The starting model shows `starting`; a member's part shows
+  `starting` until its processes are up (`GroupPart::starting`).
+- `ymirctl group down MODEL` stops a pooled model that is still starting: the coordinator and the members cancel the
+  start and stop what had started, and the start fails with "stopped while it started". Before, it said no group was
+  up and the start went on.
+
 ## [0.26.0] - 2026-11-29
 
 ### Added
