@@ -3046,7 +3046,23 @@ engine = "vllm"
 file = "Org/Big-Model-FP4"   # a folder under models_dir (needed for sizing), or absolute
 serve_port = 18090
 context = 32768
+# reasoning_parser = "minimax_m2"   # since 0.26.1; set from config.json's architecture when unset
+# tool_parser = "minimax_m2"        # "none" turns either off
 ```
+
+**Parsers (since 0.26.1).** The head reads `architectures[0]` from the model folder's `config.json` and
+passes vLLM's reasoning and tool-call parsers for the families it knows (`MiniMaxM2ForCausalLM`:
+`minimax_m2` for both; `Glm4MoeForCausalLM`: `glm45`), with `--enable-auto-tool-choice` for a tool
+parser, so reasoning comes back separately from the answer. `reasoning_parser` / `tool_parser` on the
+`[[model.split]]` override that (`"none"` turns one off), and a parser flag already in `args` wins. The
+head logs `pooled vLLM parsers: ...` when it starts.
+
+**While it starts.** A start can take minutes. Since 0.26.1 nothing waits on it: `ymirctl status`,
+`models`, `nodes` and `group status` answer at once and show the model `starting` (members show their
+part as `starting` until its processes are up). `group down MODEL` stops a start too: the coordinator
+cancels its wait, members cancel their own and stop what they had started, and the start fails with
+"stopped while it started". Status shows members by device name (from the roster), not peer id
+(`PooledStatus::names` in the JSON; `head` and `members` stay ids).
 
 Each member still needs `[model] private_link`, Ray (`ray = "auto"` or `system:`) and, because real
 Ray's GCS listens on every interface, the host firewall and `ray_trust_firewall = true` described in

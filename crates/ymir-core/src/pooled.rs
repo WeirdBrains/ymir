@@ -238,6 +238,26 @@ pub struct PooledStatus {
     /// Why it last went down by itself (a lost member, idle), when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stop: Option<String>,
+    /// Device names (from the roster) of the head and members that are peer ids, for display;
+    /// `head` and `members` keep the ids. Since 0.26.1.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub names: std::collections::BTreeMap<String, String>,
+}
+
+impl PooledStatus {
+    /// How to show a head or member: its device name when known (`Ymir on m2` is `m2`), else as is.
+    pub fn display<'a>(&'a self, node: &'a str) -> &'a str {
+        self.names.get(node).map(|l| l.strip_prefix("Ymir on ").unwrap_or(l)).filter(|l| !l.is_empty()).unwrap_or(node)
+    }
+
+    /// Fills [`PooledStatus::names`] for the head and members found in `labels` (peer id to label).
+    pub fn name_nodes(&mut self, labels: &std::collections::HashMap<String, String>) {
+        for n in self.head.iter().chain(self.members.iter()) {
+            if let Some(l) = labels.get(n).filter(|l| !l.is_empty()) {
+                self.names.insert(n.clone(), l.clone());
+            }
+        }
+    }
 }
 
 /// This node's part of a group (`ymirctl status` on a member).
@@ -258,11 +278,30 @@ pub struct GroupPart {
     /// The head's sizing line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation: Option<String>,
+    /// Still starting here (no processes listed yet). Since 0.26.1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_nodes_show_by_device_name() {
+        let mut p: PooledStatus = serde_json::from_value(serde_json::json!({
+            "model": "big", "backend": "vllm-ray", "state": "stopped", "head": "m1",
+            "members": ["m1", "12D3KooWpeer"], "on_demand": true
+        }))
+        .unwrap();
+        assert!(p.names.is_empty(), "older daemons send none");
+        let labels = std::collections::HashMap::from([("12D3KooWpeer".to_string(), "Ymir on m2".to_string()), ("x".into(), "y".into())]);
+        p.name_nodes(&labels);
+        assert_eq!(p.names.len(), 1);
+        assert_eq!((p.display("m1"), p.display("12D3KooWpeer")), ("m1", "m2"));
+        let back: serde_json::Value = serde_json::to_value(&p).unwrap();
+        assert_eq!(back["members"][1], "12D3KooWpeer", "ids stay ids");
+    }
 
     fn room(name: &str, gpus: u32, gib_: u64) -> MemberRoom {
         MemberRoom { name: name.into(), gpus, memory: gib_ * GIB }

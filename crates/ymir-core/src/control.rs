@@ -861,6 +861,20 @@ impl ControlHandler {
         }
     }
 
+    /// Peer id to device label, from the signed roster (empty off Weirdnet).
+    fn roster_labels(&self) -> std::collections::HashMap<String, String> {
+        self.network.as_ref().map(|(m, _)| m.roster().certs.iter().map(|c| (c.peer_id.clone(), c.label.clone())).collect()).unwrap_or_default()
+    }
+
+    /// Pooled models with their nodes' device names filled in (`ymirctl` shows m2, not its peer id).
+    fn named(&self, mut pooled: Vec<crate::pooled::PooledStatus>) -> Vec<crate::pooled::PooledStatus> {
+        let labels = self.roster_labels();
+        for p in &mut pooled {
+            p.name_nodes(&labels);
+        }
+        pooled
+    }
+
     fn network_status(&self) -> Option<NetworkStatus> {
         let (m, node) = self.network.as_ref()?;
         let st = node.status();
@@ -1093,11 +1107,7 @@ impl ControlHandler {
                         })
                     })
                     .collect();
-                let labels: std::collections::HashMap<String, String> = self
-                    .network
-                    .as_ref()
-                    .map(|(m, _)| m.roster().certs.iter().map(|c| (c.peer_id.clone(), c.label.clone())).collect())
-                    .unwrap_or_default();
+                let labels = self.roster_labels();
                 let nodes = self
                     .nodes()
                     .iter()
@@ -1171,7 +1181,7 @@ impl ControlHandler {
                         alerts: self.alerter.as_ref().map(|a| a.failing()).unwrap_or_default(),
                         network: self.network_status(),
                         cache: self.coordinator.as_ref().and_then(|c| c.semantic()).map(|s| s.status()),
-                        pooled: self.coordinator.as_ref().map(|c| c.pooled_status()).unwrap_or_default(),
+                        pooled: self.coordinator.as_ref().map(|c| self.named(c.pooled_status())).unwrap_or_default(),
                         group_parts,
                     }),
                 }
@@ -1368,7 +1378,7 @@ impl ControlHandler {
                         let mut r = ControlResponse::ok("groups");
                         r.groups = c.groups();
                         r.group_losses = c.group_losses();
-                        r.pooled = c.pooled_status();
+                        r.pooled = self.named(c.pooled_status());
                         r
                     }
                     _ => ControlResponse::err("usage: group up MODEL | group down MODEL | group status"),

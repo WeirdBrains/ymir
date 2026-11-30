@@ -369,3 +369,44 @@ async fn a_member_short_of_room_is_refused_before_anything_starts() -> Result<()
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_answers_while_a_pooled_model_starts_and_group_down_stops_the_start() -> Result<()> {
+    // The member joins the head's Ray only after 60 s, so the start is still waiting on it.
+    let p = pool(1, "keep_warm = \"off\"", &["--mock-join-delay", "60"]).await?;
+    let home = p.inf_h.home.clone();
+    // ymirctl's future is not Send: run it on a thread of its own.
+    let up = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime").block_on(ctl(&home, &["group", "up", "big"]))
+    });
+    eventually(30, "the head's Ray is up and waiting", async || Ok(listening(p.ray_port).await)).await?;
+    // Status, group status and nodes answer at once (they waited on the start before 0.26.1).
+    let t = std::time::Duration::from_secs(5);
+    let st = tokio::time::timeout(t, ctl(&p.inf_h.home, &["group", "status"])).await.expect("group status answers")?;
+    assert!(st.contains("big  starting  vllm-ray"), "{st}");
+    let hs = tokio::time::timeout(t, ctl(&p.lead_h.home, &["status"])).await.expect("the head's status answers")?;
+    assert!(hs.contains("Group split-big here: head of big, starting"), "{hs}");
+    let ws = tokio::time::timeout(t, ctl(&p.work_h[0].home, &["status"])).await.expect("the member's status answers")?;
+    // (A member's part is up once its `ray start` runs; the head's start waits for it to join.)
+    assert!(ws.contains("Group split-big here: member of big"), "{ws}");
+    tokio::time::timeout(t, ctl(&p.inf_h.home, &["nodes"])).await.expect("nodes answers")?;
+    // `group down` stops the start: the head's Ray goes, the start fails, nothing is left.
+    let child = head_child(&p.lead_h).expect("the head's child pid");
+    let down =
+        tokio::time::timeout(std::time::Duration::from_secs(30), ctl(&p.inf_h.home, &["group", "down", "big"])).await.expect("group down answers");
+    assert!(down.is_ok(), "{down:?}");
+    eventually(15, "the head stops", async || Ok(!listening(p.ray_port).await)).await?;
+    eventually(15, "with its child", async || Ok(!running(child))).await?;
+    let e = tokio::time::timeout(std::time::Duration::from_secs(30), up).await.expect("the start ends")?.unwrap_err().to_string();
+    assert!(e.contains("stopped while it started"), "{e}");
+    eventually(15, "the members leave", async || {
+        Ok(ctl(&p.work_h[0].home, &["status"]).await.is_ok_and(|s| !s.contains("Group split-big"))
+            && ctl(&p.lead_h.home, &["status"]).await.is_ok_and(|s| !s.contains("Group split-big")))
+    })
+    .await?;
+    let st = ctl(&p.inf_h.home, &["group", "status"]).await?;
+    assert!(st.contains("big  stopped"), "{st}");
+    p.shutdown().await;
+    Ok(())
+}

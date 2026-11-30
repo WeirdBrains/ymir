@@ -475,6 +475,8 @@ mod tests {
             slots: Some(4),
             gpu_layers: None,
             args: vec!["--enforce-eager".into()],
+            reasoning_parser: None,
+            tool_parser: None,
         };
         let a = vllm_args(&split, "org/Big", 4, 2);
         let at = |f: &str| a.iter().position(|x| x == f).map(|i| a[i + 1].clone());
