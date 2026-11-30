@@ -1163,6 +1163,7 @@ impl NodeConfig {
             ray_trust_firewall: self.model.ray_trust_firewall,
             ray_trusted_ports: self.model.ray_trusted_ports.clone(),
             gpu_pool: 0,
+            shim_dir: Some(paths.state().join("vllm-shim")),
         }
     }
 

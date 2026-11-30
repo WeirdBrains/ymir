@@ -45,6 +45,10 @@ All notable changes to Ymir are listed here. The format follows
   memory; the kernel's OOM killer still applies).
 - A pooled model whose starting request went away mid-start stayed "starting" and later requests waited on a start
   nobody ran; the start's busy mark is now cleared however it ends.
+- vLLM's Ray executor started rank 0's torch.distributed store on a random all-interface port (it ignores
+  `VLLM_PORT`), so the group was refused once the model had loaded. Ymir now writes a small `sitecustomize.py` shim
+  under `state/vllm-shim` and puts it first on the group's `PYTHONPATH`; it takes that port from `VLLM_PORT` (10900 and
+  up, firewalled) and does nothing without it or on a vLLM that no longer has the method.
 
 ## [0.25.0] - 2026-11-29
 

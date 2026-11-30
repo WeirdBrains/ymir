@@ -407,6 +407,9 @@ pub struct WorkerConfig {
     /// One GPU's memory here (the first GPU's VRAM, or unified memory on Spark-class machines),
     /// which a pooled model's `--gpu-memory-utilization` is a share of; 0 when unknown.
     pub gpu_pool: u64,
+    /// Where the vLLM shim ([`crate::ray::VLLM_SHIM`]) is written for a pooled model's Ray and
+    /// vLLM; `None` leaves it out.
+    pub shim_dir: Option<PathBuf>,
 }
 
 /// One process of a group, the leader of its own process group: stopping it signals the whole
@@ -911,6 +914,11 @@ impl RpcWorkers {
             }
         }
         let mut env = crate::ray::link_env(ip, iface.as_deref());
+        if let Some(dir) = &self.cfg.shim_dir {
+            let pp = crate::ray::vllm_shim(dir, std::env::var_os("PYTHONPATH"))
+                .map_err(|e| failed(format!("writing the vLLM shim in {}: {e}", dir.display())))?;
+            env.push(("PYTHONPATH".into(), pp));
+        }
         if let Some(h) = plan.extra.get(&format!("hca.{me}")) {
             if !crate::pooled::valid_hca(h) {
                 return Err(refused(format!("nccl_ib_hca `{h}` is not a list of RDMA devices")));
