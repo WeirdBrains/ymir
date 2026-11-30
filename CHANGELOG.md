@@ -6,6 +6,8 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-11-29
+
 ### Added
 
 - Pooled models: one model too big for any one machine, served by vLLM on a Ray cluster across a few nodes and run
@@ -27,6 +29,7 @@ All notable changes to Ymir are listed here. The format follows
   `CatalogModel::pooled`). `ymirctl status` and `group status` show each pooled model's state, members, `tp x pp`,
   requests in flight and when it stops; members show their part ("Group X here", with the NCCL interface and, on
   the head, the sizing); `ymirctl nodes` marks members.
+- Pooled models: one model too big for any machine served by vLLM on a Ray cluster across nodes, started on demand, sized per member, stopped after keep_warm, torn down together when any member fails, and listed once in the catalog by its head
 
 ### Changed
 
