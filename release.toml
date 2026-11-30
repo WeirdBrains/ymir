@@ -1,12 +1,12 @@
-# Ymir release config for weirdnet-project-helpers (scripts/weirdnet_release.py, vendored; never edit it here).
-helpers = "0.4.2"
+# Ymir release config for weirdnet-project-helpers (scripts/weirdnet-release/run, vendored; never edit it here).
+helpers = "0.5.0"
 project = "ymir"
 require_message = true
 next = [
   "build the release files: the Release workflow (.github/workflows/release.yml) builds every platform and variant; download its artifacts into dist/",
-  "python3 scripts/weirdnet_release.py github {version}   # upload dist/ to the GitHub release",
-  "python3 scripts/weirdnet_release.py assets {version}   # every platform file is on the release",
-  "python3 scripts/package.py --recipe, commit, then: python3 scripts/weirdnet_release.py taur {version} --dry-run",
+  "scripts/weirdnet-release/run github {version}   # upload dist/ to the GitHub release",
+  "scripts/weirdnet-release/run assets {version}   # every platform file is on the release",
+  "python3 scripts/package.py --recipe, commit, then: scripts/weirdnet-release/run taur {version} --dry-run",
 ]
 
 [env]
@@ -206,7 +206,7 @@ opt_out = "a serving daemon can't run in the background on mobile (Android needs
 os = "ios"
 opt_out = "a serving daemon can't run in the background on mobile (iOS forbids it)"
 
-# Signed self-update bundles (`scripts/weirdnet_release.py updates VERSION --upload`), what
+# Signed self-update bundles (`scripts/weirdnet-release/run updates VERSION --upload`), what
 # `ymirctl update stage` takes. Signed on the release machine, never in CI: WEIRDNET_UPDATE_KEY is
 # the path of the release key file. The updater tells bundles apart by OS and CPU only, so the
 # CUDA builds are separate bundles a node is pointed at on purpose. seq = MAJOR*10^6 + MINOR*10^3

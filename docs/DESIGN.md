@@ -1950,14 +1950,14 @@ installers and binaries, and `--managed-updates` for the Windows service.
 
 ### Releases
 
-- The shared release script: `scripts/weirdnet_release.py` vendored from `weirdnet-project-helpers`,
+- The shared release tool: `scripts/weirdnet-release/` (run with `scripts/weirdnet-release/run`) vendored from `weirdnet-project-helpers`,
   configured in `release.toml` with the `[[platforms]]` matrix (including the mobile `opt_out`s and
   the BSD rows once the script supports their os values).
 - Every public crate (`ymir-core`, `ymird`, `ymirctl`, and the `weirdnet-*` crates in their own repos)
   is published to crates.io on each release that affects it. Apps track Weirdnet main during
   development and pin published versions for releases (`[[requires]]` for lockstep crates).
-- After the GitHub release: `weirdnet_release.py assets`, then the TAUR recipe with
-  `weirdnet_release.py taur X.Y.Z --dry-run` and then for real (as Morph does: GitHub, TAUR and Nix
+- After the GitHub release: `weirdnet-release assets`, then the TAUR recipe with
+  `weirdnet-release taur X.Y.Z --dry-run` and then for real (as Morph does: GitHub, TAUR and Nix
   channels on Linux).
 - Repos are public, licensed BSD-3-Clause (`LICENSE`, same text and holder as Morph).
 - **Coordinated Weirdnet releases** (Weirdnet lead), in order:
@@ -3512,7 +3512,7 @@ sizing (fit fixes in 0.3.0 and 0.3.1), MLX mock end-to-end tests, outside MCP se
     `com.weirdbrains.ymir`/`stable`, writes `manifest.env` (each file's size and BLAKE3, kind `full`/`tar-gz`, update id
     `com.weirdbrains.ymir-stable-SEQ`, seq `MAJOR*10^6 + MINOR*10^3 + PATCH`, valid 90 days for staging) and the root as
     `roots/1.env`, and verifies the result as a node would before writing. The key file is the 32-byte seed in hex and
-    is never printed. `scripts/weirdnet_release.py updates VERSION --upload` (weirdnet-project-helpers 0.4.0, config in
+    is never printed. `scripts/weirdnet-release/run updates VERSION --upload` (weirdnet-project-helpers 0.4.0, config in
     `release.toml [updates]`) builds `ymir[-cuda]-VERSION-linux-ARCH.update.tar.gz` and `ymir-VERSION-macos-ARCH.update.tar.gz`
     from the release archives, signs them on the release machine with the release's own `ymirctl` (the key path in
     `WEIRDNET_UPDATE_KEY`; CI holds no key and only checks the plan), and uploads them with a sha256 list. The updater

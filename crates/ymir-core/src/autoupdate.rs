@@ -5,7 +5,7 @@
 //! `github:WeirdBrains/ymir`) or any `https://` URL that answers the same JSON (`tag_name`,
 //! `assets[].name`, `browser_download_url`, `size`). Release assets can't hold the bundle's
 //! `llama.cpp/` paths, so a release carries each bundle as one `.update.tar.gz`
-//! (`scripts/weirdnet_release.py updates`): it is downloaded whole, unpacked into
+//! (`scripts/weirdnet-release/run updates`): it is downloaded whole, unpacked into
 //! `updates/incoming/`, and handed to [`Updater::stage`], which checks it against the pinned root
 //! like any other bundle (signatures, scope, expiry, anti-rollback, no downgrade, OS and CPU, each
 //! file's size and BLAKE3). Nothing from the feed is trusted: a feed can only offer bytes that the

@@ -380,7 +380,7 @@ def pkgbuild(v, sums, variant="default", local=False):
     )
     return f"""# Maintainer: {MAINTAINER}
 # Prebuilt binaries from the GitHub release. scripts/package.py --recipe (and the release workflow)
-# fill in pkgver and the sha256sums; scripts/weirdnet_release.py taur publishes this recipe to TAUR.
+# fill in pkgver and the sha256sums; scripts/weirdnet-release/run taur publishes this recipe to TAUR.
 pkgname={pkg}-bin
 _ver={v}
 pkgver={pkgver(v)}

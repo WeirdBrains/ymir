@@ -63,10 +63,10 @@ never download a model, start a GPU backend or touch the real network; tests tha
 </ul>
 
 <h2 id="release">Releasing</h2>
-<p>Releases use the shared release script vendored as <code>scripts/weirdnet_release.py</code> and configured in
+<p>Releases use the shared release script vendored as <code>scripts/weirdnet-release/</code> (run with <code>scripts/weirdnet-release/run</code>) and configured in
 <code>release.toml</code>; never edit the vendored copy and don't write a per-project release flow. In order:</p>
 <ol>
-<li>Dry run: <code>python3 scripts/weirdnet_release.py --dry-run</code>. It refuses a dirty tree, the wrong branch, being behind origin or an existing tag, and runs the checks listed in <code>release.toml</code>.</li>
+<li>Dry run: <code>scripts/weirdnet-release/run --dry-run</code>. It refuses a dirty tree, the wrong branch, being behind origin or an existing tag, and runs the checks listed in <code>release.toml</code>.</li>
 <li>Release for real: the script bumps the versions, updates the changelog, commits <code>release: vX.Y.Z</code>, tags <code>vX.Y.Z</code> and pushes main and the tag in one non-forced push.</li>
 <li>Build the platform files (<code>scripts/package.py</code> for Linux; the release workflow for all platforms) and upload them with the script's <code>github</code> and <code>assets</code> steps.</li>
 <li>Publish the Arch recipe with the script's <code>taur</code> step (try <code>--dry-run</code> first).</li>
