@@ -376,7 +376,10 @@ async fn status_answers_while_a_pooled_model_starts_and_group_down_stops_the_sta
     // The member joins the head's Ray only after 60 s, so the start is still waiting on it.
     let p = pool(1, "keep_warm = \"off\"", &["--mock-join-delay", "60"]).await?;
     let home = p.inf_h.home.clone();
-    let up = tokio::spawn(async move { ctl(&home, &["group", "up", "big"]).await });
+    // ymirctl's future is not Send: run it on a thread of its own.
+    let up = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime").block_on(ctl(&home, &["group", "up", "big"]))
+    });
     eventually(30, "the head's Ray is up and waiting", async || Ok(listening(p.ray_port).await)).await?;
     // Status, group status and nodes answer at once (they waited on the start before 0.26.1).
     let t = std::time::Duration::from_secs(5);
