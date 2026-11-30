@@ -82,6 +82,15 @@ pub struct SplitModel {
     /// More `llama-server` arguments (such as `--tensor-split 3,1`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// For `engine = "vllm"`: vLLM's `--reasoning-parser` (`none` turns it off). Unset, it comes
+    /// from the model's architecture when Ymir knows it ([`crate::vllm::parsers_for`]: MiniMax-M2
+    /// `minimax_m2`, GLM-4.5 and later `glm45`). Since 0.26.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_parser: Option<String>,
+    /// For `engine = "vllm"`: vLLM's `--tool-call-parser`, with `--enable-auto-tool-choice`
+    /// (`none` turns it off); unset, like `reasoning_parser`. Since 0.26.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_parser: Option<String>,
 }
 
 /// One model node a split model may use (`[[inference.split.node]]`).
@@ -502,6 +511,28 @@ pub struct RpcWorkers {
     trusted_logged: std::sync::Mutex<std::collections::HashSet<(&'static str, Vec<u16>)>>,
     /// What each group here is (for `ymirctl status`).
     parts: std::sync::Mutex<HashMap<String, crate::pooled::GroupPart>>,
+    /// Groups starting here now. A start takes minutes (a Ray cluster, a model loading); it runs
+    /// without holding `groups`, so status and `group down` answer meanwhile, and `down` stops it.
+    starting: std::sync::Mutex<HashMap<String, Arc<Starting>>>,
+}
+
+/// A group part being started: `down` sets `cancelled` and wakes the start, which stops what it
+/// started and gives up.
+#[derive(Default)]
+struct Starting {
+    cancelled: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl Starting {
+    fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 fn refused(m: impl Into<String>) -> RemoteError {
@@ -520,7 +551,15 @@ impl RpcWorkers {
             stopping: std::sync::atomic::AtomicBool::new(false),
             trusted_logged: std::sync::Mutex::new(std::collections::HashSet::new()),
             parts: std::sync::Mutex::new(HashMap::new()),
+            starting: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Groups being started here now.
+    pub fn starting(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.starting.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        v.sort();
+        v
     }
 
     /// The groups this node takes part in now, for `ymirctl status`.
@@ -539,12 +578,34 @@ impl RpcWorkers {
                     interface: None,
                     gbps: None,
                     reservation: None,
+                    starting: false,
                 });
                 p.processes = procs.iter().map(|x| x.role.to_string()).collect();
                 p.alive = procs.iter_mut().all(|x| x.running());
+                p.starting = false;
                 p
             })
             .collect();
+        drop(g);
+        for name in self.starting() {
+            if out.iter().any(|p| p.group == name) {
+                continue;
+            }
+            let mut p = info.get(&name).cloned().unwrap_or_else(|| crate::pooled::GroupPart {
+                group: name.clone(),
+                model: None,
+                role: "member".into(),
+                processes: Vec::new(),
+                alive: true,
+                interface: None,
+                gbps: None,
+                reservation: None,
+                starting: true,
+            });
+            p.alive = true;
+            p.starting = true;
+            out.push(p);
+        }
         out.sort_by(|a, b| a.group.cmp(&b.group));
         out
     }
@@ -603,6 +664,9 @@ impl RpcWorkers {
     /// Stops every group here (the daemon is stopping).
     pub async fn down_all(&self) {
         self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        for s in self.starting.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            s.cancel();
+        }
         let all: Vec<Vec<Proc>> = self.groups.lock().await.drain().map(|(_, v)| v).collect();
         for procs in all {
             stop_all(procs).await;
@@ -790,6 +854,12 @@ impl RpcWorkers {
             let (link_env, iface, gbps) = self.link_setup(me, plan, ip)?;
             let sized = self.size_leader(split, &model, plan, tp, pp)?;
             let mut vllm_args = crate::ray::vllm_args(split, &model, tp, pp);
+            let arch = crate::vllm::architecture(Path::new(&model));
+            let parsers = crate::vllm::parser_args(&split.args, split.reasoning_parser.as_deref(), split.tool_parser.as_deref(), arch.as_deref());
+            if !parsers.is_empty() {
+                tracing::info!(model = %split.id, architecture = arch.as_deref().unwrap_or("?"), "pooled vLLM parsers: {}", parsers.join(" "));
+            }
+            vllm_args.extend(parsers);
             let mut reservation = None;
             if let Some((s, context)) = &sized {
                 tracing::info!(model = %split.id, "pooled vLLM reserves {}", s.line());
@@ -876,6 +946,7 @@ impl RpcWorkers {
             interface,
             gbps: gbps.filter(|g| g.is_finite()),
             reservation,
+            starting: false,
         };
         self.parts.lock().unwrap_or_else(|e| e.into_inner()).insert(plan.group.clone(), part);
     }
@@ -1048,20 +1119,60 @@ impl GroupWorkers for RpcWorkers {
         if !plan.members.iter().any(|m| m == me) {
             return Err(refused(format!("{me} is not a member of group {}", plan.group)));
         }
-        let mut groups = self.groups.lock().await;
-        if let Some(procs) = groups.get_mut(&plan.group) {
-            if procs.iter_mut().all(|p| p.running()) {
-                return Ok(());
+        let remnant = {
+            let mut groups = self.groups.lock().await;
+            match groups.get_mut(&plan.group) {
+                Some(procs) if procs.iter_mut().all(|p| p.running()) => return Ok(()),
+                // A dead remnant: start over.
+                Some(_) => groups.remove(&plan.group),
+                None => None,
             }
-            // A dead remnant: start over.
-            stop_all(groups.remove(&plan.group).unwrap_or_default()).await;
+        };
+        if let Some(procs) = remnant {
+            stop_all(procs).await;
         }
-        let procs = if ray { self.up_ray(me, plan).await? } else { self.up_rpc(me, plan).await? };
-        groups.insert(plan.group.clone(), procs);
-        Ok(())
+        let start = Arc::new(Starting::default());
+        {
+            let mut st = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+            if st.contains_key(&plan.group) {
+                return Err(RemoteError::Busy);
+            }
+            st.insert(plan.group.clone(), start.clone());
+        }
+        // The start runs without holding `groups` (status, liveness and `down` need it). `down`
+        // meanwhile cancels it: the start's future is dropped, which kills what it started.
+        let run = async { if ray { self.up_ray(me, plan).await } else { self.up_rpc(me, plan).await } };
+        let result = tokio::select! {
+            r = run => r,
+            _ = start.wake.notified() => Err(refused(format!("group {} was stopped while it started", plan.group))),
+        };
+        // Under `groups`, so a `down` that comes after this sees the group (and stops it), and one
+        // that came before has set `cancelled`.
+        let mut groups = self.groups.lock().await;
+        self.starting.lock().unwrap_or_else(|e| e.into_inner()).remove(&plan.group);
+        match result {
+            Ok(procs) if start.is_cancelled() => {
+                drop(groups);
+                self.parts.lock().unwrap_or_else(|e| e.into_inner()).remove(&plan.group);
+                stop_all(procs).await;
+                Err(refused(format!("group {} was stopped while it started", plan.group)))
+            }
+            Ok(procs) => {
+                groups.insert(plan.group.clone(), procs);
+                Ok(())
+            }
+            Err(e) => {
+                drop(groups);
+                self.parts.lock().unwrap_or_else(|e| e.into_inner()).remove(&plan.group);
+                Err(e)
+            }
+        }
     }
 
     async fn down(&self, group: &str) -> Result<(), RemoteError> {
+        if let Some(s) = self.starting.lock().unwrap_or_else(|e| e.into_inner()).get(group) {
+            s.cancel();
+        }
         self.parts.lock().unwrap_or_else(|e| e.into_inner()).remove(group);
         let procs = self.groups.lock().await.remove(group).unwrap_or_default();
         stop_all(procs).await;
@@ -1120,6 +1231,8 @@ pub struct GroupBook {
     lost: Vec<GroupLoss>,
     /// Models being brought up or down now, so two requests don't race.
     busy: std::collections::HashSet<String>,
+    /// Starts in progress: `group down` wakes one to give up. Since 0.26.1.
+    starting: HashMap<String, Arc<tokio::sync::Notify>>,
     usage: HashMap<String, Usage>,
 }
 
@@ -1140,7 +1253,9 @@ struct BusyMark<'a> {
 impl Drop for BusyMark<'_> {
     fn drop(&mut self) {
         if let Some(m) = self.model.take() {
-            self.coord.book().busy.remove(&m);
+            let mut b = self.coord.book();
+            b.busy.remove(&m);
+            b.starting.remove(&m);
         }
     }
 }
@@ -1248,6 +1363,7 @@ impl crate::Coordinator {
                     in_flight: usage.active,
                     since_ms: since,
                     last_stop: b.lost.iter().rev().find(|l| l.model == p.id).map(|l| l.reason.clone()),
+                    names: Default::default(),
                 }
             })
             .collect()
@@ -1278,6 +1394,7 @@ impl crate::Coordinator {
                 message: format!("`{model}` is not marked `split` in the pool policy ([[inference.split]])"),
             })?;
         policy.force |= force;
+        let stop = Arc::new(tokio::sync::Notify::new());
         {
             let mut b = self.book();
             if let Some((i, ..)) = b.up.get(model) {
@@ -1286,14 +1403,21 @@ impl crate::Coordinator {
             if !b.busy.insert(model.to_string()) {
                 return Err(RemoteError::Busy);
             }
+            b.starting.insert(model.to_string(), stop.clone());
         }
         // The start is marked busy until it ends, also when the request that started it goes
         // away mid-start (its future dropped): a busy mark left behind would make the model look
         // "starting" for good and every later request wait on a start nobody runs.
         let mut busy = BusyMark { coord: self, model: Some(model.to_string()) };
-        let result = self.bring_up(&policy).await;
+        // `group down` meanwhile wakes `stop`: the start is dropped here (its members are told to
+        // stop their parts by `group_down`).
+        let result = tokio::select! {
+            r = self.bring_up(&policy) => r,
+            _ = stop.notified() => Err(RemoteError::Refused { message: format!("{model}: stopped while it started (group down)") }),
+        };
         let mut b = self.book();
         b.busy.remove(model);
+        b.starting.remove(model);
         busy.model = None;
         let (info, group) = result?;
         b.up.insert(model.to_string(), (info.clone(), policy, group));
@@ -1399,7 +1523,26 @@ impl crate::Coordinator {
     /// Takes the group for `model` down: the leader stops advertising it, then every member stops
     /// its part. Normal placement resumes.
     pub async fn group_down(&self, model: &str) -> Result<GroupInfo, RemoteError> {
-        let (info, ..) = self.book().up.remove(model).ok_or_else(|| RemoteError::Refused { message: format!("no group is up for `{model}`") })?;
+        let up = self.book().up.remove(model);
+        if let Some((info, ..)) = up {
+            self.tear_down(&info).await;
+            return Ok(info);
+        }
+        // Still starting: stop the start, and every member's part (a member may still be
+        // starting its own, which the coordinator's dropped request doesn't stop). Since 0.26.1.
+        let stop = self.book().starting.get(model).cloned();
+        let (Some(stop), Some(policy)) = (stop, self.split_policy(model)) else {
+            return Err(RemoteError::Refused { message: format!("no group is up or starting for `{model}`") });
+        };
+        stop.notify_one();
+        let info = GroupInfo {
+            model: model.to_string(),
+            group: format!("split-{model}"),
+            leader: policy.leader.clone().or_else(|| policy.nodes.first().map(|n| n.node.clone())).unwrap_or_default(),
+            members: policy.nodes.iter().map(|n| n.node.clone()).collect(),
+            since_ms: now_ms(),
+        };
+        tracing::info!(model, "pooled model stopped while it started (group down)");
         self.tear_down(&info).await;
         Ok(info)
     }
@@ -1696,6 +1839,8 @@ mod tests {
             slots: Some(2),
             gpu_layers: Some(99),
             args: vec!["--tensor-split".into(), "3,1".into()],
+            reasoning_parser: None,
+            tool_parser: None,
         };
         let a = leader_args(&split, Path::new("/m/big.gguf"), &["10.0.0.2:50052".into(), "10.0.0.3:50052".into()]);
         let at = |f: &str| a.iter().position(|x| x == f).map(|i| a[i + 1].clone());
@@ -1777,8 +1922,18 @@ mod tests {
         assert!(matches!(e, RemoteError::Refused { .. }), "the plan asks for another address: {e}");
         // The leader needs an `engine = "vllm"` split and vLLM.
         let mut c = cfg(true, Some("127.0.0.1"), vec![]);
-        c.splits =
-            vec![SplitModel { id: "x".into(), file: None, engine: None, serve_port: 1, context: None, slots: None, gpu_layers: None, args: vec![] }];
+        c.splits = vec![SplitModel {
+            id: "x".into(),
+            file: None,
+            engine: None,
+            serve_port: 1,
+            context: None,
+            slots: None,
+            gpu_layers: None,
+            args: vec![],
+            reasoning_parser: None,
+            tool_parser: None,
+        }];
         let e = RpcWorkers::new(c).up("lead", &plan("127.0.0.1")).await.unwrap_err();
         assert!(e.to_string().contains("engine = \"vllm\""), "{e}");
     }

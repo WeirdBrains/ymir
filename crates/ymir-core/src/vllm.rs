@@ -75,6 +75,53 @@ pub fn inkling_args() -> Vec<String> {
     ]
 }
 
+/// vLLM's reasoning and tool-call parsers for a model architecture (the first of `architectures`
+/// in its config.json), for the ones Ymir knows. Without the reasoning parser a thinking model's
+/// thinking comes back as answer text (MiniMax-M2.5 on m1/m2, 2026-11-29). Since 0.26.1.
+pub fn parsers_for(architecture: &str) -> Option<(&'static str, &'static str)> {
+    match architecture {
+        // MiniMax-M2, M2.1 and M2.5.
+        "MiniMaxM2ForCausalLM" => Some(("minimax_m2", "minimax_m2")),
+        // GLM-4.5, 4.6 and 4.7.
+        "Glm4MoeForCausalLM" => Some(("glm45", "glm45")),
+        _ => None,
+    }
+}
+
+/// The first of `architectures` in `dir/config.json`.
+pub fn architecture(dir: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    v["architectures"].get(0)?.as_str().map(String::from)
+}
+
+/// The parser arguments to add to `vllm serve` after `args`: an explicit `reasoning`/`tool`
+/// (`none` turns it off) wins over the architecture's ([`parsers_for`]); a flag `args` already
+/// has is left alone. A tool parser comes with `--enable-auto-tool-choice`.
+pub fn parser_args(args: &[String], reasoning: Option<&str>, tool: Option<&str>, architecture: Option<&str>) -> Vec<String> {
+    let known = architecture.and_then(parsers_for);
+    let pick = |explicit: Option<&str>, auto: Option<&str>| match explicit {
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("none") => None,
+        Some(v) => Some(v.to_string()),
+        None => auto.map(String::from),
+    };
+    let has = |f: &str| args.iter().any(|a| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')));
+    let mut out = Vec::new();
+    if !has("--reasoning-parser")
+        && let Some(r) = pick(reasoning, known.map(|k| k.0))
+    {
+        out.extend(["--reasoning-parser".to_string(), r]);
+    }
+    if !has("--tool-call-parser")
+        && let Some(t) = pick(tool, known.map(|k| k.1))
+    {
+        out.extend(["--tool-call-parser".to_string(), t]);
+        if !has("--enable-auto-tool-choice") {
+            out.push("--enable-auto-tool-choice".into());
+        }
+    }
+    out
+}
+
 /// The official image to use for Inkling, if `source` is that model.
 pub fn image_for(source: &str) -> Option<&'static str> {
     is_inkling(source).then_some(INKLING_IMAGE)
@@ -330,6 +377,33 @@ mod tests {
         assert!(!mentions_inkling("twinkling"));
         let msg = inkling_unsupported_message(Some((0, 34, 0)));
         assert!(msg.contains("0.34.0") && msg.contains("0.35.0") && msg.contains(INKLING_IMAGE) && msg.contains("wrap"), "{msg}");
+    }
+
+    #[test]
+    fn parsers_come_from_the_architecture_unless_set() {
+        let none: [String; 0] = [];
+        let a = parser_args(&none, None, None, Some("MiniMaxM2ForCausalLM"));
+        assert_eq!(a, ["--reasoning-parser", "minimax_m2", "--tool-call-parser", "minimax_m2", "--enable-auto-tool-choice"]);
+        assert!(parser_args(&none, None, None, Some("Qwen3MoeForCausalLM")).is_empty(), "unknown: nothing");
+        assert!(parser_args(&none, None, None, None).is_empty());
+        // Explicit wins; `none` turns one off.
+        let a = parser_args(&none, Some("deepseek_r1"), Some("none"), Some("MiniMaxM2ForCausalLM"));
+        assert_eq!(a, ["--reasoning-parser", "deepseek_r1"]);
+        let a = parser_args(&none, None, Some("hermes"), None);
+        assert_eq!(a, ["--tool-call-parser", "hermes", "--enable-auto-tool-choice"]);
+        // Already in args: left alone.
+        let args = vec!["--reasoning-parser=x".to_string(), "--tool-call-parser".into(), "y".into(), "--enable-auto-tool-choice".into()];
+        assert!(parser_args(&args, None, None, Some("MiniMaxM2ForCausalLM")).is_empty());
+        let args = vec!["--tool-call-parser".to_string(), "y".into()];
+        assert_eq!(parser_args(&args, None, None, Some("Glm4MoeForCausalLM")), ["--reasoning-parser", "glm45"]);
+    }
+
+    #[test]
+    fn the_architecture_is_read_from_config_json() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(architecture(d.path()), None);
+        std::fs::write(d.path().join("config.json"), r#"{"architectures": ["MiniMaxM2ForCausalLM"], "model_type": "minimax_m2"}"#).unwrap();
+        assert_eq!(architecture(d.path()).as_deref(), Some("MiniMaxM2ForCausalLM"));
     }
 
     #[test]

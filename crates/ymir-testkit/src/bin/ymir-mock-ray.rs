@@ -9,7 +9,8 @@
 //!   `mock ray: worker PID`. It prints `mock ray env K=V` for the link pinning variables it got.
 //! - `ray start --block --address HOST:P --node-ip-address IP`: joins the head and holds the
 //!   connection until killed; exits 1 when the head goes away, and 3 after `--mock-die-after
-//!   SECS` (a member that fails mid-run). It prints its `mock ray env` lines too.
+//!   SECS` (a member that fails mid-run). `--mock-join-delay SECS` waits that long before joining
+//!   (a slow member: the head's start waits for it). It prints its `mock ray env` lines too.
 //! - `ray status --address HOST:P`: prints Ray's "Active:" block, one `node_` line per node.
 //!
 //! Protocol with the head: a line `join` (held open) or `status` (answered with the node count).
@@ -71,6 +72,10 @@ fn main() {
             assert!(has("--block"), "Ymir runs ray in the foreground");
             let addr = flag("--address").expect("--address");
             flag("--node-ip-address").expect("--node-ip-address");
+            if let Some(secs) = flag("--mock-join-delay").and_then(|s| s.parse::<u64>().ok()) {
+                eprintln!("mock ray worker waits {secs}s to join");
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+            }
             let Ok(mut s) = TcpStream::connect(&addr) else {
                 eprintln!("could not reach the head at {addr}");
                 std::process::exit(1);

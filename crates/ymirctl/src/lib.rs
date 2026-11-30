@@ -665,7 +665,10 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
                     writeln!(out, "no group is up")?;
                 }
                 for g in &r.groups {
-                    writeln!(out, "{}  leader {}  members {}", g.model, g.leader, g.members.join(", "))?;
+                    // Device names from the pooled entry of the same model, when it has them.
+                    let show = |n: &str| r.pooled.iter().find(|p| p.model == g.model).map_or(n.to_string(), |p| p.display(n).to_string());
+                    let members: Vec<String> = g.members.iter().map(|m| show(m)).collect();
+                    writeln!(out, "{}  leader {}  members {}", g.model, show(&g.leader), members.join(", "))?;
                 }
                 for p in r.pooled.iter().filter(|p| p.state != "up") {
                     writeln!(out, "{}", pooled_line(p))?;
@@ -1201,7 +1204,13 @@ async fn status(paths: &Paths, out: &mut dyn Write, json: bool) -> Result<()> {
             g.group,
             g.role,
             g.model.as_deref().unwrap_or("?"),
-            if g.alive { "running" } else { "a process exited" },
+            if g.starting {
+                "starting"
+            } else if g.alive {
+                "running"
+            } else {
+                "a process exited"
+            },
             g.processes.join(", ")
         )?;
         if let Some(r) = &g.reservation {
@@ -1299,10 +1308,11 @@ fn keep_warm_note(m: &ymir_core::control::NodeModel) -> String {
 pub fn pooled_line(p: &ymir_core::pooled::PooledStatus) -> String {
     let mut l = format!("{}  {}  {}", p.model, p.state, p.backend);
     if let Some(h) = &p.head {
-        l.push_str(&format!("  head {h}"));
+        l.push_str(&format!("  head {}", p.display(h)));
     }
     if !p.members.is_empty() {
-        l.push_str(&format!(", members {}", p.members.join(", ")));
+        let m: Vec<&str> = p.members.iter().map(|m| p.display(m)).collect();
+        l.push_str(&format!(", members {}", m.join(", ")));
     }
     if let (Some(tp), Some(pp)) = (p.tp, p.pp) {
         l.push_str(&format!("  tp {tp} x pp {pp}"));
