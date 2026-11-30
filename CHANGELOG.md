@@ -36,6 +36,20 @@ All notable changes to Ymir are listed here. The format follows
 - A `vllm-ray` leader whose model can't be sized (a Hub id not on disk) is refused unless its args set
   `--gpu-memory-utilization`.
 
+### Fixed
+
+- Found on the first real pooled run (m1 and m2, two DGX Sparks): Ray's head ran its autoscaler monitor's metrics on
+  `0.0.0.0:44217`, outside the firewalled ports, so the group was refused; Ray processes now get
+  `AUTOSCALER_METRIC_PORT=10009`. Ray's memory monitor killed a vLLM worker mid-start because on unified memory the
+  GPU reservation counts as host memory; Ray processes now get `RAY_memory_monitor_refresh_ms=0` (vLLM sizes its own
+  memory; the kernel's OOM killer still applies).
+- A pooled model whose starting request went away mid-start stayed "starting" and later requests waited on a start
+  nobody ran; the start's busy mark is now cleared however it ends.
+- vLLM's Ray executor started rank 0's torch.distributed store on a random all-interface port (it ignores
+  `VLLM_PORT`), so the group was refused once the model had loaded. Ymir now writes a small `sitecustomize.py` shim
+  under `state/vllm-shim` and puts it first on the group's `PYTHONPATH`; it takes that port from `VLLM_PORT` (10900 and
+  up, firewalled) and does nothing without it or on a vLLM that no longer has the method.
+
 ## [0.25.0] - 2026-11-29
 
 ### Added

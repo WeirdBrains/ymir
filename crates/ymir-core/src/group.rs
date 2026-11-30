@@ -407,6 +407,9 @@ pub struct WorkerConfig {
     /// One GPU's memory here (the first GPU's VRAM, or unified memory on Spark-class machines),
     /// which a pooled model's `--gpu-memory-utilization` is a share of; 0 when unknown.
     pub gpu_pool: u64,
+    /// Where the vLLM shim ([`crate::ray::VLLM_SHIM`]) is written for a pooled model's Ray and
+    /// vLLM; `None` leaves it out.
+    pub shim_dir: Option<PathBuf>,
 }
 
 /// One process of a group, the leader of its own process group: stopping it signals the whole
@@ -911,6 +914,11 @@ impl RpcWorkers {
             }
         }
         let mut env = crate::ray::link_env(ip, iface.as_deref());
+        if let Some(dir) = &self.cfg.shim_dir {
+            let pp = crate::ray::vllm_shim(dir, std::env::var_os("PYTHONPATH"))
+                .map_err(|e| failed(format!("writing the vLLM shim in {}: {e}", dir.display())))?;
+            env.push(("PYTHONPATH".into(), pp));
+        }
         if let Some(h) = plan.extra.get(&format!("hca.{me}")) {
             if !crate::pooled::valid_hca(h) {
                 return Err(refused(format!("nccl_ib_hca `{h}` is not a list of RDMA devices")));
@@ -1123,6 +1131,20 @@ fn unavailable(m: impl Into<String>) -> RemoteError {
     RemoteError::Unavailable { message: m.into() }
 }
 
+/// Clears a model's busy mark when its start ends without reaching the book (the future dropped).
+struct BusyMark<'a> {
+    coord: &'a crate::Coordinator,
+    model: Option<String>,
+}
+
+impl Drop for BusyMark<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.model.take() {
+            self.coord.book().busy.remove(&m);
+        }
+    }
+}
+
 impl crate::Coordinator {
     fn book(&self) -> std::sync::MutexGuard<'_, GroupBook> {
         self.groups.lock().unwrap_or_else(|e| e.into_inner())
@@ -1265,9 +1287,14 @@ impl crate::Coordinator {
                 return Err(RemoteError::Busy);
             }
         }
+        // The start is marked busy until it ends, also when the request that started it goes
+        // away mid-start (its future dropped): a busy mark left behind would make the model look
+        // "starting" for good and every later request wait on a start nobody runs.
+        let mut busy = BusyMark { coord: self, model: Some(model.to_string()) };
         let result = self.bring_up(&policy).await;
         let mut b = self.book();
         b.busy.remove(model);
+        busy.model = None;
         let (info, group) = result?;
         b.up.insert(model.to_string(), (info.clone(), policy, group));
         Ok(info)

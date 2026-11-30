@@ -46,6 +46,31 @@ pub const PINNED_PORTS: &[(&str, u16)] = &[
 /// from here, above Ray's workers and inside [`TRUSTED_PORTS`].
 pub const VLLM_BASE_PORT: u16 = 10900;
 
+/// A `sitecustomize.py` for the group's Ray and vLLM (on their `PYTHONPATH`): vLLM's Ray executor
+/// starts rank 0's torch.distributed store on port 0, a random all-interface port that
+/// [`VLLM_BASE_PORT`] doesn't reach and the listener check refuses (found on the 2026-11-29 run on
+/// m1 and m2); the shim takes it from `VLLM_PORT`. Inert without `VLLM_PORT`.
+pub const VLLM_SHIM: &str = include_str!("ray_vllm_shim.py");
+
+/// Writes [`VLLM_SHIM`] as `dir/sitecustomize.py` (when it differs) and returns the `PYTHONPATH`
+/// that puts `dir` first, ahead of `existing`.
+pub fn vllm_shim(dir: &std::path::Path, existing: Option<std::ffi::OsString>) -> std::io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join("sitecustomize.py");
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(VLLM_SHIM) {
+        std::fs::write(&file, VLLM_SHIM)?;
+    }
+    let mut parts = vec![dir.to_path_buf()];
+    parts.extend(existing.iter().flat_map(std::env::split_paths).filter(|p| !p.as_os_str().is_empty() && p != dir));
+    let joined = std::env::join_paths(parts).map_err(std::io::Error::other)?;
+    Ok(joined.to_string_lossy().into_owned())
+}
+
+/// `AUTOSCALER_METRIC_PORT`: the Ray head's autoscaler monitor serves its metrics on all
+/// interfaces, by default on 44217, outside [`TRUSTED_PORTS`]; this puts it inside (found on the
+/// 2026-11-29 run on m1 and m2).
+pub const AUTOSCALER_METRIC_PORT: u16 = 10009;
+
 /// Parses `[model] ray_trusted_ports` (`"6390-6399"`, `"10001"`); empty means [`TRUSTED_PORTS`].
 pub fn trusted_ranges(spec: &[String]) -> Result<Vec<(u16, u16)>, String> {
     if spec.is_empty() {
@@ -356,7 +381,16 @@ pub fn iface_of(ip: IpAddr) -> Option<String> {
 /// interface NCCL and Gloo (torch.distributed) bind and connect on. Without it they pick an
 /// interface themselves, such as the LAN or Tailscale.
 pub fn link_env(ip: IpAddr, iface: Option<&str>) -> Vec<(String, String)> {
-    let mut v = vec![("VLLM_HOST_IP".to_string(), ip.to_string()), ("VLLM_PORT".to_string(), VLLM_BASE_PORT.to_string())];
+    let mut v = vec![
+        ("VLLM_HOST_IP".to_string(), ip.to_string()),
+        ("VLLM_PORT".to_string(), VLLM_BASE_PORT.to_string()),
+        ("AUTOSCALER_METRIC_PORT".to_string(), AUTOSCALER_METRIC_PORT.to_string()),
+        // Ray's memory monitor kills workers when the node's memory use passes 95%. On unified
+        // memory (DGX Spark, GB10) the GPU memory vLLM reserves counts as host memory, so it
+        // killed a vLLM worker mid-start on m1 (2026-11-29). vLLM sizes its own memory; the
+        // kernel's OOM killer still applies.
+        ("RAY_memory_monitor_refresh_ms".to_string(), "0".to_string()),
+    ];
     if let Some(i) = iface {
         v.push(("NCCL_SOCKET_IFNAME".into(), format!("={i}")));
         v.push(("GLOO_SOCKET_IFNAME".into(), i.to_string()));
@@ -530,6 +564,23 @@ mod tests {
         assert_eq!(w.iter().filter(|a| a.starts_with("--min-worker-port")).count(), 1);
         assert!(w.contains(&"--min-worker-port=10100".to_string()) && w.contains(&"--max-worker-port=10899".to_string()));
         assert!(link_env(ip, None).contains(&("VLLM_PORT".into(), "10900".into())));
+        assert!(link_env(ip, None).contains(&("AUTOSCALER_METRIC_PORT".into(), "10009".into())), "the autoscaler's metrics in the firewalled range");
+        assert!(link_env(ip, None).contains(&("RAY_memory_monitor_refresh_ms".into(), "0".into())), "Ray's memory monitor off");
+    }
+
+    #[test]
+    fn the_vllm_shim_goes_first_on_pythonpath() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("shim");
+        let other = std::env::join_paths(["/a", "/b"]).unwrap();
+        let pp = vllm_shim(&shim, Some(other)).unwrap();
+        let parts: Vec<_> = std::env::split_paths(&pp).collect();
+        assert_eq!(parts, vec![shim.clone(), "/a".into(), "/b".into()]);
+        assert_eq!(std::fs::read_to_string(shim.join("sitecustomize.py")).unwrap(), VLLM_SHIM);
+        // Again, with itself already there: not doubled.
+        let again = vllm_shim(&shim, Some(pp.clone().into())).unwrap();
+        assert_eq!(again, pp);
+        assert!(VLLM_SHIM.contains("VLLM_PORT") && VLLM_SHIM.contains("create_dist_init_method"));
     }
 
     #[test]
@@ -550,7 +601,7 @@ mod tests {
         assert!(env.contains(&("VLLM_HOST_IP".into(), "10.100.40.1".into())));
         assert!(env.contains(&("NCCL_SOCKET_IFNAME".into(), "=enp1s0f1np1".into())));
         assert!(env.contains(&("GLOO_SOCKET_IFNAME".into(), "enp1s0f1np1".into())));
-        assert_eq!(link_env(ip, None).len(), 2);
+        assert!(!link_env(ip, None).iter().any(|(k, _)| k.ends_with("_SOCKET_IFNAME")), "no interface, no pin");
         // `lo` on Linux, `lo0` on the BSDs and macOS (Windows names it otherwise).
         #[cfg(unix)]
         assert!(iface_of("127.0.0.1".parse().unwrap()).is_some_and(|i| i.starts_with("lo")));
