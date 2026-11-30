@@ -2,6 +2,41 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-11-29 23:34 EST: v0.26.0 released (pooled models: one model across machines on Ray)
+
+**Release:** [v0.26.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.26.0). Branch `pooled-models` merged `--no-ff` as `bf2aca8`, then branch `pooled-fixes` (fixes from the live run) merged `--no-ff` as `dc181b7`. Release commit `5388fbc`, tag `v0.26.0`, Release run 46348260136 green.
+- **Branch CI:** green on `312f855` (CI 46306051280, macOS 46306053712, FreeBSD 46306055947) and on `c89829b` (CI 46329354480 linux/macOS/windows, macOS 46330698277, FreeBSD 46330700916).
+- **Main CI:** green on `bf2aca8`, `dc181b7` and `5388fbc` (CI 46348260523, macOS 46348260528, Pages 46348260551).
+- **The cut's own checks** on alien-blue: fmt, clippy `-D warnings`, and `cargo test --workspace --locked` with 552 passed. The first cut attempt from `bf2aca8` failed on two timing tests in testkit `m2` under heavy disk load (no commit was made).
+- **Publishing:** 41 files on GitHub. `pub.sh` uploaded 31 files (sums ok 30, leak scan 0 hits). Then `sign-release.sh 0.26.0` on alien-blue added 4 Arch `.sig`s and the signed update bundles `com.weirdbrains.ymir-stable-26000` plus their sums (EXIT 0). `weirdnet_release.py assets 0.26.0` ok.
+- **Arch:** recipes merged `--no-ff` as `6153ee6`. TAUR has ymir-bin and ymir-cuda-bin 0.26.0-1 (dry run first).
+- **Weirdnet crates:** weirdnet-agent 0.5.13 (`CatalogModel::pooled`) and weirdnet-backends 0.4.14 (`NodeService::group_lost`). Ymir pins `=0.4.14`.
+
+- **Pooled models** (`[[inference.pooled]]`, backend `vllm-ray`):
+  - One model too big for any machine is served by vLLM on a Ray cluster across nodes.
+  - It starts on demand and is sized per member.
+  - It stops after `keep_warm`, and all members are torn down together when any member fails (remote death through `group_lost`).
+  - It is listed once in the catalog by its head.
+  - A link slower than 100 Gb/s is refused unless `force`.
+- **Fixes from the live run on m1 + m2** (two DGX Sparks, TP 2 over 200 Gb RoCE):
+  - Ray's autoscaler metrics port is now `AUTOSCALER_METRIC_PORT=10009`. It was on `0.0.0.0:44217`, so the group was refused.
+  - Ray's memory monitor is off (`RAY_memory_monitor_refresh_ms=0`). It killed a vLLM worker because unified memory counts as host RAM.
+  - A `sitecustomize.py` shim in `state/vllm-shim` (on the group's `PYTHONPATH`) puts vLLM's rank-0 TCPStore on `VLLM_PORT`. vLLM 0.34 `RayExecutorV2` uses port 0, a random all-interface port.
+  - A dropped start's busy mark is now cleared.
+- **Live results** (bf2aca8 binaries plus the same fixes applied by hand):
+  - **Qwen3-235B-A22B-2507 NVFP4:** cold start 2m46s, decode ~16.8 tok/s, 83.7 GB GPU per node.
+  - **MiniMax-M2.5 NVFP4:** cold start 3m42s, decode ~26.5 tok/s, 87.0 GB per node.
+  - **Both:** warm TTFT ~0.3 s; keep_warm 3m stop in ~3m00s with both nodes clean.
+  - The first-ever start adds about 15 minutes of flashinfer JIT.
+- **Not done or known issues:**
+  - `ymirctl status` / `ymirctl models` hang while a pooled group is starting.
+  - `group down` refuses a group that is still starting.
+  - Pooled status names m2 by its peer id.
+  - MiniMax needs `--reasoning-parser minimax_m2`.
+- **Michael:** m1/m2 node.toml carry the live-test `[model]` Ray settings and a `minimax-m2.5` pooled entry. Backups are in `/var/backups/ymir-pre-pooled-20261129`. Keep or restore them.
+
+**Next:** the status hang during a pooled start; `group down` while starting; device names in pooled status.
+
 ## 2026-11-29 12:41 EST: v0.25.0 released (hands-off updates, server commands, node names, vLLM sized per model and on demand)
 
 **Release:** [v0.25.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.25.0) (branch `update-auto-restart` merged `--no-ff` as `e5e6422`; release commit `266d253`, tag `v0.25.0`; Release run 46285988945 green). Branch CI green (CI 46282121399 linux/macOS/windows on `67c9994`, macOS 46282069691, FreeBSD 46282071768); main CI 46284034097, macOS 46284034100, FreeBSD 46284034087 and Pages 46284034115 green on `e5e6422`. The cut's own checks: fmt, clippy `-D warnings`, `cargo test --workspace --locked` 542 passed. 41 files on GitHub: `pub.sh` (31 files, sums ok 30, leak scan 0 hits), then `sign-release.sh 0.25.0` on alien-blue (4 Arch `.sig`s, 5 signed update bundles `com.weirdbrains.ymir-stable-25000` plus sums, EXIT 0); `weirdnet_release.py assets 0.25.0` ok. Arch recipes merged `--no-ff` as `f28ea7e`; TAUR ymir-bin and ymir-cuda-bin 0.25.0-1 (dry run first). No pool model loaded, unloaded or moved.
