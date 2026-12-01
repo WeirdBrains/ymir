@@ -164,7 +164,9 @@ pub struct PullArgs {
     /// The id for the entry (default: the repo name in lower case).
     #[arg(long)]
     pub id: Option<String>,
-    /// The entry's role: `main`, `standin`, `embedding` or `chat` (default: `main` when node.toml has no main model, else `chat`).
+    /// The entry's role: `main`, `standin`, `embedding`, `chat`, `transcribe` (speech to text) or `speak` (text to
+    /// speech). Default: `embedding` for an embedding repo, else `main` when node.toml has no main model, else `chat`;
+    /// the catalog's speech models need `transcribe` or `speak` set.
     #[arg(long)]
     pub role: Option<String>,
     /// Append the entry to node.toml (a copy is kept as node.toml.bak). Without this the entry is only printed.

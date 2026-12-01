@@ -52,8 +52,9 @@ pub struct UploadArgs {
     /// recorded in provenance.json. Optional.
     #[arg(long)]
     pub license: Option<String>,
-    /// The entry's role for a model: `main`, `standin`, `embedding` or `chat` (default: `main`
-    /// when node.toml has no main model, else `chat`).
+    /// The entry's role for a model: `main`, `standin`, `embedding`, `chat`, `transcribe` (speech to text) or `speak` (text to
+    /// speech). Default: `embedding` for an embedding repo, else `main` when node.toml has no main model, else `chat`;
+    /// the catalog's speech models need `transcribe` or `speak` set.
     #[arg(long)]
     pub role: Option<String>,
     /// Don't add it to node.toml (with --node: the node's); only print the entry. By default it

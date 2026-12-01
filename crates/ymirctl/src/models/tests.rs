@@ -880,3 +880,19 @@ fn speakers_register_with_the_speak_role() {
     cfg.validate().unwrap();
     assert_eq!(cfg.launches()[0].engine, weirdnet_backends::EngineKind::VllmOmni);
 }
+
+/// `models pull --role` and `models upload --role` list every role node.toml takes for a model.
+#[test]
+fn role_help_lists_the_speech_roles() {
+    use clap::Args;
+    for (name, cmd) in [
+        ("pull", PullArgs::augment_args(clap::Command::new("pull"))),
+        ("upload", super::upload::UploadArgs::augment_args(clap::Command::new("upload"))),
+    ] {
+        let role = cmd.get_arguments().find(|a| a.get_id() == "role").unwrap_or_else(|| panic!("{name} has no --role"));
+        let help = role.get_help().unwrap().to_string();
+        for r in ["main", "standin", "embedding", "chat", "transcribe", "speak"] {
+            assert!(help.contains(&format!("`{r}`")), "{name} --role help omits {r}: {help}");
+        }
+    }
+}
