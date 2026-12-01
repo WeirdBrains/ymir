@@ -1802,6 +1802,48 @@ mod tests {
         cfg.validate().unwrap();
     }
 
+    /// Speech-to-text on vLLM, written by hand until `weirdnet-model`'s catalog has the entries (Qwen3-ASR-1.7B,
+    /// Whisper large-v3-turbo, Cohere Transcribe): the stanzas in DESIGN.md validate and launch vLLM as transcribers.
+    #[test]
+    fn vllm_transcribers_configure_by_hand() {
+        let cfg: NodeConfig = toml::from_str(
+            r#"
+            [[model.local]]
+            id = "qwen3-asr-1.7b"
+            backend = "vllm"
+            role = "transcribe"
+            file = "Qwen/Qwen3-ASR-1.7B"
+            gpu_memory_utilization = 0.2
+
+            [[model.local]]
+            id = "whisper-large-v3-turbo"
+            backend = "vllm"
+            role = "transcribe"
+            file = "openai/whisper-large-v3-turbo"
+
+            [[model.local]]
+            id = "cohere-transcribe"
+            backend = "vllm"
+            role = "transcribe"
+            file = "CohereLabs/cohere-transcribe-03-2026"
+            args = ["--trust-remote-code"]
+            "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let l = cfg.launches();
+        assert_eq!(l.len(), 3);
+        for x in &l {
+            assert_eq!(x.engine, EngineKind::Vllm, "{}", x.id);
+            assert_eq!(x.purpose(), weirdnet_agent::remote::catalog::Purpose::Transcribe, "{}", x.id);
+        }
+        assert!(l[2].extra_args.contains(&"--trust-remote-code".to_string()), "{:?}", l[2].extra_args);
+        assert!(!l[0].extra_args.contains(&"--trust-remote-code".to_string()));
+        // On MLX there is no transcriber.
+        let cfg: NodeConfig = toml::from_str("[[model.local]]\nid = \"w\"\nbackend = \"mlx\"\nrole = \"transcribe\"\n").unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("transcribe"));
+    }
+
     #[test]
     fn restricted_speakers_are_closed_to_guests_by_default() {
         let model = |toml_text: &str| -> LocalModel { toml::from_str::<NodeConfig>(toml_text).unwrap().model.local.remove(0) };

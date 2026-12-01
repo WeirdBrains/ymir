@@ -670,6 +670,34 @@ ymird keeps limits measured at load in the models dir (`weirdnet-backends` 0.4.9
 engine reports at load (llama-server `/props`, vLLM `max_model_len`) is what catalog/1 and `ymirctl status` report as the
 context per request. The bridge has no `/v1/audio/transcriptions` yet. See [docs/design/video.md](design/video.md#milestone-2-what-was-built-2026-11-27-mocks-only).
 
+**Speech-to-text models on vLLM, by hand.** The `weirdnet-model` catalog has Voxtral Mini 3B only; Qwen3-ASR, Whisper and
+Cohere Transcribe are written in `node.toml` until it has entries (request to the Weirdnet lead, 2026-12-01). A config test
+(`vllm_transcribers_configure_by_hand`) keeps these stanzas valid:
+
+```toml
+[[model.local]]                          # Apache-2.0
+id = "qwen3-asr-1.7b"
+backend = "vllm"
+role = "transcribe"
+file = "Qwen/Qwen3-ASR-1.7B"
+gpu_memory_utilization = 0.2             # optional; ymird sizes it from the weights when absent
+
+[[model.local]]                          # MIT
+id = "whisper-large-v3-turbo"
+backend = "vllm"
+role = "transcribe"
+file = "openai/whisper-large-v3-turbo"
+
+[[model.local]]                          # Apache-2.0; the repo is gated (accept its terms on the Hub, HF_TOKEN on the node)
+id = "cohere-transcribe"
+backend = "vllm"
+role = "transcribe"
+file = "CohereLabs/cohere-transcribe-03-2026"
+args = ["--trust-remote-code"]           # its model code ships in the repo
+```
+
+They need the vLLM venv with the `audio` extra (`ymirctl engines install vllm`).
+
 **Native video (video design Phase 2, built 2026-11-27, mocks only).** `video = true` on a `[[model.local]]` says the
 model reads `video_url` parts whole (Qwen2.5-VL, Qwen3-VL and the like on vLLM; a wrapped server declared as vLLM). No
 engine reports it, so the operator does, and it needs `backend = "vllm"` (llama.cpp and MLX-LM take no video;
@@ -710,6 +738,8 @@ stands in for tests. The testkit mock engine serves `/v1/audio/speech` in two fl
 only, `/props` voices, cloning with `speaker_ref_b64`) and vLLM-Omni (`--omni`: `/v1/audio/voices`, `x-audio-sample-rate`,
 `ref_audio` only as a `data:` URL), with a sine tone of a length set by the word count. `ymirctl engines install vllm-omni`
 is under "Installing vLLM and Ray".
+Storing cloned voices on the owner's inference nodes (so a reference clip is not sent on every call) is designed, not built:
+[docs/design/stored-voices.md](design/stored-voices.md).
 
 **Speakers (weirdnet-backends 0.4.10, audio milestones 7 to 12, built 2026-11-27, mocks only).** A `[[model.local]]`
 with `role = "speak"` is a text-to-speech model: llama.cpp with the model's projector (`mmproj`; a catalog speaker's
@@ -2818,7 +2848,8 @@ context = 32768
 
 **Installing vLLM and Ray.** `ymirctl engines install vllm`
 ([`vllm_install.rs`](../crates/ymir-core/src/vllm_install.rs), [`engines.rs`](../crates/ymirctl/src/engines.rs)) makes a venv at
-`<home>/engines/vllm` and installs `vllm` and `ray` in it. By default `vllm` is vLLM's nightly
+`<home>/engines/vllm` and installs `vllm[audio]` and `ray` in it (the `audio` extra is what Whisper and Qwen3-ASR need to read
+audio; an older venv without it gets it from `ymirctl engines install vllm` run again, which adds the missing packages). By default `vllm` is vLLM's nightly
 (`--extra-index-url https://wheels.vllm.ai/nightly` with `--prerelease=allow` for uv or `--pre` for pip), because only
 the nightly runs Inkling 2 Mini until vLLM 0.35.0 is released (see "Inkling 2 Mini" above); `--version V` installs
 `vllm==V` from PyPI instead, and `--index-url` replaces the nightly with that index. It uses `uv venv --python 3.12` and

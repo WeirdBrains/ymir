@@ -16,6 +16,14 @@ All notable changes to Ymir are listed here. The format follows
 - `ymirctl status`, `nodes` and `group status` show pooled members by device name (`m2`) instead of peer id
   (`PooledStatus::names` in the JSON; `head` and `members` are unchanged).
 
+- `ymirctl engines install vllm` installs `vllm[audio]` (and Ray): Whisper and Qwen3-ASR need the audio extra to read
+  audio. Run it again on a node with an older venv to add the missing packages.
+- `ymirctl models pull --role` and `models upload --role` list every role: `main`, `standin`, `embedding`, `chat`,
+  `transcribe` and `speak`.
+- Speech-to-text on vLLM by hand: DESIGN.md has `node.toml` stanzas for Qwen3-ASR-1.7B, Whisper large-v3-turbo and Cohere
+  Transcribe (`--trust-remote-code`), checked by a config test, until `weirdnet-model`'s catalog has entries for them.
+- Design: [docs/design/stored-voices.md](docs/design/stored-voices.md) (stored cloned voices; not built).
+
 ### Fixed
 
 - `ymirctl status`, `models`, `nodes` and `group status` no longer hang while a pooled model starts (a member held
