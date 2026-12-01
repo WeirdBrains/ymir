@@ -56,6 +56,9 @@ pub struct SpeakArgs {
     /// Design a voice from a description ("a warm, low voice"), when the model designs voices.
     #[arg(long, conflicts_with = "clone_audio")]
     pub design: Option<String>,
+    /// Speak with a stored voice (`ymirctl voice list`) by id or name, when the model clones.
+    #[arg(long, alias = "stored", conflicts_with_all = ["design", "clone_audio", "voice"])]
+    pub voice_id: Option<String>,
     /// Clone the voice in this reference clip (WAV, MP3, FLAC, OGG; at most 30 MB), when the model clones.
     #[arg(long, alias = "ref-audio")]
     pub clone_audio: Option<PathBuf>,
@@ -140,6 +143,8 @@ pub struct Options {
     pub model: Option<String>,
     /// The voice (for a script: of speakers without their own).
     pub voice: Option<Voice>,
+    /// A stored voice (id or name) instead of `voice`; ymird loads the clip from its store.
+    pub stored: Option<String>,
     pub voices: Vec<(u8, Voice)>,
     pub instructions: Option<String>,
     pub language: Option<String>,
@@ -367,9 +372,27 @@ pub type Voices = (Option<Voice>, Vec<(u8, Voice)>);
 /// Speaks the job through the ymird on `socket`. `progress` gets one line per piece.
 pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progress: &mut (dyn FnMut(String) + Send)) -> Result<Outcome> {
     let whole = opts.whole()?;
+    // A stored voice is looked up first: this tells a ymird that has none (older, or a node with no store) from
+    // one that does, and a disabled voice is refused here with the reason. Later requests use its id.
+    let stored = match &opts.stored {
+        Some(reference) => {
+            use ymir_core::voices::{State, ctl::VoiceCall};
+            let v = control::voice(socket, VoiceCall::Get { voice: reference.clone() }).await?.voice.context("ymird sent no voice")?;
+            if v.state == State::Disabled {
+                bail!(
+                    "{}: the voice `{}` is disabled; confirm it is your own voice again with `ymirctl voice enable`",
+                    ymir_core::voices::code::CONSENT_WITHDRAWN,
+                    v.name
+                );
+            }
+            Some(v.id)
+        }
+        None => None,
+    };
+    let stored = stored.as_deref();
     // The speaker it would go to, its profile (formats, max_input_chars) and the same model for
     // every piece.
-    let target = control::speak_target(socket, &whole).await?;
+    let target = control::speak_target_with(socket, &whole, stored).await?;
     let profile = target.profile.as_ref();
     let want = opts.format.wire();
     let max_chars = profile.and_then(|p| p.max_input_chars).map(|m| m as usize);
@@ -388,7 +411,7 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
             let ask = ask_format(want, profile)?;
             let req = whole.with_model(target.model.clone()).with_format(ask);
             progress("speaking in one request".into());
-            let (reply, bytes) = control::speak(socket, req).await?;
+            let (reply, bytes) = control::speak_with(socket, req, stored).await?;
             let mut usage = Usage::default();
             add_usage(&mut usage, reply.usage);
             let (audio, duration_ms, rate, channels) = if reply.format == want {
@@ -434,7 +457,7 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
         }
         .with_model(target.model.clone())
         .with_format(ask);
-        let (reply, bytes) = control::speak(socket, req).await.with_context(|| format!("piece {} of {n}", i + 1))?;
+        let (reply, bytes) = control::speak_with(socket, req, stored).await.with_context(|| format!("piece {} of {n}", i + 1))?;
         dedup_push(&mut nodes, &reply.node);
         add_usage(&mut usage, reply.usage);
         for f in &reply.ignored {
@@ -525,6 +548,7 @@ pub async fn run(socket: &Path, args: SpeakArgs, out: &mut dyn Write, input: &mu
         text: Some(text),
         model: args.model,
         voice,
+        stored: args.voice_id,
         voices,
         instructions: args.instructions,
         language: args.language,

@@ -29,6 +29,9 @@ pub struct NodeConfig {
     /// Hands-off self-update (`ymir_core::autoupdate`): on by default where an update root is pinned.
     #[serde(default, skip_serializing_if = "crate::autoupdate::UpdateSection::is_default")]
     pub update: crate::autoupdate::UpdateSection,
+    /// Stored cloned voices (`ymir_core::voices`): whether this node holds them, and the caps.
+    #[serde(default, skip_serializing_if = "crate::voices::VoiceSection::is_default")]
+    pub voices: crate::voices::VoiceSection,
 }
 
 /// `[network]`. Weirdnet runs once this node has an identity (`ymirctl pool init`, or a link
@@ -822,6 +825,7 @@ impl NodeConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.voices.validate()?;
         self.inference.placement.validate()?;
         self.inference.cache.validate()?;
         for c in &self.inference.rollout_callers {

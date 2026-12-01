@@ -17,6 +17,7 @@ pub mod train;
 pub mod transcribe;
 pub mod update_cli;
 pub mod update_fetch;
+pub mod voice;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -288,6 +289,13 @@ pub enum Cmd {
     /// Text to speech through the pool: text, a file, stdin or a multi-speaker script, with a
     /// preset, designed or cloned voice; long text is split, spoken and stitched.
     Speak(speak::SpeakArgs),
+    /// Stored cloned voices on this node, kept encrypted and referred to by name when you speak
+    /// (`ymirctl speak --voice-id NAME`): add a clip of your own voice, list, show, edit, disable,
+    /// enable, delete and read the audit log.
+    Voice {
+        #[command(subcommand)]
+        cmd: voice::VoiceCmd,
+    },
     /// Split models: a model too big for one node, served by a group of nodes over a private link.
     Group {
         #[command(subcommand)]
@@ -691,6 +699,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
         }
         Cmd::Transcribe(args) => transcribe::run(&paths.socket(), args, out, input).await,
         Cmd::Speak(args) => speak::run(&paths.socket(), args, out, input, speak::stdout_is_tty()).await,
+        Cmd::Voice { cmd } => voice::run(&paths.socket(), cmd, out, input, std::io::IsTerminal::is_terminal(&std::io::stdin())).await,
         Cmd::Batch { file, model, concurrency, retries, jsonl } if jsonl.jsonl => {
             batch_jsonl(&paths, out, file, model, concurrency, retries, jsonl).await
         }
@@ -1374,6 +1383,7 @@ impl Cmd {
                 | Cmd::Chat { .. }
                 | Cmd::Transcribe(_)
                 | Cmd::Speak(_)
+                | Cmd::Voice { .. }
                 | Cmd::Group { .. }
         )
     }

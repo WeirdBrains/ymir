@@ -48,6 +48,11 @@ impl Paths {
         self.state().join("model-fence.cbor")
     }
 
+    /// Stored cloned voices, sealed (mode 0700; see `voices`).
+    pub fn voices(&self) -> PathBuf {
+        self.state().join("voices")
+    }
+
     pub fn logs(&self) -> PathBuf {
         self.state().join("logs")
     }

@@ -65,6 +65,9 @@ struct Mock {
     voices: Vec<String>,
     rate: u32,
     clone: bool,
+    /// `--mock-record FILE`: one JSON line per speech request with a reference, holding the SHA-256 of the
+    /// reference's base64 and of its transcript (never the audio or the text), so a test can tell what arrived.
+    record: Option<String>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -109,6 +112,7 @@ async fn main() {
         voices: flag("--mock-voices").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
         rate: flag("--mock-rate").and_then(|r| r.parse().ok()).unwrap_or(24_000),
         clone: args.iter().any(|a| a == "--mock-clone"),
+        record: flag("--mock-record"),
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -215,6 +219,21 @@ async fn speech(State(st): State<Arc<Mock>>, headers: HeaderMap, body: axum::bod
         }
         if r.trim_start_matches("data:").is_empty() {
             return bad("empty reference audio");
+        }
+        if let Some(path) = &st.record {
+            use sha2::{Digest, Sha256};
+            let b64 = r.rsplit_once(',').map_or(r, |(_, b)| b);
+            let text = if st.omni { req["ref_text"].as_str() } else { req["speaker_ref_text"].as_str() };
+            let row = json!({
+                "ref_b64_sha256": hex::encode(Sha256::digest(b64.as_bytes())),
+                "ref_text_sha256": text.map(|t| hex::encode(Sha256::digest(t.as_bytes()))),
+                "omni": st.omni,
+                "has_voice": voice.is_some(),
+            });
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{row}");
+            }
         }
     }
     let format = req["response_format"].as_str().unwrap_or("wav");

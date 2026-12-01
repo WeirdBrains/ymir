@@ -209,6 +209,9 @@ pub struct DaemonOptions {
     pub exe: std::path::PathBuf,
     /// `None`: worked out from the environment ([`crate::autoupdate::UpdateControl::restart_blocker`]).
     pub managed: Option<bool>,
+    /// Where the stored-voices node key comes from. `None`: the OS keychain, asked only when a voice is first used.
+    /// Tests pass `voices::keys::MemoryKeys`; none touches a real keychain.
+    pub voice_keys: Option<Arc<dyn crate::voices::keys::KeyProvider>>,
 }
 
 impl Default for DaemonOptions {
@@ -217,6 +220,7 @@ impl Default for DaemonOptions {
             version: semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version is semver"),
             exe: std::env::current_exe().unwrap_or_default(),
             managed: None,
+            voice_keys: None,
         }
     }
 }
@@ -631,6 +635,19 @@ impl Daemon {
         let listener = control::bind(&paths.socket()).await?;
         let socket_id = file_id(&paths.socket());
         let exit = Arc::new(tokio::sync::Notify::new());
+        let voice_keys: Arc<dyn crate::voices::keys::KeyProvider> =
+            opts.voice_keys.clone().unwrap_or_else(|| Arc::new(crate::voices::keys::NativeKeyring::new()));
+        let voices = match (cfg.voices.store, roles.inference) {
+            (crate::voices::StoreMode::Off, _) => Err("this node holds no stored voices ([voices] store = \"off\")".to_string()),
+            (_, false) => Err("this node holds no stored voices: they live on inference nodes ([roles] inference = true)".to_string()),
+            _ => Ok(Arc::new(crate::voices::store::VoiceStore::new(
+                paths.voices(),
+                cfg.voices.limits(),
+                cfg.voices.audit_days,
+                voice_keys.clone(),
+                name.clone(),
+            ))),
+        };
         let handler = Arc::new(ControlHandler {
             node: name.clone(),
             roles: roles.names().into_iter().map(str::to_string).collect(),
@@ -649,6 +666,7 @@ impl Daemon {
             exit: exit.clone(),
             update: update_service,
             group_workers: group_workers.clone(),
+            voices,
         });
         tasks.push(tokio::spawn(control::serve(listener, handler, stop_rx)));
         tracing::info!(node = %name, roles = ?roles.names(), "ymird started");

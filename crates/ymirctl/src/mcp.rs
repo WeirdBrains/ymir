@@ -314,6 +314,11 @@ const SPEAK_PARAMS: &[Param] = &[
     Param::optional("clone_audio", T::String, "The reference clip itself, base64, instead of clone_path. Needs consent=true."),
     Param::optional("clone_text", T::String, "What the reference clip says (some models need it)."),
     Param::optional("consent", T::Boolean, "For a cloned voice: true only when the user confirmed the voice is theirs or they may use it."),
+    Param::optional(
+        "stored_voice",
+        T::String,
+        "A cloned voice stored on this node, by id or name (ymir_voices_stored lists them), instead of voice, design or a clip. Its consent is on file.",
+    ),
     Param::optional("instructions", T::String, "Style or emotion, when the model takes instructions."),
     Param::optional("language", T::String, "The language (ISO 639-1, such as en)."),
     Param::optional("speed", T::Number, "Speaking speed, 0.25 to 4 (1: the model's pace), when the model takes one."),
@@ -332,6 +337,30 @@ const SPEAK_PARAMS: &[Param] = &[
     ),
     CONFIRM,
 ];
+
+const VOICE_ADD_PARAMS: &[Param] = &[
+    Param::required("name", T::String, "The voice's name: letters, digits, spaces, _ . - (at most 64 characters)."),
+    Param::optional(
+        "clip_path",
+        T::String,
+        "The reference clip (wav, mp3, flac, ogg) on this machine, under the allowed roots; at most 30 MB. URLs are never fetched.",
+    ),
+    Param::optional("clip_audio", T::String, "The reference clip itself as a base64 16-bit WAV, instead of clip_path."),
+    Param::optional("ref_text", T::String, "What the clip says (some models need it)."),
+    Param::optional("description", T::String, "A short note (at most 200 characters)."),
+    Param::optional("consent", T::Boolean, "Must be true: only after the user confirmed this is their OWN voice. Nobody else's voice can be stored."),
+    CONFIRM,
+];
+
+const VOICE_EDIT_PARAMS: &[Param] = &[
+    Param::required("voice", T::String, "The voice's id or name."),
+    Param::optional("name", T::String, "A new name."),
+    Param::optional("description", T::String, "A new description (empty clears it)."),
+    Param::optional("ref_text", T::String, "A new transcript of the clip (empty clears it)."),
+    CONFIRM,
+];
+
+const VOICE_RM_PARAMS: &[Param] = &[Param::required("voice", T::String, "The voice's id or name."), CONFIRM];
 
 const REMOVE_PARAMS: &[Param] = &[Param::required("id", T::String, "A model id or file name from ymir_models_local."), CONFIRM];
 
@@ -410,6 +439,14 @@ const READ_TOOLS: &[ToolSpec] = &[
         false,
         false,
     ),
+    spec(
+        "ymir_voices_stored",
+        "The cloned voices stored (encrypted) on this node: id, name, state (ready, or disabled when consent was withdrawn), clip length, whether it has a transcript, uses, and the caps. Never returns audio or a transcript. Pass an id or a name as `stored_voice` to the speech tool.",
+        NO_PARAMS,
+        true,
+        false,
+        false,
+    ),
 ];
 
 const MUTATING_TOOLS: &[ToolSpec] = &[
@@ -451,6 +488,30 @@ const MUTATING_TOOLS: &[ToolSpec] = &[
         SPEAK_PARAMS,
         false,
         false,
+        false,
+    ),
+    spec(
+        "ymir_voice_add",
+        "MUTATES THIS NODE (needs confirm=true and consent=true): store a cloned voice from a reference clip, encrypted on this node, to speak with later by name (ymir_speak `stored_voice`). Only the user's OWN voice: pass consent=true only after the user confirmed that. Returns the voice without its transcript.",
+        VOICE_ADD_PARAMS,
+        false,
+        false,
+        false,
+    ),
+    spec(
+        "ymir_voice_edit",
+        "MUTATES THIS NODE (needs confirm=true): rename a stored voice or change its description or transcript. The clip cannot change. Returns the voice without its transcript.",
+        VOICE_EDIT_PARAMS,
+        false,
+        false,
+        false,
+    ),
+    spec(
+        "ymir_voice_rm",
+        "DELETES A STORED VOICE FOR GOOD (needs confirm=true): the clip and record are overwritten and removed. Ask the user first.",
+        VOICE_RM_PARAMS,
+        false,
+        true,
         false,
     ),
 ];
@@ -790,8 +851,9 @@ impl YmirTools {
             (None, None) => None,
         };
         let design = str_arg(args, "design");
-        if [voice.is_some(), design.is_some(), clip.is_some()].iter().filter(|b| **b).count() > 1 {
-            bail!("give one of `voice`, `design` and a clone");
+        let stored = str_arg(args, "stored_voice").map(str::to_string);
+        if [voice.is_some(), design.is_some(), clip.is_some(), stored.is_some()].iter().filter(|b| **b).count() > 1 {
+            bail!("give one of `voice`, `design`, a clone and `stored_voice`");
         }
         if let Some(d) = design {
             voice = Some(Voice::design(d));
@@ -812,6 +874,7 @@ impl YmirTools {
             text: Some(text),
             model: str_arg(args, "model").map(str::to_string),
             voice,
+            stored,
             voices,
             instructions: str_arg(args, "instructions").map(str::to_string),
             language: str_arg(args, "language").map(str::to_string),
@@ -832,6 +895,83 @@ impl YmirTools {
             None => v["audio_base64"] = base64::engine::general_purpose::STANDARD.encode(&o.audio).into(),
         }
         Ok(v)
+    }
+
+    /// A stored voice for a tool answer: never the transcript.
+    fn public_voice(v: &ymir_core::voices::VoiceView) -> Value {
+        let mut v = v.clone();
+        v.ref_text = None;
+        serde_json::to_value(&v).unwrap_or(Value::Null)
+    }
+
+    async fn voices_stored(&self) -> Result<Value> {
+        use ymir_core::voices::ctl::VoiceCall;
+        let l = control::voice(&self.ctx.paths.socket(), VoiceCall::List).await?.list.context("ymird sent no voice list")?;
+        let mut v = serde_json::to_value(&l)?;
+        v["voices"] = l.voices.iter().map(Self::public_voice).collect();
+        Ok(v)
+    }
+
+    async fn voice_add(&self, args: &Value) -> Result<Value> {
+        use ymir_core::voices::ctl::VoiceAddJob;
+        confirmed(args, "storing a voice")?;
+        if args["consent"].as_bool() != Some(true) {
+            bail!("not stored: a stored voice must be the user's own. Ask the user to confirm that, then call again with consent=true");
+        }
+        let name = str_arg(args, "name").context("`name` is required")?.to_string();
+        let socket = self.ctx.paths.socket();
+        let clip = match (str_arg(args, "clip_path"), str_arg(args, "clip_audio")) {
+            (Some(p), None) => {
+                if p.contains("://") || p.starts_with("data:") {
+                    bail!("{p}: URLs are never fetched; pass a file on this machine, or the clip as base64 in `clip_audio`");
+                }
+                let path = Path::new(p);
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+                if !CLIP_EXTS.contains(&ext.as_str()) {
+                    bail!("{p}: not an audio type a voice is stored from ({})", CLIP_EXTS.join(", "));
+                }
+                let real = path.canonicalize().with_context(|| format!("reading {p}"))?;
+                self.under_roots(&real, p)?;
+                let f = real.clone();
+                tokio::task::spawn_blocking(move || crate::voice::clip_wav(&f, None)).await??
+            }
+            (None, Some(b)) => {
+                if b.starts_with("data:") || b.contains("://") {
+                    bail!("`clip_audio` is the clip as base64, not a URL");
+                }
+                base64::engine::general_purpose::STANDARD.decode(b.trim()).context("`clip_audio` is not base64")?
+            }
+            (Some(_), Some(_)) => bail!("give `clip_path` or `clip_audio`, not both"),
+            (None, None) => bail!("`clip_path` or `clip_audio` is required"),
+        };
+        let consent = crate::voice::own_voice_consent(&socket).await?;
+        let job = VoiceAddJob {
+            name,
+            description: str_arg(args, "description").map(str::to_string),
+            ref_text: str_arg(args, "ref_text").map(str::to_string),
+            consent,
+            bytes: 0,
+        };
+        let v = control::voice_add(&socket, job, &clip).await?.voice.context("ymird sent no voice")?;
+        Ok(json!({"voice": Self::public_voice(&v)}))
+    }
+
+    async fn voice_edit(&self, args: &Value) -> Result<Value> {
+        use ymir_core::voices::{Edit, ctl::VoiceCall};
+        confirmed(args, "changing a stored voice")?;
+        let voice = str_arg(args, "voice").context("`voice` is required")?.to_string();
+        let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+        let edit = Edit { name: text("name"), description: text("description"), ref_text: text("ref_text") };
+        let v = control::voice(&self.ctx.paths.socket(), VoiceCall::Edit { voice, edit }).await?.voice.context("ymird sent no voice")?;
+        Ok(json!({"voice": Self::public_voice(&v)}))
+    }
+
+    async fn voice_rm(&self, args: &Value) -> Result<Value> {
+        use ymir_core::voices::ctl::VoiceCall;
+        confirmed(args, "deleting a stored voice (for good)")?;
+        let voice = str_arg(args, "voice").context("`voice` is required")?.to_string();
+        let r = control::voice(&self.ctx.paths.socket(), VoiceCall::Remove { voice }).await?.removed.context("ymird sent no answer")?;
+        Ok(json!({"deleted": r.id, "name": r.name}))
     }
 
     async fn transcribe(&self, args: &Value) -> Result<Value> {
@@ -892,6 +1032,10 @@ impl YmirTools {
             "ymir_embed" => self.embed(args).await,
             "ymir_transcribe" => self.transcribe(args).await,
             "ymir_speak" => self.speak(args).await,
+            "ymir_voices_stored" => self.voices_stored().await,
+            "ymir_voice_add" => self.voice_add(args).await,
+            "ymir_voice_edit" => self.voice_edit(args).await,
+            "ymir_voice_rm" => self.voice_rm(args).await,
             "ymir_service_status" => {
                 let a = ServiceArgs { system: args["system"].as_bool() == Some(true), ..Default::default() };
                 let lines = crate::service_lines(self.ctx.explicit_home.as_deref(), self.ctx.paths.clone(), ServiceCmd::Status { args: a }).await?;
@@ -1260,7 +1404,17 @@ mod tests {
         }
         assert_eq!(
             mutating_tools(),
-            ["ymir_load_model", "ymir_unload_model", "ymir_move_model", "ymir_pull_model", "ymir_speak", "ymir_remove_model"]
+            [
+                "ymir_load_model",
+                "ymir_unload_model",
+                "ymir_move_model",
+                "ymir_pull_model",
+                "ymir_speak",
+                "ymir_voice_add",
+                "ymir_voice_edit",
+                "ymir_voice_rm",
+                "ymir_remove_model"
+            ]
         );
     }
 

@@ -47,6 +47,20 @@ regex.workspace = true
 hex.workspace = true
 serde_bytes.workspace = true
 zeroize.workspace = true
+weirdnet-media.workspace = true
+chacha20poly1305.workspace = true
+keyring-core.workspace = true
+
+# The OS keychain behind stored voices' node key: macOS Keychain, Windows Credential Manager, or the
+# Secret Service on Linux and the BSDs (the same stores weirdnet-vault uses).
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
 axum.workspace = true

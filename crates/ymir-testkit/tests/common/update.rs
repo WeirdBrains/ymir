@@ -188,7 +188,7 @@ impl Supervised {
                 lifecycle::before_start(&p, &version, &bin, 2);
                 let cfg = NodeConfig::load(&p.config())?;
                 let update = cfg.update.clone();
-                let opts = DaemonOptions { version: version.clone(), exe: bin, managed: Some(true) };
+                let opts = DaemonOptions { version: version.clone(), exe: bin, managed: Some(true), voice_keys: None };
                 let daemon = Daemon::start_with(cfg, p.clone(), p.config(), opts).await?;
                 lifecycle::after_start(&p);
                 say(Event::Started { version: version.to_string(), trial });

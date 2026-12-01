@@ -221,6 +221,14 @@ pub enum ControlRequest {
     /// The speaker a speech request would use and its catalog/1 profile, so a client can plan
     /// long text (`max_input_chars`) and pick formats. Nothing is sent to a model.
     SpeakTarget(SpeakJob),
+    /// Stored cloned voices on this node (`ymirctl voice`; `docs/design/stored-voices.md`): list, show, edit, disable,
+    /// enable, remove and the audit log. Owner only: the control socket is local and private. Neither clip nor
+    /// transcript is logged.
+    Voice {
+        call: crate::voices::ctl::VoiceCall,
+    },
+    /// Add a stored voice: `bytes` of WAV follow this line, raw (local transport only; see [`voice_add`]).
+    VoiceAdd(crate::voices::ctl::VoiceAddJob),
     /// Stop `ymird` cleanly (engines too), as SIGTERM does. Local transport only: this is how
     /// `ymirctl service stop` stops a Windows scheduled task, which has no signal to send.
     Shutdown,
@@ -464,6 +472,9 @@ pub struct ControlResponse {
     /// The answer to [`ControlRequest::SpeakTarget`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<Speaker>,
+    /// The answer to [`ControlRequest::Voice`] and [`ControlRequest::VoiceAdd`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voices: Option<crate::voices::ctl::VoiceReply>,
 }
 
 /// The most reference audio one [`ControlRequest::Speak`] carries, all clips together (each clip
@@ -480,6 +491,11 @@ pub struct SpeakJob {
     pub request: weirdnet_agent::remote::infer::v2::SpeakRequest,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<u64>,
+    /// A stored voice (id or name) to speak with instead of `request.voice`: ymird loads it from its own store, with
+    /// the record's consent standing for the per-request flag. Since 0.27.0; an older ymird ignores it, so a client
+    /// looks the voice up first ([`voice`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<String>,
 }
 
 impl SpeakJob {
@@ -494,7 +510,7 @@ impl SpeakJob {
             }
         }
         request.cert = None;
-        (Self { request, clips: clips.iter().map(|c| c.len() as u64).collect() }, clips)
+        (Self { request, clips: clips.iter().map(|c| c.len() as u64).collect(), stored: None }, clips)
     }
 
     /// The request with `clips` put back, checked against [`Self::clips`].
@@ -647,6 +663,7 @@ impl ControlResponse {
             transcriber: None,
             speech: None,
             speaker: None,
+            voices: None,
         }
     }
     fn err(message: impl Into<String>) -> Self {
@@ -671,6 +688,7 @@ impl ControlResponse {
             transcriber: None,
             speech: None,
             speaker: None,
+            voices: None,
         }
     }
 }
@@ -709,12 +727,24 @@ impl ControlHandler {
         let Some(pool) = &self.pool else {
             return (ControlResponse::err("speech needs the app role (it asks the pool like the bridge does)"), Vec::new());
         };
-        let request = match job.join(clips) {
+        let stored = job.stored.clone();
+        let mut request = match job.join(clips) {
             Ok(r) => r,
             Err(e) => return (ControlResponse::err(e.to_string()), Vec::new()),
         };
+        let mut used = None;
+        if let Some(reference) = stored {
+            match self.stored_voice(pool, &mut request, &reference).await {
+                Ok(id) => used = Some(id),
+                Err(e) => return (ControlResponse::err(e.to_string()), Vec::new()),
+            }
+        }
+        let chars = u64::from(request.needs().input_chars);
         match pool.speak(request, &weirdnet_agent::CancelToken::new()).await {
             Ok(s) => {
+                if let Some(id) = used {
+                    crate::voices::ctl::used(&self.voices, id, s.model.clone(), s.node.clone(), chars).await;
+                }
                 let mut resp = ControlResponse::ok("spoken");
                 resp.speech = Some(SpeechReply {
                     bytes: s.audio.len() as u64,
@@ -732,6 +762,39 @@ impl ControlHandler {
         }
     }
 
+    /// Puts the stored voice `reference` into `request` as an inline clone (consent from the record, which must be
+    /// confirmed and not withdrawn), after checking a named model can use it. Returns the voice's id.
+    async fn stored_voice(
+        &self,
+        pool: &weirdnet_agent::pool::Pool,
+        request: &mut weirdnet_agent::remote::infer::v2::SpeakRequest,
+        reference: &str,
+    ) -> Result<String, crate::voices::VoiceError> {
+        use crate::voices::{VoiceError, ctl};
+        if request.voice.is_some() {
+            return Err(VoiceError::new(
+                "voice-conflict",
+                "a request names a stored voice or sets a voice of its own (a preset, design or clip), not both",
+            ));
+        }
+        let held = &self.voices;
+        // Withdrawn consent and a missing voice are refused here, before anything reaches the pool.
+        let loaded = ctl::resolve(held, reference).await?;
+        if let Some(model) = request.model.clone()
+            && let Ok(catalog) = pool.catalog().await
+            && let Some(m) = catalog.find(&model).filter(|m| !crate::coordinator::speaker_unknown(m))
+        {
+            let profile = m.speech.clone().unwrap_or_default();
+            let view = match ctl::serve(held, crate::voices::ctl::VoiceCall::Get { voice: loaded.id.clone() }).await?.voice {
+                Some(v) => v,
+                None => return Err(VoiceError::new(crate::voices::code::NOT_FOUND, "no such voice")),
+            };
+            ctl::check_model(&model, &profile, &view)?;
+        }
+        request.voice = Some(ctl::as_clone(&loaded));
+        Ok(loaded.id.clone())
+    }
+
     /// [`ControlRequest::SpeakTarget`]: routed as the speech request would be, from catalog/1.
     pub async fn speak_target(&self, job: SpeakJob) -> ControlResponse {
         let Some(pool) = &self.pool else {
@@ -746,6 +809,29 @@ impl ControlHandler {
         // out: the caller splits long text to the speaker's `max_input_chars` and converts to a
         // format it doesn't make.
         needs.reference_bytes = job.clips.iter().max().copied();
+        if let Some(reference) = &job.stored {
+            // A stored voice routes as the clone it becomes: its length, size and whether it has a transcript.
+            use crate::voices::{State, ctl};
+            match ctl::serve(&self.voices, ctl::VoiceCall::Get { voice: reference.clone() }).await {
+                Ok(r) => {
+                    let Some(v) = r.voice else { return ControlResponse::err("voice-not-found: no such voice") };
+                    if v.state == State::Disabled {
+                        return ControlResponse::err(format!("{}: the voice `{}` is disabled", crate::voices::code::CONSENT_WITHDRAWN, v.name));
+                    }
+                    // A named model that cannot use the voice is refused with the reason, as the speech itself is.
+                    if let Some(model) = job.request.model.as_deref()
+                        && let Some(m) = catalog.find(model).filter(|m| !crate::coordinator::speaker_unknown(m))
+                        && let Err(e) = crate::voices::ctl::check_model(model, &m.speech.clone().unwrap_or_default(), &v)
+                    {
+                        return ControlResponse::err(e.to_string());
+                    }
+                    needs.clone = Some(v.has_ref_text);
+                    needs.reference_ms = Some(v.audio.duration_ms);
+                    needs.reference_bytes = Some(v.audio.bytes);
+                }
+                Err(e) => return ControlResponse::err(e.to_string()),
+            }
+        }
         needs.input_chars = 0;
         needs.format = None;
         // A named speaker with no profile yet is left to its node (it loads, then checks).
@@ -813,6 +899,8 @@ pub struct ControlHandler {
     pub update: Arc<crate::update_net::UpdateService>,
     /// This node's parts of split-model groups (model role).
     pub group_workers: Option<Arc<crate::group::RpcWorkers>>,
+    /// Stored cloned voices, or why this node holds none.
+    pub voices: crate::voices::ctl::Held,
 }
 
 impl ControlHandler {
@@ -1019,6 +1107,15 @@ impl ControlHandler {
             ControlRequest::TranscribeTarget { model } => self.transcribe_target(model.as_deref()).await,
             ControlRequest::Speak(_) => ControlResponse::err("a speech request returns audio: send it over the control socket"),
             ControlRequest::SpeakTarget(job) => self.speak_target(job).await,
+            ControlRequest::Voice { call } => match crate::voices::ctl::serve(&self.voices, call).await {
+                Ok(r) => {
+                    let mut resp = ControlResponse::ok("voice");
+                    resp.voices = Some(r);
+                    resp
+                }
+                Err(e) => ControlResponse::err(e.to_string()),
+            },
+            ControlRequest::VoiceAdd(_) => ControlResponse::err("a voice to add carries audio: send it over the control socket"),
             ControlRequest::Update { node, update: op } => {
                 let local = match &node {
                     None => true,
@@ -1160,6 +1257,7 @@ impl ControlHandler {
                     transcriber: None,
                     speech: None,
                     speaker: None,
+                    voices: None,
                     status: Some(StatusReport {
                         node: self.node.clone(),
                         version: self.update.running(),
@@ -1581,6 +1679,31 @@ async fn connection<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, handl
                 reader.read_exact(&mut audio).await?;
                 handler.transcribe(job, audio).await
             }
+            Ok(ControlRequest::VoiceAdd(job)) => {
+                let max = crate::voices::HARD_MAX_REFERENCE_MIB << 20;
+                if job.bytes == 0 || job.bytes > max {
+                    // The clip that follows can't be skipped safely: answer and close.
+                    let resp =
+                        ControlResponse::err(format!("{}: a voice clip takes 1 to {max} bytes, not {}", crate::voices::code::TOO_LARGE, job.bytes));
+                    let mut out = serde_json::to_vec(&resp)?;
+                    out.push(b'\n');
+                    w.write_all(&out).await?;
+                    break;
+                }
+                let reader = lines.get_mut();
+                let take = reader.get_mut();
+                take.set_limit(take.limit().saturating_add(job.bytes));
+                let mut audio = vec![0u8; usize::try_from(job.bytes)?];
+                reader.read_exact(&mut audio).await?;
+                match crate::voices::ctl::add(&handler.voices, job, audio).await {
+                    Ok(r) => {
+                        let mut resp = ControlResponse::ok("voice added");
+                        resp.voices = Some(r);
+                        resp
+                    }
+                    Err(e) => ControlResponse::err(e.to_string()),
+                }
+            }
             Ok(ControlRequest::Speak(job)) => {
                 let total = match job.check_clips() {
                     Ok(t) => t,
@@ -1751,7 +1874,19 @@ pub async fn transcribe(socket: &Path, mut job: TranscribeJob, audio: &[u8]) -> 
 /// Speech for `request` through the `ymird` on `socket` ([`ControlRequest::Speak`]): the answer
 /// and the audio.
 pub async fn speak(socket: &Path, request: weirdnet_agent::remote::infer::v2::SpeakRequest) -> Result<(SpeechReply, Vec<u8>)> {
-    let (job, clips) = SpeakJob::split(request);
+    speak_with(socket, request, None).await
+}
+
+/// [`speak`] with a stored voice (an id or a name) in place of the request's voice. The caller looks the voice up
+/// first ([`voice`]), so a ymird older than this ymirctl is told apart (it would ignore `stored` and speak in the
+/// model's default voice).
+pub async fn speak_with(
+    socket: &Path,
+    request: weirdnet_agent::remote::infer::v2::SpeakRequest,
+    stored: Option<&str>,
+) -> Result<(SpeechReply, Vec<u8>)> {
+    let (mut job, clips) = SpeakJob::split(request);
+    job.stored = stored.map(str::to_string);
     job.check_clips().map_err(|e| anyhow::anyhow!(e))?;
     let stream = connect(socket).await?;
     let (r, mut w) = tokio::io::split(stream);
@@ -1778,9 +1913,56 @@ pub async fn speak(socket: &Path, request: weirdnet_agent::remote::infer::v2::Sp
     Ok((reply, audio))
 }
 
+/// One call on the stored voices of the `ymird` on `socket` ([`ControlRequest::Voice`]). An error carries the
+/// store's own words, led by its code (`voice-not-found: ...`).
+pub async fn voice(socket: &Path, call: crate::voices::ctl::VoiceCall) -> Result<crate::voices::ctl::VoiceReply> {
+    let r = request(socket, &ControlRequest::Voice { call }).await?;
+    if !r.ok {
+        let m = r.message.unwrap_or_default();
+        if m.starts_with("bad request:") {
+            bail!("this ymird is older than ymirctl and has no stored voices (update it: `ymirctl update now`)");
+        }
+        bail!("{m}");
+    }
+    r.voices.context("ymird sent no voice answer (is it older than this ymirctl?)")
+}
+
+/// Adds a stored voice with its WAV clip ([`ControlRequest::VoiceAdd`]).
+pub async fn voice_add(socket: &Path, mut job: crate::voices::ctl::VoiceAddJob, audio: &[u8]) -> Result<crate::voices::ctl::VoiceReply> {
+    job.bytes = audio.len() as u64;
+    let mut line = serde_json::to_vec(&ControlRequest::VoiceAdd(job))?;
+    if line.len() >= 60 * 1024 {
+        bail!("voice-bad-text: the name, description and transcript are too long for one control request (about 60 KB at most)");
+    }
+    line.push(b'\n');
+    let stream = connect(socket).await?;
+    let (r, mut w) = tokio::io::split(stream);
+    w.write_all(&line).await?;
+    w.write_all(audio).await?;
+    w.flush().await?;
+    let mut lines = BufReader::new(r).lines();
+    let resp = lines.next_line().await?.context("ymird closed the control connection")?;
+    let r: ControlResponse =
+        serde_json::from_str(&resp).context("ymird sent something this ymirctl does not understand (are they the same version?)")?;
+    if !r.ok {
+        let m = r.message.unwrap_or_default();
+        if m.starts_with("bad request:") {
+            bail!("this ymird is older than ymirctl and has no stored voices (update it: `ymirctl update now`)");
+        }
+        bail!("{m}");
+    }
+    r.voices.context("ymird sent no voice answer (is it older than this ymirctl?)")
+}
+
 /// The speaker the pool would use for `request` (its model, or the pool's pick), with its profile.
 pub async fn speak_target(socket: &Path, speech: &weirdnet_agent::remote::infer::v2::SpeakRequest) -> Result<Speaker> {
-    let (job, _) = SpeakJob::split(speech.clone());
+    speak_target_with(socket, speech, None).await
+}
+
+/// [`speak_target`] for a stored voice (routed as the clone it becomes).
+pub async fn speak_target_with(socket: &Path, speech: &weirdnet_agent::remote::infer::v2::SpeakRequest, stored: Option<&str>) -> Result<Speaker> {
+    let (mut job, _) = SpeakJob::split(speech.clone());
+    job.stored = stored.map(str::to_string);
     let r = request(socket, &ControlRequest::SpeakTarget(job)).await?;
     if !r.ok {
         bail!("{}", r.message.unwrap_or_default());

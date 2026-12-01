@@ -134,13 +134,24 @@ pub fn profile() -> SpeechProfile {
 
 /// A pool of one node (`tts`) with the mock speaker and transcriber, and what the speaker saw.
 pub fn pool() -> (Pool, Seen) {
+    pool_with(Vec::new())
+}
+
+/// [`pool`] with more catalog entries (profiles only: a request naming one is checked against its profile by
+/// ymird before it reaches the node).
+pub fn pool_with(extra: Vec<CatalogModel>) -> (Pool, Seen) {
     let seen = Seen::default();
     let host: Arc<dyn InferHost> = Arc::new(Host { speaker: Arc::new(Speaker { profile: profile(), seen: seen.clone() }) });
     let feed = Arc::new(CatalogFeed::new(Arc::new(AllowAll)));
-    feed.publish(vec![
-        CatalogModel::new("mock-tts", Purpose::Speak, ModelState::Warm).with_speech(profile()),
-        CatalogModel::new("mock-stt", Purpose::Transcribe, ModelState::Warm),
-    ]);
+    feed.publish(
+        vec![
+            CatalogModel::new("mock-tts", Purpose::Speak, ModelState::Warm).with_speech(profile()),
+            CatalogModel::new("mock-stt", Purpose::Transcribe, ModelState::Warm),
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect(),
+    );
     let admission = ymir_core::host::admission(2, 4);
     let dialer = MemoryDialer::new();
     dialer.route("tts", move |ch, protocol| {

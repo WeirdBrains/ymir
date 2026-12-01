@@ -101,6 +101,7 @@ async fn a_speaker_on_a_model_only_node_is_a_speaker_in_the_pool() -> Result<()>
         model: Some("tts".into()),
         voice: Some(weirdnet_agent::remote::infer::v2::Voice::preset("af_heart")),
         voices: Vec::new(),
+        stored: None,
         instructions: None,
         language: None,
         speed: None,
