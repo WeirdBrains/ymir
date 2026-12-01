@@ -738,7 +738,19 @@ stands in for tests. The testkit mock engine serves `/v1/audio/speech` in two fl
 only, `/props` voices, cloning with `speaker_ref_b64`) and vLLM-Omni (`--omni`: `/v1/audio/voices`, `x-audio-sample-rate`,
 `ref_audio` only as a `data:` URL), with a sine tone of a length set by the word count. `ymirctl engines install vllm-omni`
 is under "Installing vLLM and Ray".
-Storing cloned voices on the owner's inference nodes (so a reference clip is not sent on every call) is designed, not built:
+**Stored voices (`ymir-core::voices`, milestones SV1 and SV2, built 2026-12-01, mocks only).** The owner's own cloned voice
+is kept on an inference node so a reference clip is not sent on every call: `ymirctl voice add|list|show|edit|disable|enable|rm|audit`,
+`ymirctl speak --voice-id ID|NAME`, MCP `ymir_voices_stored`, `ymir_voice_add`, `ymir_voice_edit`, `ymir_voice_rm` and
+`ymir_speak`'s `stored_voice`. The store is `<home>/state/voices/` (0700): per voice a `.meta` and a `.clip` sealed with
+XChaCha20-Poly1305 under a random per-voice key, itself sealed under a per-node key held in the OS keychain through
+`keyring-core` (`KeyProvider`; tests use `MemoryKeys`), plus a sealed `audit.log`. No keychain means no store: nothing is
+written and the commands say why (`voice-store-unavailable`); there is no plaintext fallback. Consent is the basis `self`
+only (statement version 1); disabling withdraws it, enabling needs a fresh `--consent-self`. Speaking by reference is resolved
+in ymird (`SpeakJob.stored`, `voices::ctl::resolve`) into an ordinary inline clone for the model node, after
+`check_model` against the catalog profile (`model-cannot-clone`, `voice-needs-text`, `voice-clip-too-long-for-model`); a
+`use` audit row (counts only) follows each success. Only speak uses a stored voice; transcribers never do. The control
+socket carries `ControlRequest::Voice` (a `VoiceCall`) and `VoiceAdd` (the JSON line, then the raw WAV). Caps are `[voices]`
+keys with hard bounds (below). Replication, `/ymir/voices/1`, guests and Bragi are SV3 onward, not built:
 [docs/design/stored-voices.md](design/stored-voices.md).
 
 **Speakers (weirdnet-backends 0.4.10, audio milestones 7 to 12, built 2026-11-27, mocks only).** A `[[model.local]]`
@@ -1897,6 +1909,16 @@ entries = 1024
 [inference.alerts]
 push = true                          # Weirdnet push to m3talsmith's devices
 smtp = { to = "owner@example.com", server = "smtp.gmail.com:587", user = "owner@example.com", password_ref = "keyring:ymir-smtp" }
+
+# ---- stored voices (inference role; see docs/design/stored-voices.md) ----
+[voices]
+store = "auto"                       # auto: held when this node is an inference node and the OS keychain gives it a key; off: none
+max_voices = 32                      # 1..=256 voices on this node
+max_total_mib = 256                  # 1..=4096, all clips together (at least max_reference_mib)
+max_reference_seconds = 30           # 1..=300, one clip
+max_reference_mib = 30               # 1..=30, one clip
+max_ref_text_chars = 2000            # 1..=20000, a transcript
+audit_days = 90                      # 1..=3650, how long the audit log keeps rows
 
 # ---- app role ----
 [app.bridge]

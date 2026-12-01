@@ -22,7 +22,17 @@ All notable changes to Ymir are listed here. The format follows
   `transcribe` and `speak`.
 - Speech-to-text on vLLM by hand: DESIGN.md has `node.toml` stanzas for Qwen3-ASR-1.7B, Whisper large-v3-turbo and Cohere
   Transcribe (`--trust-remote-code`), checked by a config test, until `weirdnet-model`'s catalog has entries for them.
-- Design: [docs/design/stored-voices.md](docs/design/stored-voices.md) (stored cloned voices; not built).
+- Stored cloned voices (SV1 and SV2 of [docs/design/stored-voices.md](docs/design/stored-voices.md)): keep your own
+  voice on an inference node so the reference clip is not sent on every call. `ymirctl voice add NAME --audio FILE
+  --consent-self`, `list`, `show`, `edit`, `disable`, `enable`, `rm` and `audit`; `ymirctl speak --voice-id ID|NAME` (and
+  `stored_voice` on the MCP `ymir_speak`); MCP `ymir_voices_stored`, `ymir_voice_add`, `ymir_voice_edit`, `ymir_voice_rm`
+  (the last three hidden by `--read-only` and behind `confirm`). Clips and transcripts rest encrypted
+  (XChaCha20-Poly1305, a per-voice key sealed under a node key in the OS keychain); a node whose keychain gives it no key
+  holds no voices and never writes plaintext. Consent is `self` only; only speech uses a voice, and a model that cannot
+  clone, needs a transcript or takes shorter clips is refused with the reason. Limits are `[voices]` keys in `node.toml`
+  (`max_voices` 32, `max_total_mib` 256, `max_reference_seconds` 30, `max_reference_mib` 30, `max_ref_text_chars` 2000,
+  `audit_days` 90, `store` auto or off), each with a hard upper bound. Replication between nodes, guests (never) and
+  Bragi are not built yet.
 
 ### Fixed
 

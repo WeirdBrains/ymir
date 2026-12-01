@@ -1,24 +1,30 @@
 # Stored cloned voices
 
-Status: design, 2026-12-01. Not built. Asked for by Michael through llm fu: "store cloned voices in Ymir so a reference clip
-isn't sent on every call." Read [audio.md](audio.md) first (speech out, the speech profile, the cloning rules this document
-changes) and [pool-sharing.md](pool-sharing.md) (guests).
+Status: **decided, SV1 and SV2 built (2026-12-01); SV3 onward (replication, the wire protocol, Bragi) not built.** Asked for by
+Michael through llm fu: "store cloned voices in Ymir so a reference clip isn't sent on every call." Michael approved the design
+on 2026-12-01 with the decisions in [Decisions](#decisions-approved-2026-12-01). Read [audio.md](audio.md) first (speech out,
+the speech profile, the cloning rules this document changes) and [pool-sharing.md](pool-sharing.md) (guests).
 
 ## Summary
 
-- A **stored voice** is a reference clip (WAV, at most 30 s and 30 MiB), an optional transcript, a name, and a **consent
-  record**, kept encrypted on the owner's **inference nodes**. It is created only by an explicit clone-voice call and never as
-  a side effect of speaking.
-- A speak request names it (`{"stored": "<id or name>"}`) instead of carrying the clip. The inference node that takes the
-  request loads the clip into memory, checks the consent flag, routes to a node whose model clones, and sends the clip to
-  the engine exactly as today (in memory, one request). **Model nodes store nothing.**
-- Owner only: the whole voice API runs on the roster check (the owner's linked devices). A guest is refused for every
-  operation and for speaking with a stored voice, whatever its grant says.
-- Storage reuses what holds conversations: the encrypted `weirdnet-storage` database on the inference node, replicated
-  between inference nodes as a sealed `weirdnet-sync` type, `ymir.voices`. No new key to look after (recommended below; the
-  alternatives are in the decisions).
-- Needs three small Weirdnet changes before speaking by reference works end to end for Bragi (request at the end);
-  `ymirctl` and MCP can use it earlier, through ymird.
+- A **stored voice** is a reference clip (WAV; at most 30 s and 30 MiB by default, configurable), an optional transcript, a
+  name, and a **consent record** ("this is my own voice"), kept encrypted on the owner's **inference nodes**. It is created
+  only by an explicit clone-voice call (`ymirctl voice add`) and never as a side effect of speaking.
+- A speak request names it (`ymirctl speak --voice-id NAME`; on the wire `{"stored": "<id or name>"}`) instead of carrying the
+  clip. The node loads the clip into memory, checks the consent record, routes to a node whose model clones, and sends the clip
+  to the engine exactly as today (in memory, one request). **Model nodes store nothing.**
+- **Speak only.** Only text-to-voice refers to a stored voice. Transcribers never do, and nothing is ever cloned implicitly:
+  a new voice always needs an explicit `voice add` with consent.
+- Owner only: the whole voice API runs on the roster check (the owner's linked devices; locally, the private control
+  socket). A guest is refused for every operation and for speaking with a stored voice, whatever its grant says.
+- **Consent is `self` only**: the voice is the owner's own. There is no `permission` basis and no speaker name.
+- Storage is Ymir's own sealed file store on the node (XChaCha20-Poly1305, a node key in the OS keychain, a random key per
+  voice); a node with no keychain holds no voices and never falls back to plaintext. Replication to every inference node is
+  the sealed sync type `ymir.voices` (SV3, not built).
+- The caps (32 voices, 256 MiB, 30 s and 30 MiB per clip, ...) are defaults, and every one is a `[voices]` key in `node.toml`
+  with a hard upper bound, so they can grow later.
+- Speaking by reference through `ymird` (`ymirctl`, MCP) needs no Weirdnet change and works now on a node that holds the
+  store. Speaking by reference from an app-only device (Bragi) needs three small Weirdnet changes (request at the end).
 
 ## What changes in the audio design
 
@@ -31,36 +37,81 @@ deliberately absent (privacy decision above)". This document reverses that for *
 | A clip lives in memory for one request | Unchanged for the engine side: a model node (llama-server, vLLM-Omni) gets the clip per request and keeps nothing. The clip now also *rests*, encrypted, on inference nodes |
 | Ymir never uses vLLM-Omni's `POST /v1/audio/voices` or `custom_voice_dir`, no `--allowed-local-media-path`, no `http(s)://` or `file://` reference | Unchanged. Stored voices are Ymir's own store, not the engine's |
 | `cache_salt` per request | Unchanged |
-| `consent: true` on every clone request | Inline clones keep it. A stored voice carries its consent record from creation; the stored record stands in for the per-request flag, and only while it says confirmed |
+| `consent: true` on every clone request | Inline clones keep it. A stored voice carries its consent record (`self`) from creation; the stored record stands in for the per-request flag, and only while it says confirmed |
 | Guests: clone off unless the grant has `clone = true` | Stored voices are **never** available to guests, even with `clone = true` |
 | Speech out is content: not cached, logged or stored | Text and audio *output* still are not. Only a voice the owner explicitly created is stored |
 
 Inline cloning (`Voice::Clone` with a clip, `ymirctl speak --ref-audio`) keeps working unchanged and stores nothing.
 
-## Decisions to confirm (recommendations)
+## Decisions (approved 2026-12-01)
 
-1. **Where it rests:** on inference nodes only, replicated between them (sealed sync type `ymir.voices`). Model nodes and
-   app-only devices never hold a clip. Recommended; alternative: one "home" node (simpler, one copy, but a single point of
-   loss).
-2. **Encryption:** SQLCipher database with the node's key from the OS keyring (`weirdnet-keys`, as for `ymir.context`),
-   plus per-voice encryption of the clip with a random key kept in the record, so that a delete (tombstone) destroys the
-   clip's key as well as its row. Replication under the roster's `SyncKey`. Details and the other options below.
-3. **Consent:** explicit, per voice, stored with who/when/basis, revocable (a withdrawn voice is refused until re-confirmed).
-4. **Guests:** never. No per-grant switch.
-5. **WAV only on the wire.** Clients (ymirctl, Bragi) convert other formats with `weirdnet-media`/ffmpeg before they upload,
-   so no node runs ffmpeg on an uploaded clip.
-6. **Caps:** 30 s and 30 MiB per clip (as today), at most 32 voices and 256 MiB in all per pool, names of at most 64
-   characters, transcripts of at most 2000.
-7. **No download of a clip.** The API never returns audio. The owner keeps the original file; to preview a voice they
-   speak with it.
-8. **Transcribe:** no voice reference. No target transcriber uses one (speaker diarization is not in the audio design).
-   *Question for llm fu/Michael: what did "and transcribe where relevant" mean? If it is speaker identification, that is a
-   separate design.*
+Michael's answers to the open questions of the first draft, and what each became:
+
+1. **Encryption: the OS keychain's node key plus a random key per voice.** A node whose keychain is unavailable holds no
+   voices and never writes plaintext. Replication between nodes is sealed under the roster's key (SV3).
+2. **Replicate to every inference node** (SV3). Model nodes and app-only devices never hold a clip.
+3. **Guests: never, for any operation.** No per-grant switch.
+4. **Consent basis: `self` only.** The `permission` basis and the speaker name are removed from the design, the API, `ymirctl`
+   and the tests. A request with another basis is refused (`voice-needs-consent`).
+5. **Caps are defaults, and configurable.** 32 voices, 256 MiB in all, 30 s and 30 MiB a clip, 2000 characters of
+   transcript, 90 days of audit log are the defaults; each is a `[voices]` key with a hard upper bound (see
+   [Configuration](#configuration)). Michael may expand them later: raising a key is a config change, no code.
+6. **Transcribe: nothing.** Dropped from the design: no transcriber refers to a stored voice; only speak (text to voice) does;
+   new voices need an explicit clone entry (`voice add`); nothing is cloned implicitly. If "transcribe where relevant" was meant
+   as speaker identification or diarization, that needs a clarified, separate design.
+7. **WAV only on the wire.** Clients (`ymirctl`, Bragi) convert other formats with `weirdnet-media`/ffmpeg before they upload,
+   so no node runs ffmpeg on an uploaded clip. `ymirctl voice add` does this itself (it needs `ffmpeg` only when the clip is
+   not already a 16-bit PCM WAV).
+8. **No download of a clip.** The API never returns audio. The owner keeps the original file; to preview a voice they speak
+   with it. (The first draft's recommendation; it was not contradicted, and it is built that way.)
+9. **Names:** 1 to 64 characters of letters, digits, spaces and `_ . -`, unique ignoring case, and not shaped like a voice id.
+   Descriptions up to 200 characters. These two are fixed.
+
+### Deviations from the first draft, found while building SV1
+
+- **A file store, not SQLCipher.** The first draft put voices in an encrypted `weirdnet-storage` database. Ymir has no keyring
+  or storage integration of its own yet, and SQLCipher would have pulled a vendored OpenSSL and a large dependency tree into
+  `ymird`. SV1 uses one sealed file pair per voice and a sealed audit log instead (below), with the node key held through the
+  `keyring-core` crate (Keychain, Credential Manager, Secret Service). The sealed-file format is also what SV3 replicates.
+- **Delete is "overwrite and unlink", not key destruction.** The first draft said deleting a voice destroys its key so old
+  copies become unreadable. That does not hold: the per-voice key is wrapped by the node key in the same file, and the node key
+  stays. A delete overwrites the clip and record with zeros, flushes and unlinks them. The per-voice key still pays for itself:
+  it binds each file to its voice id (a file moved onto another voice does not open) and gives SV3 something to ship to a
+  replica without handing over the node key. Copies of the folder taken before a delete (a backup, an old sync page) stay
+  readable by anyone holding the node key, as with any encrypted store; `voice rm` is not a way to recall a backup.
+- **The `ymirctl status` voices line is not built.** Reading the keychain on every `status` would prompt on desktops; `voice
+  list` reports the store's state (`ready` or `unavailable` with the reason) instead.
+
+### Configuration
+
+`[voices]` in `node.toml`. Every key is optional; a value outside its bounds stops `ymird` and `ymirctl` from loading the
+config with a message naming the key. A change applies to voices added afterwards (a voice already stored stays).
+
+| Key | Default | Hard bounds | Meaning |
+|---|---|---|---|
+| `store` | `"auto"` | `auto`, `off` | `auto`: held when the node has the inference role and the OS keychain gives it a key. `off`: this node holds none |
+| `max_voices` | 32 | 1 to 256 | Voices on this node |
+| `max_total_mib` | 256 | 1 to 4096 | All clips together; at least `max_reference_mib` |
+| `max_reference_seconds` | 30 | 1 to 300 | One clip's length |
+| `max_reference_mib` | 30 | 1 to 30 | One clip's size; 30 MiB is infer/2's own `MAX_REFERENCE_BYTES`, above which no node takes a clip |
+| `max_ref_text_chars` | 2000 | 1 to 20000 | A transcript |
+| `audit_days` | 90 | 1 to 3650 | How long the audit log keeps rows |
+
+```toml
+[voices]
+max_voices = 64
+max_reference_seconds = 120
+```
+
+A model's own limits still apply when it is used: a clip longer than a model's `max_reference_seconds` is kept and refused for
+that model (`voice-clip-too-long-for-model`).
 
 ## Data model
 
-A voice is one sealed record pair in the `ymir.voices` sync type, record ids `voice/<id>/meta` (a JSON register) and
-`voice/<id>/clip` (one chunked sealed value). Both are last-writer-wins by hybrid logical clock, like conversations.
+On a node a voice is one sealed file pair (`voice_<id>.meta`, a JSON record, and `voice_<id>.clip`, the WAV; see
+[Storage](#storage-and-encryption-at-rest)). In SV3 the same pair replicates as the sealed sync type `ymir.voices`, record ids
+`voice/<id>/meta` and `voice/<id>/clip`, last-writer-wins by hybrid logical clock, like conversations. The JSON below is the
+record as stored today.
 
 ```jsonc
 // voice/<id>/meta  (JSON, sealed)
@@ -70,24 +121,22 @@ A voice is one sealed record pair in the `ymir.voices` sync type, record ids `vo
   "name": "Dad",                         // 1-64 chars, unique ignoring case within the pool
   "description": "reading, living room", // optional, 0-200 chars
   "created_at": 1764620000000,           // Unix ms
-  "created_by": {"peer": "12D3...", "device": "Michael's iPhone", "user": "08e2b657..."},
+  "created_by": {"device": "Michael's iPhone"},   // the node that added it (SV3 adds peer and user)
   "updated_at": 1764620000000,
   "audio": {"format": "wav", "duration_ms": 18400, "bytes": 882044, "sample_rate": 24000, "channels": 1},
   "ref_text": "optional transcript of the clip",     // 0-2000 chars; content, never logged
   "consent": {
     "confirmed": true,
-    "basis": "self",                      // "self" | "permission"
-    "speaker_name": null,                 // required when basis = "permission"
+    "basis": "self",                      // the only basis: the voice is the owner's own
     "statement_version": 1,               // the wording the client showed (served by the list call)
     "at": 1764620000000,
-    "by_peer": "12D3...",
     "withdrawn_at": null                  // set by PATCH; the voice is then "disabled"
   },
-  "use_count": 0, "last_used_at": null,   // updated at most once a minute (not per request, to limit writes)
-  "key_wrapped": "base64"                 // the clip's random 256-bit key, wrapped by the node database (see Encryption)
+  "use_count": 0, "last_used_at": null,   // rewritten on each use
 }
-// deleted: the same record id overwritten with {"v":1,"id":"voice_...","deleted_at":1764630000000}; ref_text, key_wrapped
-// and the clip value are dropped. Records are never removed, so the deletion syncs (as unshare does for guest grants).
+// The record sits inside the sealed file with the voice's own key; the file also holds that key, wrapped by the node key.
+// deleted (SV1): the clip and record files are overwritten with zeros and unlinked; the audit log keeps id, name and when.
+// deleted (SV3): the record id is overwritten with {"v":1,"id":"voice_...","deleted_at":...} and syncs as a tombstone.
 ```
 
 Derived, never stored: `state` (`ready`, or `disabled` when consent is withdrawn), `usable_with` (speech models in the
@@ -103,53 +152,56 @@ copy of any synthesized audio.
 
 ## Storage and encryption at rest
 
-**Location.** On a node with the inference role, in `<home>/state/voices.db` (an encrypted `weirdnet-storage` database, mode
-0600, inside the 0700 `state/`), the same facility that holds `ymir.context` replicas. Replication is the sealed sync type
-`ymir.voices`: pages sealed under the roster's `SyncKey`, pulled on every sync pass (`[network] sync_secs`, default 30), only
-by devices granted the type. `--service inference` grants it (with `ymir.pool` and `ymir.context`); `--service model` and
-app-only devices (Bragi) do not configure it, so they never pull a clip. Eviction never applies to it (a voice is at most 30
-MiB, and all of them at most 256 MiB).
+**Location.** On a node with the inference role (and `[voices] store = "auto"`), in `<home>/state/voices/` (mode 0700, every
+file 0600), inside the 0700 `state/`:
 
-`[voices]` in `node.toml` (new): `store = "auto" | "off"` (auto: held when the node has the inference role and a database
-key), `max_voices = 32`, `max_total_bytes = 268435456`, `audit_days = 90`.
+| File | Holds |
+|---|---|
+| `voice_<id>.meta` | `YVM1`, the voice's random 256-bit key sealed under the node key, then the record JSON (name, description, transcript, consent, counters) sealed under the voice's key |
+| `voice_<id>.clip` | `YVC1`, then the WAV sealed under the voice's key |
+| `audit.log` | One hex line per row, each a JSON audit row sealed under a key derived from the node key |
+| `keycheck` | A sealed constant that tells a wrong node key from a damaged voice |
 
-**Options for the key (recommend A with per-voice keys):**
+Sealing is XChaCha20-Poly1305 with a random 192-bit nonce per seal. The associated data names the purpose and the voice id, so
+a file moved onto another voice, or a record swapped for another's, fails to open. Writes go to a temporary file and rename.
+Nothing readable is on disk: no `RIFF` marker, no name, no transcript, no consent text (a test reads every byte of the folder).
 
-| | How | For | Against |
-|---|---|---|---|
-| **A. Node key from the OS keyring** (recommended) | The database key `weirdnet-keys` already keeps for the node; each voice's clip is also sealed with its own random key stored in the meta record | No new key to manage or lose beyond what contexts already need; headless-safe where the keyring works; per-voice keys make delete destroy the key, so copies in backups and old sync pages are unreadable | A node whose keyring is wiped loses its replica (it rebuilds from another inference node; if none has it, the voice is gone and is re-added) |
-| B. A separate pool "voice key", wrapped to each inference node | One more key, rotated on its own | The sync grant could not read clips without it, so even a full device that did not get the key cannot | New key distribution and rotation machinery in `weirdnet-sync`/`weirdnet-keys`; not worth it for audio the owner's own devices may already read |
-| C. A passphrase typed at start | Key derived from it | Nothing at rest without the owner present | ymird cannot start headless (alien-blue, m1/m2, starbase run unattended); rejected |
-| D. A key file in `state/` | 0600 file next to the database | Works with no keyring | Same disk, same attacker: encryption in name only. Allowed only as an explicit `[voices] key_file = true`, never the silent fallback |
+**The node key.** One random 256-bit key per node, held in the OS keychain (service `ymir`, entry `voices-node-key`) through
+`keyring-core` and its native stores (macOS Keychain, Windows Credential Manager, Secret Service on Linux). It is created when
+the first voice is added and asked for only when a voice command or a stored-voice speech runs: a node that never touches a
+voice never talks to the keychain, so a headless box with no Secret Service starts as it always did.
 
-**No key, no store.** If `weirdnet-keys` cannot give the node a key, the node holds no voices: `store` is off for it,
-create is refused there (`voice-store-unavailable`), list reports `store.state = "unavailable"` with the reason, and speaking
-by reference goes to a node that holds them. It never falls back to plaintext. `ymirctl status` shows "voices: unavailable
-(no database key)".
+**No key, no store.** If the keychain cannot give the node a key, the node holds no voices: `voice add` is refused
+(`voice-store-unavailable`, with the keychain's reason) and **nothing is written**, `voice list` reports `store.state =
+"unavailable"` with the reason, and speaking by reference fails with the same code. It never falls back to plaintext. A
+keychain that lost its key while voices exist is refused too (no new key is made over existing voices), and so is a key that
+does not open them (`keycheck`). Options the first draft weighed and rejected: a passphrase (ymird could not start headless),
+a key file in `state/` (same disk, same attacker; encryption in name only), a pool voice key (new key-distribution machinery).
 
-**Delete.** A delete writes the tombstone (the clip's value dropped, `key_wrapped` and `ref_text` removed), and the node runs
-`PRAGMA secure_delete` and truncates the freed pages for that database (the same setting is applied to the whole file). Nodes
-learn the tombstone on their next sync and do the same. A node that is offline until later keeps serving the voice until it
-syncs, as a guest grant revocation lags until a node learns it; the owner can end it at once by deleting on that node
-(`ymirctl --node`) or taking the node out of the pool.
+**Delete.** `voice rm` overwrites the clip and the record with zeros, flushes, and unlinks them. The audit log keeps that it
+happened (id, name, when), never the clip or transcript. In SV3 a delete also writes a tombstone that syncs; a node offline
+until later keeps serving the voice until it syncs, as a guest grant revocation lags until a node learns it, and the owner
+can end it at once by deleting on that node or taking the node out of the pool.
 
-**What a full device could read.** Any of the owner's devices holding the roster seed holds the `SyncKey` and could unseal a
-pulled page. The grants decide who pulls; they are not a second cryptographic boundary. That is the owner's own devices, the
-same trust as conversations, and the reason B is not recommended.
+**What a full device could read** (SV3). Any of the owner's devices holding the roster seed holds the `SyncKey` and could
+unseal a pulled page. The grants decide who pulls; they are not a second cryptographic boundary. That is the owner's own
+devices, the same trust as conversations. Replication grants (`--service inference`; not `--service model`, not app-only
+devices) are the SV3 design as before: pages sealed under the roster's `SyncKey`, pulled on every sync pass (`[network]
+sync_secs`, default 30).
 
 ## Consent model
 
-- **Creating** needs `consent.confirmed = true` and a `basis`: `"self"` (this is my voice) or `"permission"` (the speaker
-  agreed; `speaker_name` required). The client must show the statement that the list call serves as `consent_statement`
-  (`version`, `text`) and send back the `version` it showed. Ymir stores who confirmed (device and user), when, the basis and
-  the version; it does not try to verify the claim (it cannot).
+- **Creating** needs `consent.confirmed = true`, `consent.basis = "self"` and the `statement_version` of the current wording.
+  The client must show the statement that the list call serves as `consent_statement` (`version`, `text`: "I confirm this is
+  my own voice, and I will not use a clone of it to deceive anyone.") and send back the `version` it showed. Ymir stores
+  the basis, the version and when; it does not try to verify the claim (it cannot). Any other basis, an unconfirmed flag or
+  another version is refused with `voice-needs-consent` and nothing is stored.
 - **Each use** re-reads the record. `state = disabled` (consent withdrawn) is refused with `voice-consent-withdrawn`. The
   per-request `consent: true` of an inline clone is replaced by the stored record: ymird builds the request to the model node
   with `consent: true` only when the record is confirmed and not withdrawn.
-- **Withdrawing** is `PATCH {"consent": {"withdrawn": true}}`: the voice stays but is refused until re-confirmed with a
-  fresh `{"consent": {"confirmed": true, "basis": ..., "statement_version": ...}}`. **Delete** is the permanent form.
-- The consent record is kept with the voice and in the audit log after a delete (the audit row keeps id, name, basis,
-  speaker name, who and when; never the clip or transcript).
+- **Withdrawing** is `ymirctl voice disable`: the voice stays but is refused until re-confirmed with `voice enable
+  --consent-self` (a fresh confirmation of the current statement). **Delete** is the permanent form.
+- The audit log keeps, after a delete, the id, name, who and when; never the clip or transcript.
 
 ## Access control
 
@@ -165,6 +217,10 @@ training); (2) `InferenceHost::open_speak` checks `identify(caller)` and refuses
 stored reference is resolved on the inference node after admission, never on the client.
 
 ## API
+
+**Status:** the wire protocol and HTTP below are SV3/SV4 and not built. What SV2 built is the same operations on `ymird`'s private
+control socket (`ControlRequest::Voice` and `VoiceAdd`, answered in `ControlResponse.voices`) with the same field names, error
+codes and rules; the JSON here is the shape the wire protocol will carry.
 
 Three surfaces, one set of documents. **Wire:** Weirdnet protocol `/ymir/voices/1` between the owner's devices (CBOR carrying
 the JSON below), which Bragi and ymird use. **Control:** `ControlRequest::Voice*` on the ymird socket, for ymirctl and MCP.
@@ -185,7 +241,7 @@ Errors are JSON `{"error": {"code": "voice-name-taken", "message": "..."}}` with
   "audio": "<base64 of a WAV>",
   "format": "wav",
   "ref_text": "The transcript, if you have it.",
-  "consent": { "confirmed": true, "basis": "permission", "speaker_name": "Dad", "statement_version": 1 }
+  "consent": { "confirmed": true, "basis": "self", "statement_version": 1 }
 }
 ```
 
@@ -206,7 +262,7 @@ Errors are JSON `{"error": {"code": "voice-name-taken", "message": "..."}}` with
     "created_by": { "device": "Michael's iPhone" },
     "audio": { "format": "wav", "duration_ms": 18400, "bytes": 882044, "sample_rate": 24000, "channels": 1 },
     "has_ref_text": true,
-    "consent": { "confirmed": true, "basis": "permission", "speaker_name": "Dad", "statement_version": 1, "at": 1764620000000, "withdrawn_at": null },
+    "consent": { "confirmed": true, "basis": "self", "statement_version": 1, "at": 1764620000000, "withdrawn_at": null },
     "usable_with": ["qwen3-tts-1.7b-base", "qwen3-tts-0.6b-base", "voxcpm2"],
     "use_count": 0,
     "last_used_at": null,
@@ -216,11 +272,11 @@ Errors are JSON `{"error": {"code": "voice-name-taken", "message": "..."}}` with
 ```
 
 The call returns when the voice is stored on the node that took it (and visible to it); `replicas.held` rises as the other
-inference nodes sync. Errors: `400 voice-bad-name` (empty, over 64 chars, or characters outside letters, digits, spaces and
-`_ . -`), `400 voice-bad-audio` (not a WAV Ymir can read: 16-bit PCM, 1 or 2 channels, 8 to 48 kHz), `400 voice-too-long`
-(over the cap in `limits.max_reference_seconds`), `413 voice-too-large` (over `max_reference_bytes`; the request cap is the
-bridge's), `400 voice-needs-consent` (`confirmed` not true, or `basis` missing, or `speaker_name` missing for
-`permission`, or `statement_version` not the current one), `409 voice-name-taken`, `409 voice-limit` (count or total bytes),
+inference nodes sync. Errors: `400 voice-bad-name` (empty, over 64 chars, characters outside letters, digits, spaces and
+`_ . -`, or shaped like a voice id), `400 voice-bad-audio` (not a WAV Ymir can read: 16-bit PCM, 1 or 2 channels, 8 to 48 kHz), `400 voice-too-long`
+(over `limits.max_reference_seconds`), `413 voice-too-large` (over `max_reference_bytes`; the request cap is the
+bridge's), `400 voice-needs-consent` (`confirmed` not true, `basis` not `self`, or `statement_version` not the current one),
+`400 voice-bad-text` (a transcript over `limits.max_ref_text_chars`), `409 voice-name-taken`, `409 voice-limit` (count or total bytes),
 `403 voice-owner-only`, `503 voice-store-unavailable`.
 
 ### List
@@ -231,13 +287,13 @@ bridge's), `400 voice-needs-consent` (`confirmed` not true, or `basis` missing, 
 {
   "voices": [ { "id": "voice_7k3q9d2m4x8w5n6p", "name": "Dad", "clone": true, "stored": true, "state": "ready",
                 "audio": { "format": "wav", "duration_ms": 18400, "bytes": 882044, "sample_rate": 24000, "channels": 1 },
-                "has_ref_text": true, "consent": { "confirmed": true, "basis": "permission", "speaker_name": "Dad",
+                "has_ref_text": true, "consent": { "confirmed": true, "basis": "self",
                 "statement_version": 1, "at": 1764620000000, "withdrawn_at": null },
                 "usable_with": ["voxcpm2"], "created_at": 1764620000000, "updated_at": 1764620000000,
                 "use_count": 3, "last_used_at": 1764700000000, "replicas": { "held": 2, "inference_nodes": 2 } } ],
   "limits": { "max_voices": 32, "max_total_bytes": 268435456, "max_reference_seconds": 30,
-              "max_reference_bytes": 31457280, "name_max": 64, "description_max": 200, "ref_text_max_chars": 2000 },
-  "consent_statement": { "version": 1, "text": "I confirm this is my own voice, or that the speaker has given me permission to clone it, and I will not use it to deceive anyone." },
+              "max_reference_bytes": 31457280, "max_ref_text_chars": 2000 },   // the node's [voices] settings
+  "consent_statement": { "version": 1, "text": "I confirm this is my own voice, and I will not use a clone of it to deceive anyone." },
   "store": { "state": "ready", "reason": null }
 }
 ```
@@ -251,7 +307,7 @@ translate it but must send back its `version`.
 
 - `GET /v1/voices/stored/{id-or-name}`: the voice as in create, plus `ref_text`. `404 voice-not-found`.
 - `PATCH /v1/voices/stored/{id}`: any of `name`, `description`, `ref_text` (`null` clears it), `consent`:
-  `{"withdrawn": true}` to disable, or a full `{"confirmed": true, "basis": ..., "speaker_name": ..., "statement_version": ...}`
+  `{"withdrawn": true}` to disable, or a full `{"confirmed": true, "basis": "self", "statement_version": ...}`
   to re-enable. The audio cannot be replaced; create a new voice. Returns the voice. Errors as for create, plus
   `404 voice-not-found`.
 - `DELETE /v1/voices/stored/{id}` returns `200 {"deleted": "voice_7k3q9d2m4x8w5n6p", "at": 1764630000000}`; a second delete
@@ -297,44 +353,52 @@ translate it but must send back its `version`.
 Each model that clones lists the stored voices it can use under `stored_voices` (others have `[]`), every entry carrying
 `"clone": true` as the marker, so a picker shows a preset and a cloned voice differently. A `state: "disabled"` voice is listed
 (greyed, with a way to re-enable) but is not selectable. The flat `stored_voices` is for the clone-voice screen. The screen
-needs: list, create (record or pick a WAV; Bragi converts other formats first; show `consent_statement`; ask for basis and a
-speaker name), rename/edit, disable/enable, delete with confirmation, and a "preview" button that calls `/v1/audio/speech`
+needs: list, create (record or pick a WAV; Bragi converts other formats first; show `consent_statement`; confirm it is the user's own voice), rename/edit, disable/enable, delete with confirmation, and a "preview" button that calls `/v1/audio/speech`
 with `{"stored": id}`.
 
 ### ymirctl
 
-`ymirctl voices [MODEL]` stays as it is (the speakers' profiles). Stored voices get their own group, `ymirctl voice`:
+`ymirctl voices [MODEL]` stays as it is (the speakers' profiles). Stored voices get their own group, `ymirctl voice` (built in
+SV2; it talks to the running `ymird`'s private control socket, so it acts on this node's store):
 
 ```
-ymirctl voice add NAME --audio FILE [--text T | --text-file F] [--desc D] (--consent-self | --consent-permission "SPEAKER")
-ymirctl voice list [--json]
+ymirctl voice add NAME --audio FILE [--text T | --text-file F] [--desc D] --consent-self
+ymirctl voice list [--json]                    # the voices, the caps in force and the store's state; no transcripts
 ymirctl voice show ID|NAME [--json]            # includes the transcript
-ymirctl voice edit ID|NAME [--name N] [--desc D] [--text T | --clear-text]
+ymirctl voice edit ID|NAME [--name N] [--desc D] [--text T | --text-file F | --clear-text]
 ymirctl voice disable ID|NAME
-ymirctl voice enable ID|NAME (--consent-self | --consent-permission "SPEAKER")
-ymirctl voice rm ID|NAME [--yes]               # asks first unless --yes; permanent
+ymirctl voice enable ID|NAME --consent-self
+ymirctl voice rm ID|NAME [--yes]               # asks for the name first unless --yes; with no terminal it refuses; permanent
 ymirctl voice audit [ID|NAME] [--since 7d] [--json]
-ymirctl speak "text" --voice-id ID|NAME        # (alias --stored) instead of --ref-audio
+ymirctl speak "text" --voice-id ID|NAME        # (alias --stored) instead of --ref-audio, --voice or --design
 ```
 
-`add` converts a non-WAV file with ffmpeg through `weirdnet-media`'s hardened runner (it needs `ffmpeg` on the machine
-running ymirctl) and refuses clips over the cap before sending. It prints the consent statement and requires one of the two
-consent flags; there is no interactive "yes" to hit by accident. `--node PEER` runs any of these against a named inference
-node. MCP: `voices_stored` (read-only, no transcript), `voice_add` and `voice_rm` (mutating: refused under `--read-only`, behind
-the `confirm` gate, `voice_add` also needs `consent`), `voice_edit`; `ymir_speak` takes `stored_voice`. No MCP tool returns
-audio or a transcript of a stored voice.
+`add` prints the consent statement and requires `--consent-self`; there is no interactive "yes" to hit by accident and no
+other basis. A clip that is not a 16-bit PCM WAV is converted with ffmpeg through `weirdnet-media`'s hardened runner (24 kHz
+mono; it needs `ffmpeg` on the machine running ymirctl); the node refuses clips over its caps. `speak --voice-id` first looks
+the voice up, so an older `ymird` (which would ignore the unknown field and speak in the model's default voice) is refused with
+"update it", and a disabled voice is refused with its reason; the speech then names the voice by id. Naming a model that cannot
+use the voice fails with `model-cannot-clone`, `voice-needs-text` or `voice-clip-too-long-for-model` (the voice is kept).
+`--node PEER` (running any of these against a named inference node) comes with SV3.
+
+MCP (built in SV2, `ymir_` prefix like every Ymir tool): `ymir_voices_stored` (read-only; never a transcript), `ymir_voice_add`,
+`ymir_voice_edit` and `ymir_voice_rm` (mutating: hidden under `--read-only`, each behind `confirm: true`; `ymir_voice_add` also
+needs `consent: true`, to be passed only after the user confirmed the voice is their own, and reads its clip only from a file
+under the allowed roots or as base64, never a URL); `ymir_speak` takes `stored_voice`. No MCP tool returns audio of a stored
+voice or its transcript; `ymir_speak` returns the speech it made, as before. Disable and enable stay CLI-only.
 
 ## Logging and audit
 
 - **Never logged, anywhere (ymird, ymirctl, MCP, engines' command lines):** clip bytes, base64 of them, `ref_text`, the
   description, synthesized text or audio. The clip goes to the engine only as the request body; no temp file (the existing
   in-memory handling). Engine logs are the engine's own: Ymir never starts an engine with a flag that logs request bodies.
-- **Logged (info):** operation, voice id (not the name), caller peer id, result code, byte count, duration.
-- **Audit log:** an append-only table `voice_audit` in the same encrypted database, replicated as sealed records
-  `voice/_audit/<hlc>`: `create`, `edit`, `disable`, `enable`, `delete`, and `use` (one row per speak request: voice id,
-  calling device, the model and node it ran on, input character count, time). Rows keep id, name, basis and speaker name for
-  create/delete, and no text or audio. `ymirctl voice audit` reads it; rows older than `[voices] audit_days` (90) are dropped
-  by a node on write. `last_used_at` and `use_count` in the meta record update at most once a minute.
+- **Logged:** nothing about a voice in SV1/SV2 beyond the control socket's own debug lines (which carry no request content). SV3
+  logs at info: operation, voice id (not the name), caller peer id, result code, byte count, duration.
+- **Audit log:** `audit.log` in the store (sealed, above; SV3 replicates it as sealed records `voice/_audit/<hlc>`): `create`,
+  `edit`, `disable`, `enable`, `delete`, and `use` (one row per speak request: voice id, the model and node it ran on, input
+  character count, time; a long text spoken in pieces is one row per piece). Create and delete rows keep the voice's name, and
+  no row holds text, a transcript or audio. `ymirctl voice audit` reads it; rows older than `[voices] audit_days` (90) are dropped
+  on write. `last_used_at` and `use_count` in the record are rewritten on each use.
 - A log-capture test asserts the first rule on every path (below).
 
 ## Placement and sync across nodes
@@ -346,7 +410,7 @@ audio or a transcript of a stored voice.
   model node by the existing placement (`Catalog::route_speak` with needs built from the clip: duration, bytes, transcript
   present), and sends the clip with the request. A voice has no affinity to a model node; model nodes and M6 placement or
   fencing see only an ordinary inline clone.
-- **Writes:** on the node the client reached; replication follows on the sync pass (about 30 s). A request landing on a node
+- **Writes:** on the node the client reached (SV1/SV2: the node whose control socket is used, and the only holder); replication follows on the sync pass (about 30 s). A request landing on a node
   that has not received the voice answers `voice-not-synced` (retryable), and the client's pool failover tries another inference
   node first.
 - **Deletes and withdrawals** are records like any other: a tombstone or `withdrawn_at` syncs, and each node re-reads the
@@ -371,52 +435,58 @@ document; DESIGN.md gains the voices section.
 Each is built and tested on mocks and in-process transports only. Nothing runs against a real engine or on a Ymir node
 (Michael, 2026-12-01: don't test on our machines); live checks are for a machine Michael names.
 
-1. **SV1: store and rules (`ymir-core::voices`).** Types, name/consent/cap validation, WAV probe in Rust, the encrypted
-   store with per-voice keys, tombstones with secure delete, the audit table, `[voices]` config, the `ymirctl status` line.
-   No network. *Done when:* units and the encryption tests below pass.
-2. **SV2: control socket, `ymirctl voice`, MCP, and speak by reference through ymird.** `ControlRequest::Voice*`;
-   `SpeakJob.stored` resolved by ymird into an inline clone; `ymirctl speak --voice-id`; MCP tools. Works on a node that holds
-   the store; no Weirdnet change. *Done when:* the e2e with the mock engine shows the clip reaching the mock llama-server and
-   vLLM-Omni as `speaker_ref_b64` / a `data:` URL, and the refusals below.
-3. **SV3: `/ymir/voices/1` and replication.** The roster-only protocol (create, list, get, patch, delete, plus an
+1. **SV1: store and rules (`ymir-core::voices`). Built 2026-12-01.** Types, name/consent/cap validation, the WAV probe, the
+   encrypted store with per-voice keys, secure delete, the audit log, the `[voices]` config with its hard bounds. No network.
+   Deviations from the first draft are listed under Decisions (file store, delete semantics, no status line).
+2. **SV2: control socket, `ymirctl voice`, MCP, and speak by reference through ymird. Built 2026-12-01.**
+   `ControlRequest::Voice` and `VoiceAdd`; `SpeakJob.stored` resolved by ymird into an inline clone; `ymirctl speak --voice-id`;
+   MCP tools. Works on a node that holds the store; no Weirdnet change. The e2e with the mock engine (vLLM-Omni flavor) shows
+   the stored clip and transcript reaching the engine as the `data:` reference an inline clone sends (compared by hash),
+   and the refusals. The llama-server flavor's `speaker_ref_b64` path is covered by the existing inline-clone tests: the mock
+   llama-server cannot be given a cloning profile without a real projector header (the catalog derives it from one).
+3. **SV3: `/ymir/voices/1` and replication.** Not built. The roster-only protocol (create, list, get, patch, delete, plus an
    inference-node-to-inference-node fetch of a missing voice), the sealed `ymir.voices` type, `--service` grants,
-   `replicas`, `voice-not-synced`. *Done when:* two in-process inference nodes and an app node replicate, delete and refuse a
-   guest.
-4. **SV4: speak by reference on the wire.** Needs W1 (and W2 for the bridge): `Voice::Stored` resolved in `open_speak`,
-   `guest-voice`, `Done` meta, routing from clip needs. *Done when:* an app-only client speaks with a stored voice through an
-   inference node and a mock model node, a guest is refused, and the model node never sees `Voice::Stored`.
-5. **SV5: Bragi.** The clone-voice screen, `GET /v1/voices` additions, the `/v1/voices/stored` HTTP in `bragi serve`,
-   `voices` MCP tools in bragi-mcp. Bragi's own tests; a Bragi owner writes it against this document.
-6. **SV6: hardening and docs.** Log-capture test on every path, key-loss behavior, backup/restore note (the store is not in
-   `state/` backups unless the key is), audit retention, the DESIGN.md and audio.md edits, an operator page, the
-   compatibility rows. A real-model run (VoxCPM2 and Qwen3-TTS Base cloning from a stored voice) only on a machine Michael
-   names.
+   `replicas`, `voice-not-synced`, `--node`. *Done when:* two in-process inference nodes and an app node replicate, delete and
+   refuse a guest.
+4. **SV4: speak by reference on the wire.** Not built. Needs W1 (and W2 for the bridge): `Voice::Stored` resolved in
+   `open_speak`, `guest-voice`, `Done` meta, routing from clip needs. *Done when:* an app-only client speaks with a stored
+   voice through an inference node and a mock model node, a guest is refused, and the model node never sees `Voice::Stored`.
+5. **SV5: Bragi.** Not built. The clone-voice screen, `GET /v1/voices` additions, the `/v1/voices/stored` HTTP in `bragi
+   serve`, `voices` MCP tools in bragi-mcp. Bragi's own tests; a Bragi owner writes it against this document.
+6. **SV6: hardening and docs.** Partly: the log-capture test (every SV1/SV2 path) and key-loss behavior are in. Left: a
+   backup/restore note (the store is not usable from a backup without the keychain key), the operator page, the compatibility
+   rows, the DESIGN.md/audio.md pointers (done with SV2), and a real-model run (VoxCPM2 and Qwen3-TTS Base cloning from a
+   stored voice) only on a machine Michael names.
 
 ## Tests
 
-- **Units (SV1):** names (length, characters, case-insensitive uniqueness, the `(2)` rename on merge); consent state machine
-  (create, withdraw, re-enable needs a fresh statement version, delete keeps the audit row); caps (30 s, 30 MiB, 32 voices,
-  256 MiB, transcript length); the WAV probe on hostile input (truncated header, wrong `data` size, 24-bit, 8 channels,
-  `RIFF` lying about length); tombstone and HLC merge (create/delete/create-again with the same name; concurrent same-name
-  creates); `usable_with` against catalog profiles (needs text, max reference seconds).
-- **Encryption (SV1):** the raw `voices.db` bytes contain no `RIFF`/`WAVE` marker, no transcript and no name; a wrong key does
-  not open it; after delete a unique byte pattern from the clip is absent from the file and its `-wal`; a second database
-  holding the same voice under another key cannot unseal the first's clip; a node with no key reports `store.unavailable` and
-  refuses create without writing a file.
-- **Control, CLI, MCP (SV2):** `ymirctl voice add/list/show/edit/disable/enable/rm/audit` against an in-process ymird; `rm`
-  without `--yes` and no terminal refuses; `add` without a consent flag refuses; `--read-only` MCP refuses `voice_add` and
-  `voice_rm`; no MCP result carries audio or a stored transcript; the socket is 0700.
-- **Speak e2e (SV2, SV4):** `speak_e2e.rs` additions with the mock engine: a stored voice on both flavors (the engine sees the
-  same bytes as an inline clone and `ref_text` as `speaker_ref_text`/`ref_text`), `cache_salt` still per request, withdrawn →
-  `voice-consent-withdrawn`, deleted → `voice-not-found`, a model without clone → `model-cannot-clone`, transcript required and
-  absent → `voice-needs-text`, clip longer than the profile's reference limit → `voice-clip-too-long-for-model`, name and id
-  both resolve, id wins over a name that equals another voice's id; no clip, transcript or description in the log capture;
-  inline cloning unchanged (a regression test with the stored feature off).
-- **Pool (SV3, SV4):** `pool_sharing.rs`: a guest dialing `/ymir/voices/1` is refused and a guest speaking with `{"stored"}` gets
-  `guest-voice`, also with a `clone = true` grant; the owner's devices succeed. Two inference nodes plus an app node: create on
-  one, list on the other within a sync pass, delete on one refuses on the other after the pass, a node with `store = "off"` is
-  skipped, a node that has not synced answers `voice-not-synced` and the client's second attempt succeeds, an old node (type
-  unconfigured) is skipped and counted out of `replicas.inference_nodes`.
+- **Units (SV1, `voices::tests`):** names (length, characters, case-insensitive uniqueness, id-shaped names refused); consent
+  state machine (create needs `self`, a fresh confirmation to re-enable, `permission` and an unconfirmed flag refused, delete
+  keeps the audit row); caps (seconds, bytes, voice count, total bytes, transcript length) with configured values; the
+  `[voices]` bounds and unknown keys (`permission`, `speaker_name`) refused; the WAV probe (not a WAV, 3 channels, 4 kHz and
+  96 kHz, 8-bit, under half a second); audit retention; a file moved onto another voice does not open.
+- **Encryption (SV1):** every byte of the folder holds no `RIFF`, name, description, transcript or consent text, files are 0600
+  and the folder 0700; a different key does not open the voices and a lost key makes no new one; a node with no key reports
+  `unavailable` and refuses `add` without writing a file; debug output carries no clip, transcript or key. Keys come from an
+  in-memory provider: no test touches an OS keyring.
+- **Control, CLI, MCP (SV2, `voices_cli.rs`):** `ymirctl voice add/list/show/edit/disable/enable/rm/audit` against an
+  in-process control socket; `rm` without `--yes` and no terminal refuses; `add` without `--consent-self` refuses and
+  `--consent-permission` does not exist; `--read-only` MCP hides `ymir_voice_add`, `ymir_voice_edit` and `ymir_voice_rm`, and
+  each needs `confirm` (add also `consent`); no MCP result carries audio or a stored transcript; a log capture at TRACE over
+  every flow holds no clip, transcript or description; a node with no store, or no key, says why.
+- **Speak e2e (SV2, `voices_cli.rs` over the mock pool, `voices_e2e.rs` over a real ymird with the mock engine):** a stored
+  voice reaches the speaker as the inline clone an inline request builds (same bytes, transcript, `consent: true`), by name and
+  by id, once per piece of a long text; routing sees the clone; a voice and a voice of its own in one request are refused;
+  withdrawn → `voice-consent-withdrawn`, deleted → `voice-not-found`, a model without clone → `model-cannot-clone`,
+  transcript required and absent → `voice-needs-text`, clip longer than the profile's reference limit →
+  `voice-clip-too-long-for-model`; the mock engine records hashes of the reference and transcript it got and they match the
+  stored ones; `store = "off"` leaves inline cloning unchanged and makes no key and no folder; the caps in `node.toml` apply.
+- **Pool (SV3, SV4), not built:** `pool_sharing.rs`: a guest dialing `/ymir/voices/1` is refused and a guest speaking with
+  `{"stored"}` gets `guest-voice`, also with a `clone = true` grant; the owner's devices succeed. Two inference nodes plus an
+  app node: create on one, list on the other within a sync pass, delete on one refuses on the other after the pass, a node with
+  `store = "off"` is skipped, a node that has not synced answers `voice-not-synced` and the client's second attempt succeeds,
+  an old node (type unconfigured) is skipped and counted out of `replicas.inference_nodes`; concurrent same-name creates merge
+  with the `(2)` rename.
 - **Never in CI or on a node:** real-engine runs, live GPU. Mock speakers only.
 
 ## Weirdnet requests (for the Weirdnet Lead Developer)
@@ -434,13 +504,9 @@ All additive and `#[non_exhaustive]`; nothing here blocks SV1 to SV3.
   up to 32 MiB, and `secure_delete` can be set on the storage database. If either is not so, say which, and the clip size cap
   or the delete rule moves.
 
-## Open questions for Michael
+## Still open
 
-1. Keyring-held key with per-voice keys (A, recommended) or something stronger (B) or a key file on headless nodes (D)?
-2. Replicate to every inference node (recommended), or one home node?
-3. Guests never (recommended), or an owner-set per-grant list of stored voice ids later?
-4. Is the `permission` basis (someone else's voice, with their name recorded) allowed, or only `self`?
-5. The caps: 32 voices, 256 MiB, 30 s, 30 MiB.
-6. No way to download a clip back (recommended)?
-7. What "and transcribe where relevant" should mean (the design has nothing for it).
-8. Naming: `ymirctl voice` and Bragi's `/v1/voices/stored` for the HTTP; the OpenAI-shaped `/v1/audio/voices` on the bridge later.
+- Naming: `ymirctl voice` and Bragi's `/v1/voices/stored` for the HTTP; the OpenAI-shaped `/v1/audio/voices` on the bridge later
+  (not answered; built as proposed).
+- Whether a pool wants a second, non-owner basis someday, or a per-grant list of stored voices for guests (both decided
+  against for now: `self` only, guests never).

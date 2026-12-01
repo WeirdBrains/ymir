@@ -590,4 +590,5 @@ sampling of [video.md](video.md) joins it.
 - Live speech-to-speech and realtime sessions (vLLM-Omni's WebSocket API): after batch and streaming are solid.
 - Speaker diarization: no target model does it; a transcriber that reports speakers would add a `Segment` field.
 - Voice libraries stored on nodes: absent from this design on purpose (privacy decision above). Michael asked for stored
-  cloned voices on 2026-12-01; the explicit, consent-gated, owner-only design is [stored-voices.md](stored-voices.md).
+  cloned voices on 2026-12-01; the explicit, consent-gated, owner-only design is [stored-voices.md](stored-voices.md) (built
+  on one node in SV1/SV2; replication is not).
