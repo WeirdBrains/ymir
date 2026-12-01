@@ -236,7 +236,8 @@ The same stance as [video.md](video.md#server-side-expansion-opt-in-later), "Ser
   Ymir (the engine may still use only its first 30 s; the profile says so).
 - `consent: true` on every clone request; `ymirctl speak --ref-audio` asks for `--ref-consent` (the caller confirms the
   voice is theirs or they have permission).
-- A clip lives in memory for one request: llama-server gets it as `speaker_ref_b64`, vLLM-Omni as a `data:` URL in
+- A clip lives in memory for one request (a stored voice, [stored-voices.md](stored-voices.md), is the one exception, and only on
+  the owner's inference nodes, encrypted; model nodes still get a clip for one request): llama-server gets it as `speaker_ref_b64`, vLLM-Omni as a `data:` URL in
   `ref_audio`. Ymir never uses vLLM-Omni's `POST /v1/audio/voices` or `custom_voice_dir`, never starts it with
   `--allowed-local-media-path`, and never forwards an `http(s)://` or `file://` reference. Clone requests set
   vLLM-Omni's `cache_salt` to a hash of the request id so no conditioning prefix is shared across callers.
@@ -588,4 +589,5 @@ sampling of [video.md](video.md) joins it.
 
 - Live speech-to-speech and realtime sessions (vLLM-Omni's WebSocket API): after batch and streaming are solid.
 - Speaker diarization: no target model does it; a transcriber that reports speakers would add a `Segment` field.
-- Voice libraries stored on nodes: deliberately absent (privacy decision above).
+- Voice libraries stored on nodes: absent from this design on purpose (privacy decision above). Michael asked for stored
+  cloned voices on 2026-12-01; the explicit, consent-gated, owner-only design is [stored-voices.md](stored-voices.md).
