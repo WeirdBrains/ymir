@@ -41,6 +41,9 @@ use serde::{Deserialize, Serialize};
 pub const UV_PYTHON: &str = "3.12";
 /// What `ymir-install.json` is called, inside the venv.
 pub const RECORD: &str = "ymir-install.json";
+/// What is installed: vLLM with its `audio` extra (librosa, soundfile and the rest the Whisper and Qwen3-ASR
+/// transcribers need to read audio), so a node can take the `transcribe` role with no later `pip install`.
+pub const VLLM_SPEC: &str = "vllm[audio]";
 /// vLLM's nightly wheels (CUDA, x86_64 and aarch64), built from main.
 pub const NIGHTLY_INDEX: &str = "https://wheels.vllm.ai/nightly";
 /// The CUDA vLLM's default nightly wheel is built with: on 2026-11-27 `nightly/` served the same
@@ -246,8 +249,8 @@ pub fn plan(venv: &Path, o: &Options, p: &dyn Probe) -> Result<Plan> {
         bail!("--version `{v}` is not a version like 0.11.0");
     }
     let spec = match &o.version {
-        Some(v) => format!("vllm=={v}"),
-        None => "vllm".into(),
+        Some(v) => format!("{VLLM_SPEC}=={v}"),
+        None => VLLM_SPEC.into(),
     };
     // The nightly, unless a release is pinned or the operator gave an index (ROCm, CPU).
     let nightly = o.version.is_none() && o.index_url.is_none();
@@ -622,13 +625,13 @@ mod tests {
         let p = plan(v, &Options { version: Some("0.34.0".into()), ..Default::default() }, &fake(&["uv", "nvidia-smi"])).unwrap();
         assert_eq!((p.installer, p.accel, p.keep_venv, p.nightly), ("uv", Accel::Cuda, false, false));
         assert_eq!(p.steps[0].to_string(), "/usr/bin/uv venv --python 3.12 /h/engines/vllm");
-        assert_eq!(p.steps[1].to_string(), "/usr/bin/uv pip install --python /h/engines/vllm/bin/python vllm==0.34.0 ray");
+        assert_eq!(p.steps[1].to_string(), "/usr/bin/uv pip install --python /h/engines/vllm/bin/python vllm[audio]==0.34.0 ray");
         // The default is the nightly, for Inkling 2 Mini.
         let p = plan(v, &Options::default(), &fake(&["uv", "nvidia-smi"])).unwrap();
         assert!(p.nightly);
         assert_eq!(
             p.steps[1].to_string(),
-            "/usr/bin/uv pip install --python /h/engines/vllm/bin/python --prerelease=allow --extra-index-url https://wheels.vllm.ai/nightly vllm ray"
+            "/usr/bin/uv pip install --python /h/engines/vllm/bin/python --prerelease=allow --extra-index-url https://wheels.vllm.ai/nightly vllm[audio] ray"
         );
         assert_eq!((p.driver_cuda, p.torch_backend.as_deref()), (Some((13, 0)), None), "CUDA 13 driver: PyPI's cu130 PyTorch");
     }
@@ -665,7 +668,7 @@ mod tests {
         assert_eq!(p.vllm_cuda, Some(NIGHTLY_DEFAULT_CUDA), "the default nightly's kernels");
         let p = plan(v, &Options { vllm_cuda: Some("cu130".into()), ..Default::default() }, &f).unwrap();
         assert_eq!(p.vllm_cuda, Some((13, 0)));
-        assert!(p.steps[1].to_string().contains("--extra-index-url https://wheels.vllm.ai/nightly/cu130 vllm ray"), "{}", p.steps[1]);
+        assert!(p.steps[1].to_string().contains("--extra-index-url https://wheels.vllm.ai/nightly/cu130 vllm[audio] ray"), "{}", p.steps[1]);
         for bad in ["13.0", "cu1", "cuda130", "cu13x"] {
             assert!(plan(v, &Options { vllm_cuda: Some(bad.into()), ..Default::default() }, &f).is_err(), "{bad}");
         }
@@ -748,7 +751,7 @@ mod tests {
             [
                 "/usr/bin/python3 -m venv /h/engines/vllm",
                 "/h/engines/vllm/bin/python -m pip install --upgrade pip",
-                "/h/engines/vllm/bin/python -m pip install --pre --extra-index-url https://wheels.vllm.ai/nightly vllm ray"
+                "/h/engines/vllm/bin/python -m pip install --pre --extra-index-url https://wheels.vllm.ai/nightly vllm[audio] ray"
             ]
         );
         assert!(plan(v, &Options::default(), &fake(&["nvidia-smi"])).unwrap_err().to_string().contains("needs `uv`"));

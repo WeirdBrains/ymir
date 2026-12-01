@@ -13,7 +13,7 @@ use ymir_core::vllm_install::Probe;
 /// Writes the stub `vllm` and `ray` a real install would leave in `bin`.
 const STUBS: &str = r#"
 stubs() {
-  case "$2" in *vllm==*) v=0.34.0 ink=False ;; *) v=0.34.1rc1.dev231+g43108ffcc ink=True ;; esac
+  case "$2" in *vllm*==*) v=0.34.0 ink=False ;; *) v=0.34.1rc1.dev231+g43108ffcc ink=True ;; esac
   printf '#!/bin/sh\necho %s\n' "$v" > "$1/vllm"
   printf '#!/bin/sh\necho "ray, version 2.49.1"\n' > "$1/ray"
   # The venv's python answers the registry check and PyTorch's CUDA (bin/torch_cuda, default 13.0).
@@ -103,7 +103,10 @@ fn install_with_uv_then_ymird_finds_vllm_and_ray_then_upgrade_and_uninstall() {
 
     // Dry run: the plan, and nothing made.
     let o = engines(&home, &["install", "vllm", "--dry-run"], &probe).unwrap();
-    assert!(o.contains("vLLM nightly") && o.contains("for cuda") && o.contains("with uv") && o.contains("wheels.vllm.ai/nightly vllm ray"), "{o}");
+    assert!(
+        o.contains("vLLM nightly") && o.contains("for cuda") && o.contains("with uv") && o.contains("wheels.vllm.ai/nightly vllm[audio] ray"),
+        "{o}"
+    );
     assert!(o.contains("Inkling 2 Mini") && o.contains("dry run"), "{o}");
     assert!(o.contains("GPU driver: CUDA 13.0; PyTorch: PyPI's (CUDA 13.0 build)") && !o.contains("--torch-backend"), "{o}");
     assert!(
@@ -111,7 +114,7 @@ fn install_with_uv_then_ymird_finds_vllm_and_ray_then_upgrade_and_uninstall() {
         "{o}"
     );
     let o = engines(&home, &["install", "vllm", "--vllm-cuda", "cu130", "--dry-run"], &probe).unwrap();
-    assert!(o.contains("wheels.vllm.ai/nightly/cu130 vllm ray") && !o.contains("warning"), "{o}");
+    assert!(o.contains("wheels.vllm.ai/nightly/cu130 vllm[audio] ray") && !o.contains("warning"), "{o}");
     assert!(!venv.exists() && !tools.join("calls.log").exists());
     assert!(engines(&home, &["upgrade", "vllm"], &probe).unwrap_err().to_string().contains("install vllm` first"));
 
@@ -156,7 +159,7 @@ fn install_with_uv_then_ymird_finds_vllm_and_ray_then_upgrade_and_uninstall() {
     let calls = std::fs::read_to_string(tools.join("calls.log")).unwrap();
     let new: Vec<&str> = calls.lines().skip(calls_before).collect();
     assert_eq!(new.len(), 1, "no new venv: {new:?}");
-    assert!(new[0].contains("pip install") && new[0].contains("--upgrade") && new[0].contains("nightly vllm ray"), "{new:?}");
+    assert!(new[0].contains("pip install") && new[0].contains("--upgrade") && new[0].contains("nightly vllm[audio] ray"), "{new:?}");
 
     // A PyTorch built for a newer CUDA than the driver's fails the install, and says what to do.
     std::fs::write(venv.join("bin/torch_cuda"), "13.2").unwrap();
