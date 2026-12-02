@@ -105,8 +105,10 @@ pub struct Replicator {
     seen_path: PathBuf,
     /// Ids this node has held (created, or received). Persisted.
     seen: Mutex<BTreeSet<String>>,
-    /// Voices a pass refused, by the `updated_at` refused, so a bad record is not read again each pass.
-    refused: Mutex<HashMap<String, (i64, String)>>,
+    /// Voices a pass refused, by the `updated_at` refused, so a bad record (and its clip) is not read again each pass.
+    refused: Mutex<HashMap<String, (i64, String, std::time::Instant)>>,
+    /// How long a refusal stands before the record is looked at again.
+    retry: Duration,
     /// One pass at a time.
     pass: Mutex<()>,
 }
@@ -124,7 +126,13 @@ impl Replicator {
             .and_then(|b| serde_json::from_slice::<SeenFile>(&b).ok())
             .map(|f| f.seen.into_iter().filter(|i| is_voice_id(i)).collect())
             .unwrap_or_default();
-        Self { store, records, seen_path, seen: Mutex::new(seen), refused: Mutex::new(HashMap::new()), pass: Mutex::new(()) }
+        Self { store, records, seen_path, seen: Mutex::new(seen), refused: Mutex::new(HashMap::new()), retry: Duration::from_secs(600), pass: Mutex::new(()) }
+    }
+
+    /// How long a refused voice is left alone before it is looked at again (a clip may have arrived since).
+    pub fn with_retry(mut self, retry: Duration) -> Self {
+        self.retry = retry;
+        self
     }
 
     fn save_seen(&self, seen: &BTreeSet<String>) {
@@ -239,8 +247,9 @@ impl Replicator {
                 }
                 (Some(e), None) => {
                     let Some(meta) = e.meta.clone() else { continue };
-                    if let Some((at, why)) = self.refused.lock().unwrap_or_else(|x| x.into_inner()).get(id)
+                    if let Some((at, why, when)) = self.refused.lock().unwrap_or_else(|x| x.into_inner()).get(id)
                         && *at == e.updated_at
+                        && when.elapsed() < self.retry
                     {
                         report.pending.push(PendingVoice { id: id.clone(), name: meta.name, why: why.clone() });
                         continue;
@@ -257,7 +266,7 @@ impl Replicator {
                         }
                         Ok(_) => {}
                         Err(x) if x.code == code::SYNC_REFUSED => {
-                            self.refused.lock().unwrap_or_else(|y| y.into_inner()).insert(id.clone(), (e.updated_at, x.message.clone()));
+                            self.refused.lock().unwrap_or_else(|y| y.into_inner()).insert(id.clone(), (e.updated_at, x.message.clone(), std::time::Instant::now()));
                             report.pending.push(PendingVoice { id: id.clone(), name: meta.name, why: x.message });
                         }
                         Err(x) => fail(&mut report, "storing a voice from another node", x.to_string()),

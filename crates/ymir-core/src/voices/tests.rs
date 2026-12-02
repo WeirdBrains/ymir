@@ -455,3 +455,284 @@ fn ids_and_names_do_not_collide() {
     assert!(!is_voice_id("voice_abcdefghijklm01!"));
     assert!(!is_voice_id("../voice_abcdefghijklm234"));
 }
+
+// ---- SV3: replication between stores (records shared in memory; no Weirdnet, no keychain) ----
+
+mod replication {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::voices::replica::{Probe, Records, Replicator};
+
+    /// The converged `ymir.voices` records every node sees.
+    #[derive(Default)]
+    struct MemRecords {
+        map: Mutex<BTreeMap<String, Vec<u8>>>,
+        puts: Mutex<Vec<String>>,
+    }
+
+    impl Records for MemRecords {
+        fn ids(&self) -> Vec<String> {
+            self.map.lock().unwrap().keys().cloned().collect()
+        }
+        fn get(&self, id: &str) -> Option<Vec<u8>> {
+            self.map.lock().unwrap().get(id).cloned()
+        }
+        fn put(&self, id: &str, value: &[u8]) -> anyhow::Result<()> {
+            self.puts.lock().unwrap().push(id.to_string());
+            self.map.lock().unwrap().insert(id.to_string(), value.to_vec());
+            Ok(())
+        }
+    }
+
+    impl MemRecords {
+        fn puts_of(&self, prefix: &str) -> usize {
+            self.puts.lock().unwrap().iter().filter(|p| p.starts_with(prefix)).count()
+        }
+    }
+
+    const ON: Probe = Probe { enabled: true, replicas: 1 };
+
+    struct Node {
+        fx: Fx,
+        store: Arc<VoiceStore>,
+        rep: Replicator,
+    }
+
+    fn node(records: &Arc<MemRecords>, limits: Limits) -> Node {
+        let fx = Fx::new();
+        let store = Arc::new(fx.store_with(fx.keys.clone(), limits));
+        let rep = Replicator::new(store.clone(), records.clone()).with_retry(std::time::Duration::ZERO);
+        Node { fx, store, rep }
+    }
+
+    fn pair() -> (Arc<MemRecords>, Node, Node) {
+        let r = Arc::new(MemRecords::default());
+        let (a, b) = (node(&r, Limits::default()), node(&r, Limits::default()));
+        (r, a, b)
+    }
+
+    #[test]
+    fn a_new_voice_reaches_the_other_node_with_its_clip_and_nothing_local() {
+        let (r, a, b) = pair();
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.store.record_use(&v.id, "tts", "a", 12);
+        let ra = a.rep.reconcile(ON);
+        assert_eq!((ra.published, ra.error), (1, None));
+        assert!(r.ids().contains(&format!("clip.{}", v.id)) && r.ids().contains(&format!("meta.{}", v.id)));
+        let rb = b.rep.reconcile(ON);
+        assert_eq!((rb.applied, rb.error.clone()), (1, None), "{rb:?}");
+        let got = b.store.get("narrator").unwrap();
+        assert_eq!((got.id.as_str(), got.name.as_str(), got.ref_text.as_deref()), (v.id.as_str(), "Narrator", Some("zebra quartz marmalade")));
+        // The clip is the same audio; the counters and the audit log are the node's own.
+        let (ca, cb) = (a.store.resolve_for_speech(&v.id).unwrap(), b.store.resolve_for_speech(&v.id).unwrap());
+        assert_eq!(&ca.audio[..], &cb.audio[..]);
+        assert_eq!(b.store.get(&v.id).unwrap().use_count, 0);
+        let rows = b.store.audit_rows(Some(&v.id), None).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.op.as_str(), r.caller.as_str())).collect::<Vec<_>>(), vec![("sync-add", "peer")]);
+        // Sealed on B under B's own key: A's key does not open it.
+        let other = fx_open(&b, a.fx.keys.clone());
+        assert!(other.get(&v.id).is_err());
+        // Settled: nothing more to do on either node.
+        assert_eq!((a.rep.reconcile(ON), b.rep.reconcile(ON)), (Default::default(), Default::default()));
+    }
+
+    fn fx_open(n: &Node, keys: Arc<MemoryKeys>) -> VoiceStore {
+        VoiceStore::new(n.fx.dir.path().join("voices"), Limits::default(), 90, keys, "x")
+    }
+
+    #[test]
+    fn edits_and_consent_changes_travel_as_small_records_without_the_clip() {
+        let (r, a, b) = pair();
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        assert_eq!(r.puts_of("clip."), 1);
+        a.store.edit("Narrator", Edit { name: Some("Storyteller".into()), description: Some(String::new()), ref_text: Some("new words".into()) }).unwrap();
+        a.rep.reconcile(ON);
+        assert_eq!(b.rep.reconcile(ON).applied, 1);
+        let got = b.store.get(&v.id).unwrap();
+        assert_eq!((got.name.as_str(), got.description.as_str(), got.ref_text.as_deref()), ("Storyteller", "", Some("new words")));
+        a.store.disable("Storyteller").unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        assert_eq!(b.store.resolve_for_speech("Storyteller").unwrap_err().code, code::CONSENT_WITHDRAWN);
+        a.store.enable("Storyteller", ConsentInput::own_voice()).unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        assert!(b.store.resolve_for_speech("Storyteller").is_ok());
+        assert_eq!(r.puts_of("clip."), 1, "the clip is written once");
+    }
+
+    #[test]
+    fn the_newest_edit_wins_whichever_node_made_it() {
+        let (_r, a, b) = pair();
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        let t = v.updated_at;
+        a.store.edit_at("Narrator", Edit { name: Some("From A".into()), ..Default::default() }, t + 1000).unwrap();
+        b.store.edit_at("Narrator", Edit { name: Some("From B".into()), ..Default::default() }, t + 2000).unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        a.rep.reconcile(ON);
+        assert_eq!(a.store.get(&v.id).unwrap().name, "From B");
+        assert_eq!(b.store.get(&v.id).unwrap().name, "From B");
+    }
+
+    #[test]
+    fn a_delete_reaches_every_node_and_a_voice_that_was_deleted_does_not_come_back() {
+        let (r, a, b) = pair();
+        let c = node(&r, Limits::default());
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        // B deletes it; A and B's records agree after A's pass; C joins late and never sees it as a voice.
+        b.store.remove("Narrator").unwrap();
+        let rb = b.rep.reconcile(ON);
+        assert_eq!((rb.published, rb.error), (1, None));
+        let ra = a.rep.reconcile(ON);
+        assert_eq!(ra.deleted, 1);
+        assert!(a.store.get(&v.id).is_err());
+        assert!(a.fx.files().iter().all(|p| !p.to_string_lossy().contains(&v.id)), "files shredded: {:?}", a.fx.files());
+        let rc = c.rep.reconcile(ON);
+        assert_eq!((rc.applied, rc.pending.len()), (0, 0));
+        assert!(c.store.get(&v.id).is_err());
+        // The clip record is overwritten with a stub.
+        assert!(r.get(&format!("clip.{}", v.id)).unwrap().len() <= 1);
+        // Another pass anywhere changes nothing, and a stale pass does not republish the voice.
+        for n in [&a, &b, &c] {
+            assert_eq!(n.rep.reconcile(ON), Default::default());
+        }
+        // A restarted replicator (state from disk) on B still knows the id.
+        let again = Replicator::new(b.store.clone(), r.clone());
+        assert_eq!(again.reconcile(ON), Default::default());
+    }
+
+    #[test]
+    fn a_node_that_was_offline_for_a_delete_drops_the_voice_when_it_returns() {
+        let (_r, a, b) = pair();
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        a.store.remove(&v.id).unwrap();
+        a.rep.reconcile(ON);
+        // B was away; its pass now removes the voice instead of publishing it again.
+        let rb = b.rep.reconcile(ON);
+        assert_eq!((rb.deleted, rb.published), (1, 0));
+        assert!(b.store.get(&v.id).is_err());
+    }
+
+    #[test]
+    fn only_the_owners_own_voice_replicates() {
+        let (r, a, b) = pair();
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.rep.reconcile(ON);
+        // A record that says the consent basis is someone else's is refused, named, and not read again.
+        let key = format!("meta.{}", v.id);
+        let mut env: serde_json::Value = serde_json::from_slice(&r.get(&key).unwrap()).unwrap();
+        env["meta"]["consent"]["basis"] = "guest".into();
+        r.put(&key, &serde_json::to_vec(&env).unwrap()).unwrap();
+        let rb = b.rep.reconcile(ON);
+        assert_eq!((rb.applied, rb.pending.len()), (0, 1), "{rb:?}");
+        assert!(rb.pending[0].why.contains("owner's own"), "{rb:?}");
+        assert!(b.store.get(&v.id).is_err());
+        // The list says what is waiting, and a request for it is told it has not arrived.
+        let sync = b.store.list().unwrap().sync.unwrap();
+        assert_eq!(sync.pending.len(), 1);
+        assert_eq!(b.store.resolve_for_speech("Narrator").unwrap_err().code, code::NOT_SYNCED);
+        assert_eq!(b.rep.reconcile(ON).pending.len(), 1);
+    }
+
+    #[test]
+    fn this_nodes_caps_still_apply_to_what_arrives() {
+        let r = Arc::new(MemRecords::default());
+        let a = node(&r, Limits::default());
+        let b = node(&r, Limits { max_voices: 1, ..Limits::default() });
+        a.store.add(new_voice("One")).unwrap();
+        a.store.add(new_voice("Two")).unwrap();
+        a.rep.reconcile(ON);
+        let rb = b.rep.reconcile(ON);
+        assert_eq!((rb.applied, rb.pending.len()), (1, 1), "{rb:?}");
+        assert!(rb.pending[0].why.contains("max_voices"), "{rb:?}");
+        assert_eq!(b.store.list().unwrap().voices.len(), 1);
+    }
+
+    #[test]
+    fn a_name_another_voice_holds_gets_the_ids_end_and_is_not_published_back() {
+        let (r, a, b) = pair();
+        b.store.add(new_voice("Narrator")).unwrap();
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.rep.reconcile(ON);
+        let rb = b.rep.reconcile(ON);
+        assert_eq!(rb.applied, 1, "{rb:?}");
+        let names: Vec<String> = b.store.list().unwrap().voices.into_iter().map(|v| v.name).collect();
+        assert!(names.contains(&"Narrator".to_string()) && names.contains(&format!("Narrator-{}", &v.id[v.id.len() - 4..])), "{names:?}");
+        // B's own voice publishes; the renamed one does not go back with its new name.
+        a.rep.reconcile(ON);
+        assert_eq!(a.store.get(&v.id).unwrap().name, "Narrator");
+        assert!(r.puts_of("meta.") <= 3, "{:?}", r.puts.lock().unwrap());
+    }
+
+    #[test]
+    fn a_clip_still_on_its_way_is_not_synced_and_a_bad_clip_is_refused() {
+        let (r, a, b) = pair();
+        let v = a.store.add(new_voice("Narrator")).unwrap();
+        a.rep.reconcile(ON);
+        let clip = r.map.lock().unwrap().remove(&format!("clip.{}", v.id)).unwrap();
+        let rb = b.rep.reconcile(ON);
+        assert_eq!(rb.pending.iter().map(|p| p.why.as_str()).collect::<Vec<_>>(), vec!["waiting for the clip"]);
+        assert_eq!(b.store.resolve_for_speech("narrator").unwrap_err().code, code::NOT_SYNCED);
+        assert_eq!(b.store.resolve_for_speech(&v.id).unwrap_err().code, code::NOT_SYNCED);
+        // A clip that is not the record's (cut short) is refused, not stored.
+        r.put(&format!("clip.{}", v.id), &clip[..clip.len() / 2]).unwrap();
+        let rb = b.rep.reconcile(ON);
+        assert_eq!((rb.applied, rb.pending.len()), (0, 1));
+        assert!(b.store.get(&v.id).is_err());
+        // The whole clip arrives: stored.
+        r.put(&format!("clip.{}", v.id), &clip).unwrap();
+        let rb = b.rep.reconcile(ON);
+        assert_eq!(rb.applied, 1, "{rb:?}");
+        assert!(b.store.resolve_for_speech("narrator").is_ok());
+    }
+
+    #[test]
+    fn a_node_whose_link_lacks_the_type_changes_nothing_and_says_why() {
+        let (r, a, _b) = pair();
+        a.store.add(new_voice("Narrator")).unwrap();
+        let rep = a.rep.reconcile(Probe { enabled: false, replicas: 0 });
+        assert!(rep.error.unwrap().contains("link it again"));
+        assert!(r.ids().is_empty());
+        let s = a.store.list().unwrap().sync.unwrap();
+        assert!(!s.enabled && s.last_error.is_some());
+    }
+
+    #[test]
+    fn local_changes_call_the_hook_and_received_ones_do_not() {
+        let (_r, a, b) = pair();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        a.store.on_change(Arc::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        let hb = Arc::new(AtomicUsize::new(0));
+        let h = hb.clone();
+        b.store.on_change(Arc::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        a.store.add(new_voice("Narrator")).unwrap();
+        a.store.edit("Narrator", Edit { description: Some("x".into()), ..Default::default() }).unwrap();
+        a.store.disable("Narrator").unwrap();
+        a.store.enable("Narrator", ConsentInput::own_voice()).unwrap();
+        a.store.remove("Narrator").unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+        a.store.add(new_voice("Again")).unwrap();
+        a.rep.reconcile(ON);
+        b.rep.reconcile(ON);
+        assert_eq!(hb.load(Ordering::SeqCst), 0);
+    }
+}
