@@ -2,6 +2,14 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-12-02 17:40 EST: v0.28.1 released (the reader/delete race fix for stored voices, two flaky tests made steadier)
+
+**Release:** [v0.28.1](https://github.com/WeirdBrains/ymir/releases/tag/v0.28.1). Release commit `b7aa052` on `d942f04`, tag `v0.28.1`, Release run 46974260171 green. CI, macOS and Pages are green on the tag commit.
+- **Contents:** everything in 0.28.0 plus `eb8b73b`: a voice reader that races a delete gets "no such voice" instead of "a voice record is damaged" (the record goes before the clip, `list` skips a voice deleted meanwhile; stress test `readers_never_see_a_voice_half_deleted`). See [docs/design/stored-voices.md](docs/design/stored-voices.md).
+- **Tests:** `d942f04` made two flaky tests steadier: the model-hub mock closes a connection only after the client has read (the Windows "Peer disconnected" in a `models` test), and the `update pool` rollback test waits ten minutes, not three, on a loaded runner. Both are test-only changes; the Windows one is a fix by reasoning and has not been seen on a Windows runner since.
+- **Publishing:** 31 files from `pub.sh` (sums ok 30, leak scan 0 hits), 4 Arch `.sig`s and 6 signed update bundles (`com.weirdbrains.ymir-stable-28001`) from `sign-release.sh 0.28.1` (EXIT 0); `weirdnet_release.py assets 0.28.1` ok incl. both FreeBSD files; 41 assets in all. Arch recipes `565283a`; TAUR ymir-bin and ymir-cuda-bin 0.28.1-1 (dry run first). Homebrew not published.
+- **Upgrade note, unchanged from 0.28.0:** a cert-only inference node linked before 0.28.0 has no `ymir.voices` in its grant, so replication stays off there until it is linked again.
+
 ## 2026-12-02 14:35 EST: v0.28.0 released (stored voices replicate between inference nodes, catalog vLLM speech-to-text models)
 
 **Release:** [v0.28.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.28.0). Release commit `5a57cf8` on `a1dbdf1`, tag `v0.28.0`, Release run 46936856710 green (windows x86_64/aarch64/cuda, macOS aarch64 only, linux x86_64/aarch64 default and cuda, FreeBSD, MSI/setup, Arch packages).
