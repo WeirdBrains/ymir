@@ -724,6 +724,7 @@ impl ControlHandler {
         }
         // A model whose engine has no `verbose_json` (Qwen3-ASR on vLLM answers 400 "Currently do not
         // support verbose_json") still transcribes: ask again for plain text, without segment timing.
+        // `weirdnet-backends` 0.4.15 retries on the model node; this one covers a model node that is older.
         let plain = r.clone().with_timestamps(false);
         let cancel = weirdnet_agent::CancelToken::new();
         let result = match pool.transcribe(r, &cancel).await {

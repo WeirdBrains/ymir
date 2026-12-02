@@ -1166,7 +1166,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5727,9 +5727,9 @@ dependencies = [
 
 [[package]]
 name = "weirdnet-backends"
-version = "0.4.14"
+version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "281f5b8d033d88325b7389756f8285ae9d99ab6f3534a8d6fab206a29535b0d9"
+checksum = "d92e4ab9d9a37eafef35de75054ee894291009ddc9e7e0110a0df592dc1c6b7b"
 dependencies = [
  "async-trait",
  "axum",
@@ -5824,9 +5824,9 @@ dependencies = [
 
 [[package]]
 name = "weirdnet-model"
-version = "0.5.5"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8518259d183738046846f68639de249e7e3e6112950bafa189b0ae83143d2f7"
+checksum = "2ae5e3f9a5228562413e35e9f68227ecb77d3a777172539562c77f7aafc4b09a"
 dependencies = [
  "async-trait",
  "dirs",

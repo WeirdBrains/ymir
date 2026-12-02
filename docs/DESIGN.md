@@ -670,9 +670,26 @@ ymird keeps limits measured at load in the models dir (`weirdnet-backends` 0.4.9
 engine reports at load (llama-server `/props`, vLLM `max_model_len`) is what catalog/1 and `ymirctl status` report as the
 context per request. The bridge has no `/v1/audio/transcriptions` yet. See [docs/design/video.md](design/video.md#milestone-2-what-was-built-2026-11-27-mocks-only).
 
-**Speech-to-text models on vLLM, by hand.** The `weirdnet-model` catalog has Voxtral Mini 3B only; Qwen3-ASR, Whisper and
-Cohere Transcribe are written in `node.toml` until it has entries (request to the Weirdnet lead, 2026-12-01). A config test
-(`vllm_transcribers_configure_by_hand`) keeps these stanzas valid:
+**Speech-to-text models on vLLM.** The `weirdnet-model` catalog (0.5.6, 2026-12-02) lists Voxtral Mini 3B (GGUF, llama.cpp)
+and three vLLM transcribers: `qwen3-asr-1.7b` (Apache-2.0; two safetensors shards), `whisper-large-v3-turbo` (MIT) and
+`cohere-transcribe-03-2026` (Apache-2.0; the repo is gated: accept its terms on the Hub and give the node an `HF_TOKEN`).
+`ymirctl models catalog --purpose transcribe` lists them (`download_bytes` and the footprint count every shard);
+`ymirctl models pull qwen3-asr-1.7b --register` prints and registers the stanza (`backend = "vllm"`,
+`role = "transcribe"`, `file` the Hub repo) and downloads nothing: the engine fetches the repo into the Hugging Face cache on
+first load, with the node's `HF_TOKEN` for a gated one. A `[[model.local]]` whose id is a catalog id and whose `file` is
+absent or is that repo runs as the catalog says (the id alone is enough):
+
+- the entry's engine flags (`CatalogEntry::engine_args`: `--trust-remote-code` for Cohere Transcribe) are appended after the
+  operator's `args`, and not repeated when `args` already hold them;
+- Whisper large-v3-turbo advertises `audio_max_seconds = 30` (`limits::WHISPER_CHUNK_SECONDS`, the encoder's window) unless
+  `limits` say otherwise, so `ymirctl transcribe --chunk auto` cuts at silences inside 30 s;
+- each vLLM transcriber starts with `VLLM_USE_RUST_FRONTEND=0` in its own environment (`ModelLaunch::with_env`,
+  `weirdnet-backends` 0.4.15), see below.
+
+A model that reuses a catalog id for other weights (another `file`) gets none of this. A config test
+(`vllm_transcribers_configure_by_hand`) keeps hand-written stanzas valid, for a checkpoint the catalog does not list (or lists
+under another id, as `cohere-transcribe` is not `cohere-transcribe-03-2026`); `catalog_vllm_transcribers_launch_with_their_own_flags`
+covers the catalog entries:
 
 ```toml
 [[model.local]]                          # Apache-2.0
@@ -706,8 +723,10 @@ They need the vLLM venv with the `audio` extra (`ymirctl engines install vllm`).
   `<home>/engines/vllm-python-frontend`, a two-line launcher that sets `VLLM_USE_RUST_FRONTEND=0` and execs the real
   `vllm`, and uses it as the vLLM program. `[model] vllm_frontend = "auto"` (default) does that only when such a model is
   configured and `VLLM_USE_RUST_FRONTEND` is not in ymird's environment; `"python"` always; `"rust"` never (then ymird logs
-  that a transcriber will 404). The setting is per node, not per model (`weirdnet-backends` has no per-model environment),
-  so a node with a vLLM transcriber serves all its vLLM models on the Python frontend. On the Rust frontend ymird also warns
+  that a transcriber will 404). The launcher is per node, so a node with a vLLM transcriber serves all its vLLM models on the
+  Python frontend; since `weirdnet-backends` 0.4.15 each transcriber's launch also carries `VLLM_USE_RUST_FRONTEND=0` in its
+  own environment (`ModelLaunch::with_env`; the same `vllm_frontend` and operator-environment rules), so a program that
+  is not ymird's launcher (a custom `vllm`, a container) still serves it. On the Rust frontend ymird also warns
   at start when a model folder has no `tokenizer.json` (vllm-rs reads only that file).
 - *Attention backends.* On a GB10 (compute capability 12.1) the wheels' FlashAttention-2 has no code for `sm_121`; a
   transcriber is started with `--mm-encoder-attn-backend TORCH_SDPA --attention-backend TRITON_ATTN` unless its `args` set
@@ -718,8 +737,9 @@ They need the vLLM venv with the `audio` extra (`ymirctl engines install vllm`).
 
 `ymird` also asks again without timestamps when a transcriber's engine answers 400 to `verbose_json` (Qwen3-ASR on vLLM
 does: "Currently do not support verbose_json"), so `ymirctl transcribe --format json` and the MCP tool work; the answer then
-has no segments. The bridge's `/v1/audio/transcriptions` lives in `weirdnet-openai`/`weirdnet-backends` and does not
-retry.
+has no segments. `weirdnet-backends` 0.4.15 does the same retry in `Supervisor::transcribe` on the model node (so the bridge's
+`/v1/audio/transcriptions` and a plain `ymird` get it too); Ymir's retry on the inference node stays for a pool whose model
+node runs an older ymird (0.27.0 and before), and costs nothing when the node has already retried.
 
 **Native video (video design Phase 2, built 2026-11-27, mocks only).** `video = true` on a `[[model.local]]` says the
 model reads `video_url` parts whole (Qwen2.5-VL, Qwen3-VL and the like on vLLM; a wrapped server declared as vLLM). No

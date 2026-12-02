@@ -864,6 +864,44 @@ fn drama_3_needs_its_license_accepted_before_any_request() {
     assert!(!s.contains("Guests of a shared pool"), "apache-2.0: open to guests: {s}");
 }
 
+/// The vLLM transcribers of `weirdnet-model` 0.5.6: sizes count every shard, a sharded checkpoint is listed as such, a
+/// gated repo says so, and a pull prints the stanza and downloads nothing (the engine fetches the repo).
+#[test]
+fn the_catalog_lists_the_vllm_transcribers() {
+    use weirdnet_model::hw::{self, Purpose};
+    let ids: Vec<String> = hw::by_purpose(Purpose::Transcribe).iter().map(|e| e.spec.id.clone()).collect();
+    for id in [hw::VOXTRAL_MINI_3B, hw::QWEN3_ASR_1_7B, hw::WHISPER_LARGE_V3_TURBO, hw::COHERE_TRANSCRIBE_03_2026] {
+        assert!(ids.iter().any(|i| i == id), "{id} is not a transcriber in {ids:?}");
+    }
+    let mut out = Vec::new();
+    catalog::run(&mut out, &CatalogArgs { purpose: Some("transcribe".into()), json: true }).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let all = v.as_array().unwrap();
+    let qwen = all.iter().find(|e| e["id"] == hw::QWEN3_ASR_1_7B).unwrap();
+    let e = hw::find(hw::QWEN3_ASR_1_7B).unwrap();
+    assert_eq!((qwen["engine"].as_str(), qwen["shards"].as_u64()), (Some("vllm"), Some(2)), "{qwen}");
+    assert_eq!(qwen["download_bytes"].as_u64(), Some(e.weights_bytes()));
+    assert!(e.weights_bytes() > e.spec.size, "the first shard is not the whole checkpoint");
+    assert_eq!(all.iter().find(|e| e["id"] == hw::COHERE_TRANSCRIBE_03_2026).unwrap()["gated"], true);
+    assert_eq!(qwen["gated"], false);
+
+    let fx = Fixture::new();
+    let ctx = fx.ctx(64, Some("[roles]\nmodel = true\n"));
+    for (id, gated) in [(hw::QWEN3_ASR_1_7B, false), (hw::COHERE_TRANSCRIBE_03_2026, true)] {
+        let mut out = Vec::new();
+        pull(&ctx, &mut out, &PullArgs { register: true, ..pull_args(id) }).unwrap();
+        let s = text(out);
+        let repo = hw::find(id).unwrap().spec.repo;
+        assert!(s.contains("nothing to download") && s.contains("vLLM fetches"), "{s}");
+        assert!(s.contains(&format!("file = \"{repo}\"")) && s.contains("role = \"transcribe\""), "{s}");
+        assert_eq!(s.contains("is gated") && s.contains("HF_TOKEN"), gated, "{s}");
+    }
+    let cfg = NodeConfig::load(&ctx.config).unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.launches().iter().find(|l| l.id == hw::COHERE_TRANSCRIBE_03_2026).unwrap().extra_args, ["--trust-remote-code"]);
+    assert!(!ctx.dir().join("model.safetensors").exists());
+}
+
 /// A speaker registers like any catalog model: node.toml gets `role = "speak"` and validates
 /// (a vLLM-Omni checkpoint downloads nothing, so this needs no Hub).
 #[test]

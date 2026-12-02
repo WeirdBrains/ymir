@@ -173,7 +173,7 @@ pub fn propose_with(hw: Hardware, opts: &SetupOptions, bundled: Option<crate::en
             match mlx {
                 Some(w) if !w.installed(&cfg.models_dir()) => mlx_download.push(w),
                 Some(_) => {}
-                None if !store.installed(&e.spec) => to_download.push(e.clone()),
+                None if !e.files().iter().all(|s| store.installed(s)) => to_download.push(e.clone()),
                 None => {}
             }
             if mlx.is_none()

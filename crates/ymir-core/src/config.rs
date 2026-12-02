@@ -1301,6 +1301,8 @@ impl NodeConfig {
                     }
                     (Some(f), _) => f.clone(),
                     (None, _) => match weirdnet_model::hw::find(&m.id) {
+                        // A checkpoint the engine fetches (vLLM, vLLM-Omni): the Hub repo, not a store file.
+                        Some(e) if !e.is_gguf() => e.spec.repo.clone(),
                         Some(e) => weirdnet_model::ModelStore::new(&dir).path(&e.spec).to_string_lossy().into_owned(),
                         None => dir.join(format!("{}.gguf", m.id)).to_string_lossy().into_owned(),
                     },
@@ -1329,6 +1331,22 @@ impl NodeConfig {
                 // audio) and not start inside the small share Ymir reserves for it.
                 if engine == EngineKind::Vllm && m.wrap.is_none() && m.is_transcriber() && l.context.is_none() {
                     l.context = crate::kvfit::transcriber_context(&l, &dir);
+                }
+                // A catalog model's own engine flags (`--trust-remote-code` for Cohere Transcribe) come
+                // after the operator's, and the Whisper catalog entry's audio limit is the encoder's
+                // window.
+                if let Some(e) = catalog_entry_for(m, engine, &dir) {
+                    append_missing(&mut l.extra_args, e.engine_args());
+                    if e.spec.repo.to_ascii_lowercase().contains("whisper") && l.limits.audio_max_seconds.is_none() {
+                        l.limits.audio_max_seconds = Some(weirdnet_model::limits::WHISPER_CHUNK_SECONDS);
+                    }
+                }
+                // A vLLM transcriber needs vLLM's Python frontend (the Rust one has no
+                // /v1/audio/transcriptions): this model's engine gets it in its own environment, so it
+                // holds whichever way the program is launched. `vllm_frontend`, and an operator's own
+                // VLLM_USE_RUST_FRONTEND, decide as for the node-wide launcher.
+                if engine == EngineKind::Vllm && m.wrap.is_none() && m.is_transcriber() && self.vllm_python_frontend() {
+                    l = l.with_env(crate::vllm::FRONTEND_ENV, "0");
                 }
                 let has_own = m.args.iter().any(|a| a == "--mmproj" || a == "-mm" || a == "--no-mmproj");
                 if engine == EngineKind::Llamacpp
@@ -1373,6 +1391,32 @@ impl NodeConfig {
             })
             .collect()
     }
+}
+
+/// The catalog entry a `[[model.local]]` is, when its id names one and it runs it as the catalog
+/// does: the entry's engine, and weights from the entry's repo or store path (a model that reuses a
+/// catalog id for other weights is not it).
+fn catalog_entry_for(m: &LocalModel, engine: EngineKind, dir: &Path) -> Option<weirdnet_model::hw::CatalogEntry> {
+    if m.wrap.is_some() {
+        return None;
+    }
+    let e = weirdnet_model::hw::find(&m.id)?;
+    let same_engine = match engine {
+        EngineKind::Llamacpp => e.is_gguf(),
+        EngineKind::VllmOmni => !e.is_gguf() && e.speaks(),
+        EngineKind::Vllm => !e.is_gguf() && !e.speaks(),
+        _ => false,
+    };
+    let same_weights = m.file.as_deref().is_none_or(|f| f == e.spec.repo || Path::new(f) == weirdnet_model::ModelStore::new(dir).path(&e.spec));
+    (same_engine && same_weights).then_some(e)
+}
+
+/// Appends `extra` to `args` unless `args` already holds it (the same flags in a row).
+fn append_missing(args: &mut Vec<String>, extra: &[&str]) {
+    if extra.is_empty() || args.windows(extra.len()).any(|w| w.iter().zip(extra).all(|(a, b)| a == b)) {
+        return;
+    }
+    args.extend(extra.iter().map(|a| (*a).to_string()));
 }
 
 /// Where the weights at `source` (a path, or a Hub id) came from, and their license; see
@@ -1865,8 +1909,9 @@ mod tests {
         cfg.validate().unwrap();
     }
 
-    /// Speech-to-text on vLLM, written by hand until `weirdnet-model`'s catalog has the entries (Qwen3-ASR-1.7B,
-    /// Whisper large-v3-turbo, Cohere Transcribe): the stanzas in DESIGN.md validate and launch vLLM as transcribers.
+    /// Speech-to-text on vLLM written by hand (the stanzas in DESIGN.md, for a checkpoint the catalog does not list, or
+    /// one it lists under another id: `cohere-transcribe` is not `cohere-transcribe-03-2026`): they validate and launch
+    /// vLLM as transcribers. The catalog entries themselves are `catalog_vllm_transcribers_launch_with_their_own_flags`.
     #[test]
     fn vllm_transcribers_configure_by_hand() {
         let cfg: NodeConfig = toml::from_str(
@@ -1905,6 +1950,70 @@ mod tests {
         // On MLX there is no transcriber.
         let cfg: NodeConfig = toml::from_str("[[model.local]]\nid = \"w\"\nbackend = \"mlx\"\nrole = \"transcribe\"\n").unwrap();
         assert!(cfg.validate().unwrap_err().to_string().contains("transcribe"));
+    }
+
+    /// The catalog's vLLM transcribers (`weirdnet-model` 0.5.6): the id alone is a launch from the entry's repo, the entry's
+    /// engine flags follow the operator's, each transcriber gets the Python frontend in its own environment (`weirdnet-backends`
+    /// 0.4.15 `with_env`), and Whisper's audio window is the encoder's.
+    #[test]
+    fn catalog_vllm_transcribers_launch_with_their_own_flags() {
+        use weirdnet_model::hw;
+        let cfg = |extra: &str| -> NodeConfig {
+            let stanza = |id: &str, more: &str| format!("[[model.local]]\nid = \"{id}\"\nbackend = \"vllm\"\nrole = \"transcribe\"\n{more}");
+            let text = format!(
+                "{extra}{}{}{}",
+                stanza(hw::QWEN3_ASR_1_7B, ""),
+                stanza(hw::WHISPER_LARGE_V3_TURBO, "limits = { max_request_bytes = 1000 }\n"),
+                stanza(hw::COHERE_TRANSCRIBE_03_2026, "")
+            );
+            let c: NodeConfig = toml::from_str(&text).unwrap();
+            c.validate().unwrap();
+            c
+        };
+        let c = cfg("");
+        let l = c.launches();
+        assert_eq!(l.len(), 3);
+        for x in &l {
+            let e = hw::find(&x.id).unwrap();
+            assert_eq!(x.engine, EngineKind::Vllm, "{}", x.id);
+            assert_eq!(x.source, e.spec.repo, "no `file`: the entry's repo");
+            assert_eq!(x.purpose(), weirdnet_agent::remote::catalog::Purpose::Transcribe, "{}", x.id);
+        }
+        // Qwen3-ASR: no engine flags of its own; Cohere: --trust-remote-code (its model code ships in the repo).
+        assert!(l[0].extra_args.is_empty(), "{:?}", l[0].extra_args);
+        assert_eq!(l[2].extra_args, ["--trust-remote-code"]);
+        // Whisper's window is 30 s; a limit that is already set stays, as does one the operator wrote.
+        assert_eq!(l[1].limits.audio_max_seconds, Some(weirdnet_model::limits::WHISPER_CHUNK_SECONDS));
+        assert_eq!(l[1].limits.max_request_bytes, Some(1000));
+        assert_eq!(l[0].limits.audio_max_seconds, None, "no default for the others");
+        // The Python frontend, in each transcriber's own environment (unless the operator or `vllm_frontend` say otherwise).
+        if std::env::var_os(crate::vllm::FRONTEND_ENV).is_none() {
+            for x in &l {
+                assert_eq!(x.env.get(crate::vllm::FRONTEND_ENV), Some("0"), "{}", x.id);
+            }
+            let rust = cfg("[model]\nvllm_frontend = \"rust\"\n").launches();
+            assert!(rust.iter().all(|x| x.env.is_empty()));
+        }
+        // The operator's own `--trust-remote-code` is not repeated; their other flags come first.
+        let own: NodeConfig = toml::from_str(&format!(
+            "[[model.local]]\nid = \"{}\"\nbackend = \"vllm\"\nrole = \"transcribe\"\nargs = [\"--dtype\", \"bfloat16\", \"--trust-remote-code\"]\n",
+            hw::COHERE_TRANSCRIBE_03_2026
+        ))
+        .unwrap();
+        assert_eq!(own.launches()[0].extra_args, ["--dtype", "bfloat16", "--trust-remote-code"]);
+        let own: NodeConfig = toml::from_str(&format!(
+            "[[model.local]]\nid = \"{}\"\nbackend = \"vllm\"\nrole = \"transcribe\"\nargs = [\"--dtype\", \"bfloat16\"]\n",
+            hw::COHERE_TRANSCRIBE_03_2026
+        ))
+        .unwrap();
+        assert_eq!(own.launches()[0].extra_args, ["--dtype", "bfloat16", "--trust-remote-code"]);
+        // Another model that reuses a catalog id for other weights gets none of it.
+        let other: NodeConfig = toml::from_str(&format!(
+            "[[model.local]]\nid = \"{}\"\nbackend = \"vllm\"\nrole = \"transcribe\"\nfile = \"/srv/my-cohere\"\n",
+            hw::COHERE_TRANSCRIBE_03_2026
+        ))
+        .unwrap();
+        assert!(other.launches()[0].extra_args.is_empty());
     }
 
     #[test]

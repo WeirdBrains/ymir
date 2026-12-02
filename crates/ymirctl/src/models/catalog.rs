@@ -39,9 +39,10 @@ fn engine(e: &CatalogEntry) -> &'static str {
     }
 }
 
-/// Weights, projector and companions (the footprint's file part, without KV and headroom).
+/// Weights (every shard of a sharded checkpoint), projector and companions: the footprint's file
+/// part, without KV and headroom. `spec.size` is the first shard only.
 fn download_bytes(e: &CatalogEntry) -> u64 {
-    e.spec.size + e.projector().map_or(0, |p| p.size)
+    e.weights_bytes() + e.projector().map_or(0, |p| p.size)
 }
 
 /// A short line of what a speaker does.
@@ -90,6 +91,8 @@ pub(crate) fn entry_json(e: &CatalogEntry) -> Value {
         "file": e.spec.file,
         "projector": e.projector().map(|p| json!({"repo": p.repo, "file": p.file, "bytes": p.size})),
         "download_bytes": download_bytes(e),
+        "shards": e.files().len(),
+        "gated": e.gated(),
         "footprint_bytes": e.footprint(1),
         "params_b": e.params_b,
         "license": e.license(),
@@ -170,7 +173,10 @@ pub fn pull(ctx: &Ctx, out: &mut dyn Write, a: &PullArgs, e: &CatalogEntry) -> R
         Purpose::Transcribe => "transcribe".to_string(),
         _ => a.role.clone().unwrap_or_else(|| if ctx.cfg.as_ref().is_some_and(|c| c.main_model().is_some()) { "chat".into() } else { "main".into() }),
     };
-    let fetch: Vec<ModelSpec> = if e.is_gguf() { std::iter::once(e.spec.clone()).chain(e.projector()).collect() } else { Vec::new() };
+    // The weights (every shard, one Consent: they share the entry's id) and the projector.
+    let weights: Vec<ModelSpec> = if e.is_gguf() { e.files() } else { Vec::new() };
+    let projector = if e.is_gguf() { e.projector() } else { None };
+    let fetch: Vec<&ModelSpec> = weights.iter().chain(projector.iter()).collect();
     writeln!(
         out,
         "{}: {} [{}] on {}, {} to download, needs about {}{}",
@@ -184,6 +190,13 @@ pub fn pull(ctx: &Ctx, out: &mut dyn Write, a: &PullArgs, e: &CatalogEntry) -> R
     )?;
     if let Some(p) = e.speech() {
         writeln!(out, "Speaks: {}", speech_summary(&p))?;
+    }
+    if e.gated() {
+        writeln!(
+            out,
+            "The {} repo is gated: accept its terms on the Hugging Face Hub, and give the node an HF_TOKEN (in ymird's environment, or `hf auth login` for its user); without one the engine can't fetch it.",
+            e.spec.repo
+        )?;
     }
     if e.restricted() {
         writeln!(
@@ -204,8 +217,11 @@ pub fn pull(ctx: &Ctx, out: &mut dyn Write, a: &PullArgs, e: &CatalogEntry) -> R
         writeln!(out, "\nnode.toml entry:\n{stanza}")?;
         return Ok(writeln!(out, "Dry run: nothing was downloaded.")?);
     }
-    for spec in &fetch {
-        super::download(ctx, out, &ctx.store, &spec.file, std::slice::from_ref(spec), license)?;
+    if !weights.is_empty() {
+        super::download(ctx, out, &ctx.store, &e.spec.file, &weights, license)?;
+    }
+    if let Some(p) = &projector {
+        super::download(ctx, out, &ctx.store, &p.file, std::slice::from_ref(p), license)?;
     }
     if fetch.is_empty() {
         writeln!(out, "{} fetches {} into the Hugging Face cache on first load.", if e.speaks() { "vLLM-Omni" } else { "vLLM" }, e.spec.repo)?;

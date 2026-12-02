@@ -37,9 +37,9 @@ replace = '\g<1>{version}"'
 [changelog]
 path = "CHANGELOG.md"
 
-[[requires]]                    # model uploads (models/1 Upload, WritePolicy, Pulled::revision), U8's origins (set_model_origin, placement hooks), U10's WritePolicy::uploads and StoredEntry constructors; Capabilities::limits (LF-43); measured limits, set_limits_store, Supervisor::transcribe (video M2); speech out: ModelLaunch::speak/speech/check_speech, Supervisor::speak, ModelStatus::speech, EngineKind::VllmOmni, EngineConfig::vllm_omni; native video: ModelLaunch::video (0.4.10); placement-lease fencing: LoadFenced/UnloadFenced, FenceRefusal, with_fence_file (0.4.11); vLLM video models take images, Qwen-VL image cost (0.4.12); ModelStatus keep_warm_secs/unload_in_secs (0.4.13); NodeService::group_lost (0.4.14)
+[[requires]]                    # model uploads (models/1 Upload, WritePolicy, Pulled::revision), U8's origins (set_model_origin, placement hooks), U10's WritePolicy::uploads and StoredEntry constructors; Capabilities::limits (LF-43); measured limits, set_limits_store, Supervisor::transcribe (video M2); speech out: ModelLaunch::speak/speech/check_speech, Supervisor::speak, ModelStatus::speech, EngineKind::VllmOmni, EngineConfig::vllm_omni; native video: ModelLaunch::video (0.4.10); placement-lease fencing: LoadFenced/UnloadFenced, FenceRefusal, with_fence_file (0.4.11); vLLM video models take images, Qwen-VL image cost (0.4.12); ModelStatus keep_warm_secs/unload_in_secs (0.4.13); NodeService::group_lost (0.4.14); ModelLaunch::with_env/with_envs/check_env, and Supervisor::transcribe's verbose_json to json retry (0.4.15)
 crate = "weirdnet-backends"
-version = "0.4.14"
+version = "0.4.15"
 manifest = "Cargo.toml"         # the workspace dependency keeps its features; checked, not rewritten
 lock = "Cargo.lock"
 
@@ -70,9 +70,9 @@ manifest = "Cargo.toml"
 lock = "Cargo.lock"
 pin = "none"
 
-[[requires]]                    # artifact inspection, Provenance and ModelStore::import for uploads; limits::measure and ModelStore::record_limits (video M2); the text-to-speech catalog (Purpose::Speak, CatalogEntry::speech/license/restricted) and Consent::accepting_license (0.5.5)
+[[requires]]                    # artifact inspection, Provenance and ModelStore::import for uploads; limits::measure and ModelStore::record_limits (video M2); the text-to-speech catalog (Purpose::Speak, CatalogEntry::speech/license/restricted) and Consent::accepting_license (0.5.5); sharded checkpoints (CatalogEntry::files, is_sharded, weights_bytes), engine_args, gated, revision, and the vLLM transcribers qwen3-asr-1.7b, whisper-large-v3-turbo and cohere-transcribe-03-2026 (0.5.6, 0.5.7)
 crate = "weirdnet-model"
-version = "0.5.5"
+version = "0.5.7"
 manifest = "Cargo.toml"
 lock = "Cargo.lock"
 pin = "none"

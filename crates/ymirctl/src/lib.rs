@@ -851,7 +851,7 @@ async fn setup_cmd(paths: &Paths, args: SetupArgs, out: &mut dyn Write, input: &
     }
     writeln!(out, "Models:")?;
     for m in &p.config.model.local {
-        let size = weirdnet_model::hw::find(&m.id).map(|e| format!(" ({})", weirdnet_model::human(e.spec.size))).unwrap_or_default();
+        let size = weirdnet_model::hw::find(&m.id).map(|e| format!(" ({})", weirdnet_model::human(e.weights_bytes()))).unwrap_or_default();
         let mlx = (m.backend.as_deref() == Some("mlx")).then(|| ymir_core::mlx::weights(&m.id)).flatten();
         let size = mlx.map(|w| format!(" ({})", weirdnet_model::human(w.size))).unwrap_or(size);
         let missing =
@@ -888,12 +888,13 @@ async fn setup_cmd(paths: &Paths, args: SetupArgs, out: &mut dyn Write, input: &
                 writeln!(out, "Skipped {}", e.spec.id)?;
                 continue;
             }
-            let spec = e.spec.clone();
+            // Every shard of a sharded checkpoint, under the one Consent (they share the entry's id).
+            let parts = e.files();
             let st = store.clone();
             let path = tokio::task::spawn_blocking(move || {
-                let consent = weirdnet_model::Consent::given(&spec);
+                let consent = weirdnet_model::Consent::given(&parts[0]);
                 let mut last = 0u32;
-                weirdnet_model::download(&st, &spec, &consent, &mut |pr| {
+                weirdnet_model::download_parts(&st, &parts, &consent, &mut |pr| {
                     let pct = (pr.fraction() * 100.0) as u32;
                     if pct >= last + 10 {
                         last = pct;

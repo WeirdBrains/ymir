@@ -8,6 +8,15 @@ All notable changes to Ymir are listed here. The format follows
 
 ### Added
 
+- The catalog's vLLM speech-to-text models (`weirdnet-model` 0.5.6/0.5.7): `qwen3-asr-1.7b`, `whisper-large-v3-turbo` and
+  `cohere-transcribe-03-2026` (gated: accept its terms on the Hub, `HF_TOKEN` on the node) show in `ymirctl models catalog
+  --purpose transcribe` (`shards`, `gated`, and `download_bytes` counting every shard of a sharded checkpoint, where it
+  counted the first), and `ymirctl models pull ID --register` registers them. A `[[model.local]]` with a catalog id runs as
+  the catalog says: the entry's engine flags follow the operator's `args` (`--trust-remote-code` for Cohere), Whisper's audio
+  window is 30 s, and no `file` means the entry's Hub repo. Each vLLM transcriber starts with `VLLM_USE_RUST_FRONTEND=0` in its
+  own environment (`weirdnet-backends` 0.4.15). `ymirctl setup --download` fetches every shard of a sharded catalog model under
+  one consent. Pins: `weirdnet-model` 0.5.7, `weirdnet-backends` =0.4.15.
+
 - Stored voices replicate between your inference nodes (SV3): a voice added, edited, disabled, enabled or deleted on one
   inference node reaches the others as sealed `ymir.voices` records (the clip once, chunked; the record without use counts),
   each node re-sealing it under its own keychain key and checking it as `voice add` does (your own voice only, this node's
