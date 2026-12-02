@@ -277,8 +277,20 @@ impl Daemon {
             });
             crate::adapters::drop_wrong_base(&cfg, &mut launches);
             crate::adapters::keep_servable(&mut launches);
-            // Contexts: each model's full trained length, cut only where its KV cache would not fit.
             let hw = weirdnet_model::hw::detect();
+            // A GB10's vLLM wheels have no FlashAttention-2 code for sm_121: a transcriber needs
+            // other attention backends (the operator's own flags win).
+            for l in launches.iter_mut().filter(|l| l.engine == EngineKind::Vllm && l.wrap.is_none() && l.transcribe) {
+                let add = crate::vllm::transcriber_args(&l.extra_args, &hw);
+                if !add.is_empty() {
+                    tracing::info!(model = %l.id, "GB10 (sm_121): vLLM transcriber gets {}", add.join(" "));
+                    l.extra_args.extend(add);
+                }
+            }
+            for problem in crate::vllm::frontend_problems(cfg.vllm_python_in_effect(), &launches, &cfg.models_dir()) {
+                tracing::warn!("{problem}");
+            }
+            // Contexts: each model's full trained length, cut only where its KV cache would not fit.
             let budget = weirdnet_model::hw::budget(
                 &hw,
                 weirdnet_model::hw::parse_size(&cfg.model.memory_budget),

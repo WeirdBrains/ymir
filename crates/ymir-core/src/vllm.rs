@@ -122,6 +122,94 @@ pub fn parser_args(args: &[String], reasoning: Option<&str>, tool: Option<&str>,
     out
 }
 
+/// NVIDIA GB10 (compute capability 12.1, `sm_121`). The wheels' FlashAttention-2 kernels carry no
+/// code for it (an "unsupported toolchain" PTX error at the first request or while profiling).
+pub fn is_sm121(hw: &Hardware) -> bool {
+    hw.gpus.iter().any(|g| g.accel == Accel::Nvidia && (g.compute_capability == Some((12, 1)) || g.name.to_ascii_lowercase().contains("gb10")))
+}
+
+/// The attention backends a speech-to-text model needs on a GB10: `TORCH_SDPA` for the audio
+/// encoder and `TRITON_ATTN` for the decoder (Qwen3-ASR-1.7B on m1 and m2, 2026-12-01).
+pub const SM121_ATTENTION_ARGS: &[&str] = &["--mm-encoder-attn-backend", "TORCH_SDPA", "--attention-backend", "TRITON_ATTN"];
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag || a.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
+}
+
+/// What to add to a vLLM transcriber's arguments on `hw`: on a GB10 the attention backends of
+/// [`SM121_ATTENTION_ARGS`], each unless `args` already sets that flag (the operator's choice
+/// wins). Nothing on other hardware.
+pub fn transcriber_args(args: &[String], hw: &Hardware) -> Vec<String> {
+    if !is_sm121(hw) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for pair in SM121_ATTENTION_ARGS.chunks(2) {
+        if !has_flag(args, pair[0]) {
+            out.extend(pair.iter().map(|s| s.to_string()));
+        }
+    }
+    out
+}
+
+/// vLLM 0.34's default frontend is a Rust one (`vllm-rs`). It has no `/v1/audio/transcriptions`
+/// (404), so a node that serves a vLLM transcriber runs the Python frontend, unless the operator
+/// chose (`[model] vllm_frontend`, or `VLLM_USE_RUST_FRONTEND` in ymird's environment).
+pub const FRONTEND_ENV: &str = "VLLM_USE_RUST_FRONTEND";
+
+/// A launcher that runs `program` (a `vllm`) with the Python frontend: `engines/vllm-python-frontend`
+/// beside the managed venv. Rewritten at each start. Linux and macOS only (vLLM runs nowhere else).
+pub fn write_frontend_wrapper(engines_dir: &Path, program: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(engines_dir)?;
+    let path = engines_dir.join("vllm-python-frontend");
+    let quoted = program.to_string_lossy().replace('\'', "'\\''");
+    let body = format!(
+        "#!/bin/sh\n# Written by ymird: vLLM's Rust frontend has no /v1/audio/transcriptions, and this node serves a transcriber.\n# Set `[model] vllm_frontend = \"rust\"` to stop this.\nexport {FRONTEND_ENV}=0\nexec '{quoted}' \"$@\"\n"
+    );
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
+        let mut f = std::fs::File::create(&path)?;
+        f.write_all(body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(path)
+}
+
+/// What is wrong with vLLM's frontend for `launches` (the vLLM models this node starts), as log
+/// lines: a transcriber while the Rust frontend is in use (it 404s on `/v1/audio/transcriptions`),
+/// and, on the Rust frontend, a model folder without `tokenizer.json` (vllm-rs reads only that
+/// file: Qwen3-ASR on m2 failed to start with no hint why). `python`: the Python frontend is in
+/// effect, which has neither problem.
+pub fn frontend_problems(python: bool, launches: &[weirdnet_backends::ModelLaunch], models_dir: &Path) -> Vec<String> {
+    use weirdnet_backends::EngineKind;
+    if python {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for l in launches.iter().filter(|l| l.engine == EngineKind::Vllm && l.wrap.is_none()) {
+        if l.transcribe {
+            out.push(format!(
+                "{}: a transcriber on vLLM's Rust frontend, which has no /v1/audio/transcriptions (requests get 404). Use `[model] vllm_frontend = \"auto\"` (the default) or \"python\", and unset {FRONTEND_ENV}",
+                l.id
+            ));
+        }
+        if let Ok((config, _)) = crate::kvfit::vllm_files(l, models_dir)
+            && let Some(dir) = config.parent()
+            && !dir.join("tokenizer.json").is_file()
+        {
+            out.push(format!(
+                "{}: vLLM's Rust frontend needs tokenizer.json in the model folder ({}) and it is missing, so the model will fail to start. Create it (`AutoTokenizer.from_pretrained(DIR).save_pretrained(DIR)`) or set `[model] vllm_frontend = \"python\"`",
+                l.id,
+                dir.display()
+            ));
+        }
+    }
+    out
+}
+
 /// The official image to use for Inkling, if `source` is that model.
 pub fn image_for(source: &str) -> Option<&'static str> {
     is_inkling(source).then_some(INKLING_IMAGE)
@@ -438,5 +526,52 @@ mod tests {
         assert!(old.supports_inkling(true));
         let new = Probe::from_output("0.35.0", "");
         assert!(new.supports_inkling(false));
+    }
+
+    #[test]
+    fn gb10_transcribers_get_attention_backends_unless_set() {
+        let gb10 = hw("NVIDIA GB10", Some((12, 1)), true);
+        let none: Vec<String> = Vec::new();
+        assert_eq!(transcriber_args(&none, &gb10), SM121_ATTENTION_ARGS);
+        let own = vec!["--attention-backend=FLASHINFER".to_string()];
+        assert_eq!(transcriber_args(&own, &gb10), ["--mm-encoder-attn-backend", "TORCH_SDPA"]);
+        let both = SM121_ATTENTION_ARGS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(transcriber_args(&both, &gb10).is_empty());
+        assert!(!is_sm121(&hw("NVIDIA Thing", None, true)));
+        assert!(is_sm121(&hw("NVIDIA GB10", None, true)), "named GB10, capability unknown");
+        assert!(transcriber_args(&none, &hw("NVIDIA H100", Some((9, 0)), false)).is_empty());
+        assert!(transcriber_args(&none, &hw("RTX 5090", Some((12, 0)), false)).is_empty(), "sm_120 is not sm_121");
+    }
+
+    #[test]
+    fn rust_frontend_problems_are_reported() {
+        use weirdnet_backends::{EngineKind, ModelLaunch};
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("asr");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        let l = ModelLaunch::new("asr", EngineKind::Vllm, dir.to_string_lossy()).with_transcribe(true);
+        let p = frontend_problems(false, std::slice::from_ref(&l), d.path());
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0].contains("no /v1/audio/transcriptions") && p[1].contains("tokenizer.json"), "{p:?}");
+        std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+        let chat = ModelLaunch::new("asr", EngineKind::Vllm, dir.to_string_lossy());
+        assert!(frontend_problems(false, &[chat], d.path()).is_empty(), "a chat model with a tokenizer is fine");
+        assert_eq!(frontend_problems(false, std::slice::from_ref(&l), d.path()).len(), 1);
+        assert!(frontend_problems(true, std::slice::from_ref(&l), d.path()).is_empty(), "the Python frontend has neither problem");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frontend_wrapper_sets_the_env_and_execs_the_program() {
+        let d = tempfile::tempdir().unwrap();
+        let w = write_frontend_wrapper(d.path(), Path::new("/opt/it's/vllm")).unwrap();
+        let body = std::fs::read_to_string(&w).unwrap();
+        assert!(body.contains("export VLLM_USE_RUST_FRONTEND=0"), "{body}");
+        assert!(body.contains("exec '/opt/it'\\''s/vllm' \"$@\""), "{body}");
+        let sh = std::process::Command::new("sh").arg("-n").arg(&w).status().unwrap();
+        assert!(sh.success(), "valid shell");
+        // Again: same file, still executable.
+        assert_eq!(write_frontend_wrapper(d.path(), Path::new("/opt/it's/vllm")).unwrap(), w);
     }
 }

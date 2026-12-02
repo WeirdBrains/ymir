@@ -256,6 +256,12 @@ pub struct ModelSection {
     /// when a model uses it.
     #[serde(default = "auto", skip_serializing_if = "is_auto")]
     pub vllm_omni: String,
+    /// Which frontend vLLM serves HTTP with: `auto` (the Python one when this node runs a vLLM
+    /// transcriber, else vLLM's default), `python` (always) or `rust` (never change it). vLLM
+    /// 0.34's Rust frontend has no `/v1/audio/transcriptions`, so speech-to-text 404s on it.
+    /// The choice is per node: it applies to every vLLM model here.
+    #[serde(default = "auto", skip_serializing_if = "is_auto")]
+    pub vllm_frontend: String,
     /// Ray, for `vllm-ray` split models: `auto` (the managed vLLM venv, else `PATH`) |
     /// `system:/path/to/ray` | `off`.
     #[serde(default = "auto", skip_serializing_if = "is_auto")]
@@ -344,6 +350,7 @@ impl Default for ModelSection {
             rpc_args: Vec::new(),
             vllm: auto(),
             vllm_omni: auto(),
+            vllm_frontend: auto(),
             ray: auto(),
             ray_args: Vec::new(),
             ray_trust_firewall: false,
@@ -834,6 +841,9 @@ impl NodeConfig {
             }
         }
         keep_warm(&self.model.keep_warm).context("[model] keep_warm")?;
+        if !matches!(self.model.vllm_frontend.as_str(), "auto" | "python" | "rust") {
+            bail!("[model] vllm_frontend must be auto, python or rust, not {:?}", self.model.vllm_frontend);
+        }
         for c in &self.model.callers {
             if c.parse::<weirdnet_net::PeerId>().is_err() {
                 bail!(
@@ -1132,6 +1142,25 @@ impl NodeConfig {
             }
         }
         if let Some(p) = resolve_vllm(&self.model, paths) {
+            // vLLM's Rust frontend has no /v1/audio/transcriptions: run the Python one on a node
+            // that serves a transcriber (a container image is the operator's own setup).
+            let p = if self.vllm_python_frontend() && cfg!(unix) && !vllm_via_image(&self.model) {
+                match crate::vllm::write_frontend_wrapper(&paths.engines(), &p) {
+                    Ok(w) => {
+                        tracing::info!(
+                            "vLLM runs with the Python frontend ({}=0): this node serves a transcriber, and vLLM's Rust frontend has no /v1/audio/transcriptions",
+                            crate::vllm::FRONTEND_ENV
+                        );
+                        w
+                    }
+                    Err(e) => {
+                        tracing::warn!("could not write the Python-frontend launcher for vLLM ({e}); transcribers will 404 on vLLM's Rust frontend");
+                        p
+                    }
+                }
+            } else {
+                p
+            };
             out.push(EngineConfig::vllm(p));
         }
         if self.model.local.iter().any(|m| m.backend.as_deref() == Some("vllm-omni")) {
@@ -1143,6 +1172,30 @@ impl NodeConfig {
             }
         }
         out
+    }
+
+    /// Whether ymird starts vLLM with the Python frontend (`VLLM_USE_RUST_FRONTEND=0`): `[model]
+    /// vllm_frontend = "python"`, or `auto` with a vLLM transcriber that ymird starts here and
+    /// no `VLLM_USE_RUST_FRONTEND` in its environment (the operator's own setting wins).
+    pub fn vllm_python_frontend(&self) -> bool {
+        match self.model.vllm_frontend.as_str() {
+            "python" => true,
+            "rust" => false,
+            _ => std::env::var_os(crate::vllm::FRONTEND_ENV).is_none() && self.vllm_transcribers_here(),
+        }
+    }
+
+    /// Whether vLLM will run its Python frontend: ymird sets it ([`Self::vllm_python_frontend`]), or
+    /// the operator's `VLLM_USE_RUST_FRONTEND` says `0`/`false`/`off`/`no` (their own launcher or
+    /// service environment).
+    pub fn vllm_python_in_effect(&self) -> bool {
+        self.vllm_python_frontend()
+            || std::env::var(crate::vllm::FRONTEND_ENV).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    }
+
+    /// Whether a `role = "transcribe"` vLLM model is started by this node (not a wrapped server).
+    pub fn vllm_transcribers_here(&self) -> bool {
+        self.model.local.iter().any(|m| m.is_transcriber() && m.backend.as_deref() == Some("vllm") && m.wrap.is_none())
     }
 
     /// `rpc-server`, when this node can be a worker.
@@ -1270,6 +1323,12 @@ impl NodeConfig {
                 if let Some(c) = crate::kvfit::arg_value(&m.args, flags).and_then(|v| v.parse::<u32>().ok()) {
                     l.context = Some(c);
                     l.extra_args = crate::kvfit::strip_arg(&m.args, flags);
+                }
+                // A vLLM transcriber without a context gets a short one: left to vLLM it would size
+                // its KV cache for the model's whole trained length (tens of thousands of tokens of
+                // audio) and not start inside the small share Ymir reserves for it.
+                if engine == EngineKind::Vllm && m.wrap.is_none() && m.is_transcriber() && l.context.is_none() {
+                    l.context = crate::kvfit::transcriber_context(&l, &dir);
                 }
                 let has_own = m.args.iter().any(|a| a == "--mmproj" || a == "-mm" || a == "--no-mmproj");
                 if engine == EngineKind::Llamacpp
@@ -1863,6 +1922,54 @@ mod tests {
         // A license named in the settings counts too.
         let own = model("[[model.local]]\nid = \"tts\"\nrole = \"speak\"\n[model.local.speak]\nlicense = \"fish-audio-research\"\n");
         assert!(!own.guests_may_speak());
+    }
+
+    /// A vLLM transcriber with no `context` gets a short one (Qwen3-ASR), none for Whisper (vLLM derives 448), and keeps its own.
+    #[test]
+    fn vllm_transcribers_get_a_short_default_context() {
+        let d = tempfile::tempdir().unwrap();
+        let mk = |name: &str, config: &str| {
+            let p = d.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("config.json"), config).unwrap();
+            std::fs::write(p.join("model.safetensors"), vec![0u8; 16]).unwrap();
+            p.to_string_lossy().replace('\\', "/")
+        };
+        let asr =
+            mk("asr", r#"{"architectures":["Qwen3ASRForConditionalGeneration"],"thinker_config":{"text_config":{"max_position_embeddings":65536}}}"#);
+        let short = mk("short", r#"{"architectures":["Other"],"max_position_embeddings":4096}"#);
+        let whisper = mk("whisper", r#"{"architectures":["WhisperForConditionalGeneration"],"max_target_positions":448}"#);
+        let cfg: NodeConfig = toml::from_str(&format!(
+            "[[model.local]]\nid = \"asr\"\nbackend = \"vllm\"\nrole = \"transcribe\"\nfile = \"{asr}\"\n\
+             [[model.local]]\nid = \"short\"\nbackend = \"vllm\"\nrole = \"transcribe\"\nfile = \"{short}\"\n\
+             [[model.local]]\nid = \"whisper\"\nbackend = \"vllm\"\nrole = \"transcribe\"\nfile = \"{whisper}\"\n\
+             [[model.local]]\nid = \"own\"\nbackend = \"vllm\"\nrole = \"transcribe\"\nfile = \"{asr}\"\ncontext = 2048\n"
+        ))
+        .unwrap();
+        cfg.validate().unwrap();
+        let l = cfg.launches();
+        let ctx: Vec<Option<u32>> = l.iter().map(|x| x.context).collect();
+        assert_eq!(ctx, [Some(8192), Some(4096), None, Some(2048)]);
+    }
+
+    #[test]
+    fn the_vllm_frontend_is_python_for_a_node_with_a_vllm_transcriber() {
+        let with = |model: &str, frontend: &str| -> NodeConfig {
+            toml::from_str(&format!("[model]\nvllm_frontend = \"{frontend}\"\n[[model.local]]\nid = \"m\"\nbackend = \"vllm\"\n{model}")).unwrap()
+        };
+        let asr = "role = \"transcribe\"\n";
+        assert!(with(asr, "python").vllm_python_frontend() && with("", "python").vllm_python_frontend());
+        assert!(!with(asr, "rust").vllm_python_frontend());
+        if std::env::var_os(crate::vllm::FRONTEND_ENV).is_none() {
+            assert!(with(asr, "auto").vllm_python_frontend(), "a vLLM transcriber needs the Python frontend");
+            assert!(!with("", "auto").vllm_python_frontend(), "chat models keep vLLM's default");
+            assert!(
+                !with("wrap = \"http://127.0.0.1:9/v1\"\nrole = \"transcribe\"\n", "auto").vllm_python_frontend(),
+                "a wrapped server is the operator's"
+            );
+        }
+        let bad = with("", "go");
+        assert!(bad.validate().unwrap_err().to_string().contains("vllm_frontend"));
     }
 
     #[test]

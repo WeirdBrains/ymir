@@ -7,8 +7,8 @@
 //!
 //! - its weights (the safetensors in its folder, or what `ymirctl models pull` recorded);
 //! - the KV cache for its context times its concurrent sequences (`--max-num-seqs`, else the
-//!   model's `slots`, else 1), in the cache's dtype (`--kv-cache-dtype`); a transcriber or
-//!   embedding model has no chat context and gets [`FIXED_KV`];
+//!   model's `slots`, else 1), in the cache's dtype (`--kv-cache-dtype`); an embedding model
+//!   has no chat context and gets [`FIXED_KV`], a transcriber [`TRANSCRIBER_KV`] and [`AUDIO_ENCODER`];
 //! - runtime headroom: [`RUNTIME_BASE`] plus [`RUNTIME_WEIGHT_PCT`] of the weights for
 //!   activations, the sampler and the allocator, plus [`CUDA_GRAPHS`] unless `--enforce-eager`;
 //! - for a model that reads images or video, [`VISION_ENCODER`] for the vision encoder's
@@ -35,9 +35,14 @@ pub const RUNTIME_WEIGHT_PCT: u64 = 5;
 pub const CUDA_GRAPHS: u64 = GIB;
 /// The vision encoder's activations on the largest image or clip vLLM profiles.
 pub const VISION_ENCODER: u64 = 3 * GIB;
-/// The KV cache and buffers of a transcriber or embedding model, which have no chat context to
-/// size for (Whisper's decoder holds 448 tokens).
+/// The KV cache and buffers of an embedding model, which has no chat context to size for.
 pub const FIXED_KV: u64 = GIB;
+/// The KV cache of a transcriber: its audio and text for [`crate::kvfit::TRANSCRIBER_CONTEXT`]
+/// tokens (about 1 GiB for Qwen3-ASR-1.7B), a few requests, and vLLM's profiling buffers. One
+/// GiB was too little: Qwen3-ASR-1.7B on a GB10 needed about 0.12 of the node (2026-12-01).
+pub const TRANSCRIBER_KV: u64 = 4 * GIB;
+/// The audio encoder's activations on the longest clip vLLM profiles with.
+pub const AUDIO_ENCODER: u64 = 3 * GIB;
 /// The most Ymir asks vLLM for: the rest stays for the OS and the CUDA context.
 pub const MAX_UTILIZATION: f64 = 0.95;
 /// The vLLM flags for the utilization.
@@ -71,7 +76,8 @@ impl Reservation {
         if self.overridden {
             return format!("reserves {} ({:.2} of {}, set by gpu_memory_utilization)", gib(self.total), self.utilization, gib(self.pool));
         }
-        let vision = if self.vision > 0 { format!(" + vision encoder {}", gib(self.vision)) } else { String::new() };
+        let encoder = if self.context == 0 { "audio encoder" } else { "vision encoder" };
+        let vision = if self.vision > 0 { format!(" + {encoder} {}", gib(self.vision)) } else { String::new() };
         let kv = if self.context == 0 {
             format!("{} (no chat context)", gib(self.kv))
         } else {
@@ -116,22 +122,24 @@ fn total_fits(l: &ModelLaunch, total: u64, pool: u64) -> Result<()> {
     Ok(())
 }
 
-/// Sizes a transcriber or embedding model (no chat context): its weights, [`FIXED_KV`] and the
-/// runtime.
+/// Sizes a transcriber or embedding model (no chat context): its weights and the runtime, plus
+/// [`FIXED_KV`] for an embedding model, or [`TRANSCRIBER_KV`] and the [`AUDIO_ENCODER`] for a
+/// transcriber (reported in `vision`, the encoder's share).
 pub fn size_fixed(l: &ModelLaunch, weights: u64, pool: u64) -> Result<Reservation> {
     if weights == 0 {
         bail!("the weights' size for {} is unknown", l.source);
     }
     let runtime = runtime_of(l, weights);
-    let total = weights + FIXED_KV + runtime;
+    let (kv, encoder) = if l.transcribe { (TRANSCRIBER_KV, AUDIO_ENCODER) } else { (FIXED_KV, 0) };
+    let total = weights + kv + runtime + encoder;
     total_fits(l, total, pool)?;
     Ok(Reservation {
         weights,
-        kv: FIXED_KV,
+        kv,
         context: 0,
         sequences: 0,
         runtime,
-        vision: 0,
+        vision: encoder,
         total,
         pool,
         utilization: utilization(total, pool),
@@ -355,10 +363,18 @@ mod tests {
         let mut l = ModelLaunch::new("whisper", EngineKind::Vllm, "openai/whisper-large-v3");
         l.transcribe = true;
         let r = size_fixed(&l, 3 * GIB, 128 * GIB).unwrap();
-        assert_eq!(r.total, 3 * GIB + FIXED_KV + RUNTIME_BASE + 3 * GIB / 100 * 5 + CUDA_GRAPHS);
-        assert_eq!(r.utilization, 0.05);
-        assert!(r.line().contains("KV 1.0 GiB (no chat context)"), "{}", r.line());
+        assert_eq!(r.total, 3 * GIB + TRANSCRIBER_KV + AUDIO_ENCODER + RUNTIME_BASE + 3 * GIB / 100 * 5 + CUDA_GRAPHS);
+        assert_eq!(r.utilization, 0.10);
+        assert!(r.line().contains("KV 4.0 GiB (no chat context)") && r.line().contains("audio encoder 3.0 GiB"), "{}", r.line());
         assert!(size_fixed(&l, 0, 128 * GIB).is_err());
+        // Qwen3-ASR-1.7B (about 4.4 GiB of weights) on a 121 GiB GB10 stays above vLLM's profiling need (0.12 worked).
+        let asr = size_fixed(&l, 4_700_000_000, 121 * GIB).unwrap();
+        assert!((0.11..=0.13).contains(&asr.utilization), "{}", asr.utilization);
+        // An embedding model keeps the small fixed cache and no encoder.
+        let mut e = ModelLaunch::new("emb", EngineKind::Vllm, "Qwen/Qwen3-Embedding-0.6B");
+        e.embedding = true;
+        let r = size_fixed(&e, 3 * GIB, 128 * GIB).unwrap();
+        assert_eq!((r.kv, r.vision), (FIXED_KV, 0));
     }
 
     #[test]

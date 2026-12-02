@@ -638,6 +638,26 @@ pub fn vllm_files(l: &ModelLaunch, models_dir: &Path) -> Result<(PathBuf, u64)> 
     Ok((snap.join("config.json"), safetensors_bytes(&snap)))
 }
 
+/// The context a vLLM speech-to-text model gets when node.toml sets none: [`TRANSCRIBER_CONTEXT`],
+/// or the model's own length when that is shorter. `None` for Whisper (its decoder holds 448
+/// tokens and vLLM derives that itself; a larger `--max-model-len` is refused) and when the
+/// config can't be read.
+pub fn transcriber_context(l: &ModelLaunch, models_dir: &Path) -> Option<u32> {
+    let (config, _) = vllm_files(l, models_dir).ok()?;
+    let v: Value = serde_json::from_slice(&std::fs::read(config).ok()?).ok()?;
+    if v["architectures"].as_array().is_some_and(|a| a.iter().filter_map(Value::as_str).any(|n| n.contains("Whisper"))) {
+        return None;
+    }
+    let text = [&v["thinker_config"]["text_config"], &v["text_config"], &v]
+        .into_iter()
+        .find(|t| t.is_object() && derived_max_len(t, &v).is_some())
+        .and_then(|t| derived_max_len(t, &v));
+    Some(u32::try_from(text.unwrap_or(u64::from(TRANSCRIBER_CONTEXT)).min(u64::from(TRANSCRIBER_CONTEXT))).ok()?.max(1))
+}
+
+/// The context of a vLLM transcriber with none set (Qwen3-ASR's audio plus its text fit in it).
+pub const TRANSCRIBER_CONTEXT: u32 = 8192;
+
 /// Reads `l`'s shape: the GGUF header for llama.cpp; for vLLM the `config.json` in a local model
 /// folder, the one `ymirctl models pull` saved, or the Hugging Face cache's.
 pub fn resolve(l: &ModelLaunch, models_dir: &Path) -> Result<Resolved> {
