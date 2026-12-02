@@ -64,6 +64,20 @@ impl OsKeyring {
         Ok(Self { store: native_store()?, service: SERVICE.into(), name: ENTRY.into() })
     }
 
+    /// This platform's keychain under another service and entry name: for checking the real backend with a
+    /// throwaway entry (`tests/real_keyring.rs`), never for a node.
+    pub fn native_named(service: &str, name: &str) -> Result<Self, KeyError> {
+        Ok(Self { store: native_store()?, service: service.into(), name: name.into() })
+    }
+
+    /// Deletes this entry from the keychain (the throwaway entries of `tests/real_keyring.rs`).
+    pub fn delete_entry(&self) -> Result<(), KeyError> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(KcError::NoEntry) => Ok(()),
+            Err(e) => Err(kc(e)),
+        }
+    }
+
     /// Any `keyring-core` store (`keyring_core::mock::Store` in tests).
     pub fn with_store(store: Arc<CredentialStore>) -> Self {
         Self { store, service: SERVICE.into(), name: ENTRY.into() }

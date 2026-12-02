@@ -79,6 +79,12 @@ Michael's answers to the open questions of the first draft, and what each became
   it binds each file to its voice id (a file moved onto another voice does not open) and gives SV3 something to ship to a
   replica without handing over the node key. Copies of the folder taken before a delete (a backup, an old sync page) stay
   readable by anyone holding the node key, as with any encrypted store; `voice rm` is not a way to recall a backup.
+- **Checked against a real keychain (2026-12-02, alien-blue, GNOME Keyring over the Secret Service).** The ignored test
+  `crates/ymir-core/tests/real_keyring.rs` (run by hand, `YMIR_KEYCHAIN_CHECK=live`) uses a throwaway keychain entry and a
+  temporary folder: key creation and read-back, seal and unseal of a synthetic clip, a restarted store reading it, a
+  keychain without the key refusing (and making no new key), and delete overwriting the clip and record with zeros before the
+  unlink. With the session bus pointed at nothing (`YMIR_KEYCHAIN_CHECK=none`) the node's own provider reports the store
+  `unavailable`, `voice add` fails with `voice-store-unavailable`, and no file is written. The throwaway entries are deleted.
 - **The `ymirctl status` voices line is not built.** Reading the keychain on every `status` would prompt on desktops; `voice
   list` reports the store's state (`ready` or `unavailable` with the reason) instead.
 
