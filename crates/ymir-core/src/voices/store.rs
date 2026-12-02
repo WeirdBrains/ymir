@@ -91,8 +91,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Overwrites a file with zeros, flushes, and unlinks it.
+/// Overwrites a file with zeros, flushes, and unlinks it. The file first moves to a name no reader looks for
+/// (`.gone`), so a reader that holds no lock sees the voice present and whole or not there, never half zeroed.
 fn shred(path: &Path) {
+    let gone = path.with_extension("gone");
+    if std::fs::rename(path, &gone).is_err() {
+        return;
+    }
+    let path = gone.as_path();
     if let Ok(len) = std::fs::metadata(path).map(|m| m.len())
         && let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path)
     {
@@ -319,7 +325,12 @@ impl VoiceStore {
     fn all(&self, key: &Key) -> Result<Vec<Meta>> {
         let mut out = Vec::new();
         for id in self.files() {
-            out.push(self.read_meta(key, &id)?.0);
+            match self.read_meta(key, &id) {
+                Ok((m, _)) => out.push(m),
+                // Deleted since the folder was read.
+                Err(e) if e.code == code::NOT_FOUND => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(out)
     }

@@ -382,6 +382,49 @@ fn remove_overwrites_and_leaves_an_audit_row_without_content() {
     assert!(!json.contains("zebra") && !json.contains("narrator voice"), "{json}");
 }
 
+/// Readers hold no lock: while voices are added and deleted, `list` and `get` see a voice whole or not at all (a delete
+/// zeroes the record before it unlinks it, and a reader in between used to find "a voice record is damaged").
+#[test]
+fn readers_never_see_a_voice_half_deleted() {
+    let fx = Fx::new();
+    let s = Arc::new(fx.store());
+    s.add(new_voice("Keeper")).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let (s, stop) = (s.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut bad = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Err(e) = s.list() {
+                        bad.push(format!("list: {} {}", e.code, e.message));
+                    }
+                    for v in s.list().map(|l| l.voices).unwrap_or_default() {
+                        if let Err(e) = s.get(&v.id)
+                            && e.code != code::NOT_FOUND
+                        {
+                            bad.push(format!("get: {} {}", e.code, e.message));
+                        }
+                    }
+                }
+                bad
+            })
+        })
+        .collect();
+    for i in 0..30 {
+        let name = format!("Temp {i}");
+        let id = s.add(new_voice(&name)).unwrap().id;
+        s.remove(&id).unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        let bad = r.join().unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+    assert_eq!(s.list().unwrap().voices.len(), 1);
+    assert!(fx.files().iter().all(|p| p.extension().is_none_or(|e| e != "gone")), "{:?}", fx.files());
+}
+
 #[test]
 fn use_is_audited_with_counts_only() {
     let fx = Fx::new();

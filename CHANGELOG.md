@@ -29,6 +29,10 @@ All notable changes to Ymir are listed here. The format follows
 - `/ymir/voices/1` and `ymirctl voice --node NAME ...`: add to, list, show, edit, disable, enable, delete and audit another of
   your nodes' stored voices over Weirdnet (your linked devices only; a stored clip never comes out of it).
 
+### Fixed
+
+- Stored voices: a reader (`voice list`, `show`, the replication export) that ran while a voice was being deleted could find its record half overwritten and fail with "a voice record is damaged". A delete now moves the files out of sight before it overwrites them, and `list` skips a voice deleted since it read the folder.
+
 ## [0.27.0] - 2026-12-02
 
 ### Added
