@@ -328,6 +328,14 @@ pub mod mock {
         let reason = if code == 206 { "Partial Content" } else { "OK" };
         let _ = write!(w, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", slice.len());
         let _ = w.write_all(&slice[..cut.map_or(slice.len(), |c| c.min(slice.len()))]);
+        // Close the way a server does: send the FIN, then wait for the client to finish reading and hang up. Dropping the
+        // socket straight away can reset the connection on Windows, and the client then reports "Peer disconnected" for a
+        // response that was sent whole.
+        let _ = w.flush();
+        let _ = w.shutdown(std::net::Shutdown::Write);
+        let _ = w.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut sink = [0u8; 256];
+        while std::io::Read::read(&mut w, &mut sink).is_ok_and(|n| n > 0) {}
     }
 }
 

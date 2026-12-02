@@ -6,6 +6,10 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Tests: the model-hub mock now closes connections after the client has read (a Windows runner saw "Peer disconnected" on a whole response), and the pool-update test waits up to ten minutes (was three) for a node to report its rollback on a loaded runner.
+
 ## [0.28.0] - 2026-12-02
 
 ### Added

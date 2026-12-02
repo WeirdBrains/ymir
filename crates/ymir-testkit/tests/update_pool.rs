@@ -107,7 +107,9 @@ async fn update_pool_pins_where_missing_refuses_another_pin_and_rolls_back_alone
 
     // The update, everywhere at once.
     let mut out = Vec::new();
-    let mut args = vec!["update", "pool", "--timeout", "3m"];
+    // Ten minutes: a node that does not serve on trial rolls itself back on its own deadline, and a loaded runner (the
+    // whole workspace's tests run at once) can take longer than three minutes to report it. A run that is not loaded waits no longer.
+    let mut args = vec!["update", "pool", "--timeout", "10m"];
     args.extend(pin_args);
     let e = ctl_with(&inf_h.home, &args, &mut out, "").await.unwrap_err();
     let out = String::from_utf8(out)?;
