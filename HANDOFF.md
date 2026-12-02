@@ -2,6 +2,18 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-12-02 06:00 EST: v0.27.0 released (stored cloned voices SV1/SV2, live-run fixes, 0.26.1 pooled fixes)
+
+**Release:** [v0.27.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.27.0). Release commit `db5d8f5` on `1a06a8a`, tag `v0.27.0`, Release run 46855578951 green (windows x86_64/aarch64/cuda, macOS aarch64 only, linux x86_64/aarch64 default and cuda, FreeBSD, MSI/setup, Arch packages).
+- **Contents:** stored cloned voices (SV1 encrypted store + SV2 `ymirctl voice`, `speak --voice-id`, MCP tools; consent `self` only; `[voices]` caps; docs/design/stored-voices.md); live-run fixes (vLLM Python frontend for transcribers, sm_121 attention args and KV, `--node` by device name, `served_by`, `verbose_json` fallback, systemd `StartLimitBurst=10`); the 0.26.1 pooled fixes that had been left unreleased (parsers, status/group down during a start, device names).
+- **Real keychain check** (alien-blue, GNOME Keyring over the Secret Service, throwaway entry and temp folder, run before the cut): key create/read-back, seal/unseal of a synthetic clip, restarted store, keychain without the key refuses, delete overwrites with zeros then unlinks, and with the session bus pointed at nothing the store is `unavailable` and writes nothing. Test: `crates/ymir-core/tests/real_keyring.rs` (ignored; `YMIR_KEYCHAIN_CHECK=live|none`). Throwaway entries deleted.
+- **Checks:** the cut ran fmt, clippy `-D warnings` and `cargo test --workspace --locked`. CI on `1a06a8a` green (46849736604). CI on `db5d8f5` failed once on `pooled_models` (`a_pooled_model_starts_on_its_first_request...`, "node busy", timing) and passed on rerun (46855578193); macOS 46855578306 and Pages 46855578292 green.
+- **Publishing:** 41 files on GitHub. `pub.sh` uploaded 31 files (sums ok 30, leak scan 0 hits); `sign-release.sh 0.27.0` added 4 Arch `.sig`s and 6 signed update bundles (`com.weirdbrains.ymir-stable-27000`) plus sums (EXIT 0); `weirdnet_release.py assets 0.27.0` ok incl. both FreeBSD files. Arch recipes `ce3225d`; TAUR ymir-bin and ymir-cuda-bin 0.27.0-1 (dry run first).
+- **Not done:** SV3+ (replication between inference nodes, `/ymir/voices/1`, guests, Bragi), the `ymirctl status` voices line. Homebrew not published. No node was deployed to.
+- **Flaky tests seen:** `vllm_keep_warm` and `pooled_models` under load; both pass alone.
+
+**Next:** SV3 (replication) when wanted; `ymirctl update now` on the nodes (not done here).
+
 ## 2026-11-29 23:34 EST: v0.26.0 released (pooled models: one model across machines on Ray)
 
 **Release:** [v0.26.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.26.0). Branch `pooled-models` merged `--no-ff` as `bf2aca8`, then branch `pooled-fixes` (fixes from the live run) merged `--no-ff` as `dc181b7`. Release commit `5388fbc`, tag `v0.26.0`, Release run 46348260136 green.
