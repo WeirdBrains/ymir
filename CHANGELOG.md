@@ -33,7 +33,7 @@ All notable changes to Ymir are listed here. The format follows
 
 ### Fixed
 
-- Stored voices: a reader (`voice list`, `show`, the replication export) that ran while a voice was being deleted could find its record half overwritten and fail with "a voice record is damaged". A delete now moves the files out of sight before it overwrites them, and `list` skips a voice deleted since it read the folder.
+- Stored voices: a reader (`voice list`, `show`, the replication export) that ran while a voice was being deleted could find its record half overwritten and fail with "a voice record is damaged". A delete now moves the files out of sight before it overwrites them, a reader that had one open gets "no such voice", and `list` skips a voice deleted since it read the folder.
 
 ## [0.27.0] - 2026-12-02
 

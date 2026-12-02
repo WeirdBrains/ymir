@@ -400,6 +400,13 @@ fn readers_never_see_a_voice_half_deleted() {
                         bad.push(format!("list: {} {}", e.code, e.message));
                     }
                     for v in s.list().map(|l| l.voices).unwrap_or_default() {
+                        if let Err(e) = s.export_clip(&v.id)
+                            && e.code != code::NOT_FOUND
+                        {
+                            bad.push(format!("export_clip: {} {}", e.code, e.message));
+                        }
+                    }
+                    for v in s.list().map(|l| l.voices).unwrap_or_default() {
                         if let Err(e) = s.get(&v.id)
                             && e.code != code::NOT_FOUND
                         {
@@ -411,7 +418,7 @@ fn readers_never_see_a_voice_half_deleted() {
             })
         })
         .collect();
-    for i in 0..30 {
+    for i in 0..80 {
         let name = format!("Temp {i}");
         let id = s.add(new_voice(&name)).unwrap().id;
         s.remove(&id).unwrap();

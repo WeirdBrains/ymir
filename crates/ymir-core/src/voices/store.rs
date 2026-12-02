@@ -294,7 +294,17 @@ impl VoiceStore {
         StoreStatus { state: state.into(), reason, voices: ids.len(), total_bytes: total }
     }
 
+    /// One voice's record. A reader holds no lock, so a delete can zero the file it has open (the delete moves it aside
+    /// first, so nobody opens it afterwards): a record that does not read whole, and whose file is gone, was deleted
+    /// meanwhile and is "no such voice", not damage.
     fn read_meta(&self, key: &Key, id: &str) -> Result<(Meta, Key)> {
+        match self.read_meta_file(key, id) {
+            Err(e) if e.code != code::NOT_FOUND && !self.meta_path(id).exists() => Err(VoiceError::new(code::NOT_FOUND, "no such voice")),
+            other => other,
+        }
+    }
+
+    fn read_meta_file(&self, key: &Key, id: &str) -> Result<(Meta, Key)> {
         let b = std::fs::read(self.meta_path(id)).map_err(|_| VoiceError::new(code::NOT_FOUND, "no such voice"))?;
         let rest = b.strip_prefix(META_MAGIC).filter(|r| r.len() > SEALED_KEY).ok_or_else(|| unavailable("a voice record is damaged"))?;
         let (wrapped, sealed) = rest.split_at(SEALED_KEY);
@@ -578,8 +588,9 @@ impl VoiceStore {
         let key = self.key(false).map_err(not_found_if_empty(reference))?;
         let id = self.find(&key, reference)?;
         let (m, _) = self.read_meta(&key, &id)?;
-        shred(&self.clip_path(&id));
+        // The record first: a voice with no record is gone for readers, one with a record and no clip is not.
         shred(&self.meta_path(&id));
+        shred(&self.clip_path(&id));
         self.audit(&key, &self.row("delete", &m, now));
         self.changed();
         Ok((m.id, m.name))
@@ -759,9 +770,18 @@ impl VoiceStore {
     pub fn export_clip(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
         let key = self.key(false).map_err(not_found_if_empty(id))?;
         let (_, dek) = self.read_meta(&key, id)?;
-        let b = std::fs::read(self.clip_path(id)).map_err(|_| unavailable("a voice's clip is missing"))?;
-        let sealed = b.strip_prefix(CLIP_MAGIC).ok_or_else(|| unavailable("a voice's clip is damaged"))?;
-        open(&dek, &aad("clip", id), sealed).ok_or_else(|| unavailable("a voice's clip does not open"))
+        let b = std::fs::read(self.clip_path(id)).map_err(|_| {
+            if self.meta_path(id).exists() { unavailable("a voice's clip is missing") } else { VoiceError::new(code::NOT_FOUND, "no such voice") }
+        })?;
+        let clip = b
+            .strip_prefix(CLIP_MAGIC)
+            .ok_or_else(|| unavailable("a voice's clip is damaged"))
+            .and_then(|sealed| open(&dek, &aad("clip", id), sealed).ok_or_else(|| unavailable("a voice's clip does not open")));
+        // Deleted while it was read (see `read_meta`).
+        match clip {
+            Err(_) if !self.clip_path(id).exists() => Err(VoiceError::new(code::NOT_FOUND, "no such voice")),
+            other => other,
+        }
     }
 
     fn peer_row(&self, op: &str, m: &Meta, at: i64) -> AuditRow {
@@ -866,8 +886,8 @@ impl VoiceStore {
             return Ok(false);
         }
         let (m, _) = self.read_meta(&key, id)?;
-        shred(&self.clip_path(id));
         shred(&self.meta_path(id));
+        shred(&self.clip_path(id));
         self.audit(&key, &self.peer_row("sync-delete", &m, now_ms()));
         Ok(true)
     }
