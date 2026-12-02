@@ -386,7 +386,7 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
     let stored = match &opts.stored {
         Some(reference) => {
             use ymir_core::voices::{State, ctl::VoiceCall};
-            let v = control::voice(socket, VoiceCall::Get { voice: reference.clone() }).await?.voice.context("ymird sent no voice")?;
+            let v = control::voice(socket, VoiceCall::Get { voice: reference.clone() }, None).await?.voice.context("ymird sent no voice")?;
             if v.state == State::Disabled {
                 bail!(
                     "{}: the voice `{}` is disabled; confirm it is your own voice again with `ymirctl voice enable`",

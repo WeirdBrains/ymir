@@ -329,6 +329,12 @@ pub fn train_hub(node: &Arc<SyncNode>, m: &Arc<Membership>, hints: &Hints, opts:
     crate::train_net::TrainHub::new(dir, Arc::new(dialer(node, hints)), Some(encode_cert(&m.our_cert())))
 }
 
+/// The `ymird` side of `ymirctl voice --node`: another of the user's nodes' stored voices over
+/// `/ymir/voices/1`, presenting this device's certificate.
+pub fn voice_net(node: &Arc<SyncNode>, m: &Arc<Membership>, hints: &Hints) -> crate::voices_net::VoiceNet {
+    crate::voices_net::VoiceNet::new(crate::voices_net::VoicesClient::new(Arc::new(dialer(node, hints)), Some(encode_cert(&m.our_cert()))), m.clone())
+}
+
 /// Fetches training bundles (`/ymir/blobs/1`) from the user's other devices into `blobs`,
 /// presenting this device's certificate.
 pub fn blobs_client(node: &Arc<SyncNode>, m: &Membership, hints: &Hints, blobs: Arc<crate::train_job::LocalBlobs>) -> crate::blobs_net::BlobsClient {

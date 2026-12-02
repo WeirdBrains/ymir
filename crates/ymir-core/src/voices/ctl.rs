@@ -58,6 +58,9 @@ pub struct VoiceAddJob {
     pub ref_text: Option<String>,
     pub consent: ConsentInput,
     pub bytes: u64,
+    /// Another of the owner's nodes to store it on (`ymirctl voice add --node`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

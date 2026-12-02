@@ -11,6 +11,7 @@
 
 pub mod ctl;
 pub mod keys;
+pub mod replica;
 pub mod store;
 
 #[cfg(test)]
@@ -70,6 +71,7 @@ pub enum StoreMode {
 /// max_reference_mib = 30         # one clip's size, 1 to 30 (infer/2 takes no more)
 /// max_ref_text_chars = 2000      # a transcript, 1 to 20000
 /// audit_days = 90                # how long the audit log keeps rows, 1 to 3650
+/// sync = true                    # replicate to the owner's other inference nodes (and receive theirs)
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +90,10 @@ pub struct VoiceSection {
     pub max_ref_text_chars: usize,
     #[serde(default = "d_audit")]
     pub audit_days: u32,
+    /// Replicate stored voices to the owner's other inference nodes, and take theirs (SV3). Off keeps this node's
+    /// voices to itself and ignores the others'. Replication needs this node's Weirdnet link to cover `ymir.voices`.
+    #[serde(default = "d_sync")]
+    pub sync: bool,
 }
 
 fn d_voices() -> usize {
@@ -108,6 +114,9 @@ fn d_text() -> usize {
 fn d_audit() -> u32 {
     DEFAULT_AUDIT_DAYS
 }
+fn d_sync() -> bool {
+    true
+}
 
 impl Default for VoiceSection {
     fn default() -> Self {
@@ -119,6 +128,7 @@ impl Default for VoiceSection {
             max_reference_mib: DEFAULT_MAX_REFERENCE_MIB,
             max_ref_text_chars: DEFAULT_MAX_REF_TEXT_CHARS,
             audit_days: DEFAULT_AUDIT_DAYS,
+            sync: true,
         }
     }
 }
@@ -234,6 +244,10 @@ pub mod code {
     pub const MODEL_CANNOT_CLONE: &str = "model-cannot-clone";
     pub const NEEDS_TEXT: &str = "voice-needs-text";
     pub const CLIP_TOO_LONG_FOR_MODEL: &str = "voice-clip-too-long-for-model";
+    /// The voice is stored on another of the owner's nodes and has not reached this one yet (SV3).
+    pub const NOT_SYNCED: &str = "voice-not-synced";
+    /// A voice that arrived from another node was refused here (damaged, not the owner's own, over a cap).
+    pub const SYNC_REFUSED: &str = "voice-sync-refused";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,13 +429,14 @@ pub struct Edit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRow {
     pub at: i64,
-    /// `create`, `edit`, `disable`, `enable`, `delete` or `use`.
+    /// `create`, `edit`, `disable`, `enable`, `delete` or `use`; `sync-add`, `sync-edit` and `sync-delete` when a
+    /// change came from another of the owner's nodes.
     pub op: String,
     pub voice: String,
     /// The voice's name at the time (create, edit and delete rows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Who asked: `local` for the control socket.
+    /// Who asked: `local` for the control socket, `peer` for a change that replicated in.
     pub caller: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -443,6 +458,32 @@ pub struct StoreStatus {
     pub total_bytes: u64,
 }
 
+/// A voice other nodes have that this one does not hold yet (or refused).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingVoice {
+    pub id: String,
+    pub name: String,
+    /// Why it is not here: `waiting for the clip` or the refusal.
+    pub why: String,
+}
+
+/// How replication of the store to the owner's other inference nodes stands (SV3). Absent when this node does
+/// not replicate (no store, or `[voices] sync = false`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SyncInfo {
+    /// Whether this node can publish and receive voices (its Weirdnet grant lists `ymir.voices`).
+    pub enabled: bool,
+    /// Other nodes that hold voices too.
+    pub replicas: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingVoice>,
+    /// When the last reconcile finished (ms since the Unix epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// What one `list` answers: the voices, the caps, the statement to show, and the store's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceList {
@@ -450,6 +491,8 @@ pub struct VoiceList {
     pub limits: Limits,
     pub consent_statement: ConsentStatement,
     pub store: StoreStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncInfo>,
 }
 
 /// A voice's reference, loaded for one speech request. Wiped on drop.

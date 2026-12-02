@@ -906,7 +906,7 @@ impl YmirTools {
 
     async fn voices_stored(&self) -> Result<Value> {
         use ymir_core::voices::ctl::VoiceCall;
-        let l = control::voice(&self.ctx.paths.socket(), VoiceCall::List).await?.list.context("ymird sent no voice list")?;
+        let l = control::voice(&self.ctx.paths.socket(), VoiceCall::List, None).await?.list.context("ymird sent no voice list")?;
         let mut v = serde_json::to_value(&l)?;
         v["voices"] = l.voices.iter().map(Self::public_voice).collect();
         Ok(v)
@@ -951,6 +951,7 @@ impl YmirTools {
             ref_text: str_arg(args, "ref_text").map(str::to_string),
             consent,
             bytes: 0,
+            node: None,
         };
         let v = control::voice_add(&socket, job, &clip).await?.voice.context("ymird sent no voice")?;
         Ok(json!({"voice": Self::public_voice(&v)}))
@@ -962,7 +963,7 @@ impl YmirTools {
         let voice = str_arg(args, "voice").context("`voice` is required")?.to_string();
         let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let edit = Edit { name: text("name"), description: text("description"), ref_text: text("ref_text") };
-        let v = control::voice(&self.ctx.paths.socket(), VoiceCall::Edit { voice, edit }).await?.voice.context("ymird sent no voice")?;
+        let v = control::voice(&self.ctx.paths.socket(), VoiceCall::Edit { voice, edit }, None).await?.voice.context("ymird sent no voice")?;
         Ok(json!({"voice": Self::public_voice(&v)}))
     }
 
@@ -970,7 +971,7 @@ impl YmirTools {
         use ymir_core::voices::ctl::VoiceCall;
         confirmed(args, "deleting a stored voice (for good)")?;
         let voice = str_arg(args, "voice").context("`voice` is required")?.to_string();
-        let r = control::voice(&self.ctx.paths.socket(), VoiceCall::Remove { voice }).await?.removed.context("ymird sent no answer")?;
+        let r = control::voice(&self.ctx.paths.socket(), VoiceCall::Remove { voice }, None).await?.removed.context("ymird sent no answer")?;
         Ok(json!({"deleted": r.id, "name": r.name}))
     }
 

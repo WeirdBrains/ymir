@@ -156,6 +156,7 @@ async fn node(home: &Path, voices: Held) -> Seen {
         update: ymir_core::update_net::UpdateService::for_home("test", Paths::new(std::env::temp_dir().join("ymir-update-unused"))),
         group_workers: None,
         voices,
+        voice_net: None,
     });
     let paths = Paths::new(home.to_path_buf());
     std::fs::create_dir_all(paths.state()).unwrap();
@@ -406,7 +407,7 @@ async fn a_node_without_a_store_says_why() {
     let home = tempfile::tempdir().unwrap();
     node(home.path(), Err("this node holds no stored voices: they live on inference nodes ([roles] inference = true)".into())).await;
     let socket = Paths::new(home.path().to_path_buf()).socket();
-    let e = control::voice(&socket, ymir_core::voices::ctl::VoiceCall::List).await.unwrap_err().to_string();
+    let e = control::voice(&socket, ymir_core::voices::ctl::VoiceCall::List, None).await.unwrap_err().to_string();
     assert!(e.contains("voice-store-unavailable") && e.contains("inference nodes"), "{e}");
     let e = ymirctl::speak::speak(&socket, &opts("Hello.", NAME), None, &mut |_| {}).await.unwrap_err().to_string();
     assert!(e.contains("voice-store-unavailable"), "{e}");

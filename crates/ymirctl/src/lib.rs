@@ -293,6 +293,11 @@ pub enum Cmd {
     /// (`ymirctl speak --voice-id NAME`): add a clip of your own voice, list, show, edit, disable,
     /// enable, delete and read the audit log.
     Voice {
+        /// Another of your nodes to run this on (its name as `ymirctl nodes` shows it), over Weirdnet. Voices
+        /// replicate between your inference nodes on their own; this reaches one that holds them, or adds a voice
+        /// to a node you are not on.
+        #[arg(long, global = true)]
+        node: Option<String>,
         #[command(subcommand)]
         cmd: voice::VoiceCmd,
     },
@@ -699,7 +704,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
         }
         Cmd::Transcribe(args) => transcribe::run(&paths.socket(), args, out, input).await,
         Cmd::Speak(args) => speak::run(&paths.socket(), args, out, input, speak::stdout_is_tty()).await,
-        Cmd::Voice { cmd } => voice::run(&paths.socket(), cmd, out, input, std::io::IsTerminal::is_terminal(&std::io::stdin())).await,
+        Cmd::Voice { node, cmd } => voice::run(&paths.socket(), node.as_deref(), cmd, out, input, std::io::IsTerminal::is_terminal(&std::io::stdin())).await,
         Cmd::Batch { file, model, concurrency, retries, jsonl } if jsonl.jsonl => {
             batch_jsonl(&paths, out, file, model, concurrency, retries, jsonl).await
         }

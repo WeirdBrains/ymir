@@ -660,7 +660,32 @@ impl Daemon {
                 name.clone(),
             ))),
         };
+        // Stored voices replicate to the owner's other inference nodes (SV3), and `ymirctl voice --node` reaches
+        // them over `/ymir/voices/1`.
+        let voice_net = network.as_ref().map(|net| {
+            if let Ok(store) = &voices {
+                let svc = crate::voices_net::VoicesService::new(voices.clone(), remote::roster_auth(&net.membership));
+                match crate::voices_net::VoicesServer::start(&net.node, Arc::new(svc)) {
+                    Ok(server) => serving.push(Box::new(server)),
+                    Err(e) => tracing::warn!("serving stored voices on Weirdnet: {e}"),
+                }
+                if cfg.voices.sync {
+                    use crate::voices::replica::{Probe, Replicator, SyncRecords};
+                    net.membership.set_voices_sync(true);
+                    let wake = Arc::new(tokio::sync::Notify::new());
+                    let w = wake.clone();
+                    store.on_change(Arc::new(move || w.notify_one()));
+                    let rep = Arc::new(Replicator::new(store.clone(), Arc::new(SyncRecords::new(net.membership.clone()))));
+                    let m = net.membership.clone();
+                    let probe: Arc<dyn Fn() -> Probe + Send + Sync> =
+                        Arc::new(move || Probe { enabled: m.holds_voices(), replicas: m.voice_peers() });
+                    tasks.push(tokio::spawn(rep.run(wake, std::time::Duration::from_secs(cfg.network.sync_secs.max(1)), probe, stop_rx.clone())));
+                }
+            }
+            Arc::new(remote::voice_net(&net.node, &net.membership, &net.hints))
+        });
         let handler = Arc::new(ControlHandler {
+            voice_net,
             node: name.clone(),
             roles: roles.names().into_iter().map(str::to_string).collect(),
             bridge_port: bridge_addr.map(|a| a.port()),

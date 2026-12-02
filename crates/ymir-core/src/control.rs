@@ -226,6 +226,9 @@ pub enum ControlRequest {
     /// transcript is logged.
     Voice {
         call: crate::voices::ctl::VoiceCall,
+        /// Another of the owner's nodes to run it on (`ymirctl voice --node`), over `/ymir/voices/1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
     },
     /// Add a stored voice: `bytes` of WAV follow this line, raw (local transport only; see [`voice_add`]).
     VoiceAdd(crate::voices::ctl::VoiceAddJob),
@@ -926,6 +929,8 @@ pub struct ControlHandler {
     pub group_workers: Option<Arc<crate::group::RpcWorkers>>,
     /// Stored cloned voices, or why this node holds none.
     pub voices: crate::voices::ctl::Held,
+    /// The way to the other nodes' stores (`--node`); `None` without Weirdnet.
+    pub voice_net: Option<Arc<crate::voices_net::VoiceNet>>,
 }
 
 impl ControlHandler {
@@ -940,6 +945,46 @@ impl ControlHandler {
         match served_by.rsplit_once('@') {
             Some((_, node)) => Some(self.node_display(node)),
             None => self.nodes().iter().any(|n| n.name() == served_by).then(|| self.node_display(served_by)),
+        }
+    }
+
+    /// A stored-voices call on this node, or on another of the owner's nodes (`node`: its device name as
+    /// `ymirctl nodes` shows it, or a peer id).
+    async fn voice(&self, node: Option<&str>, op: crate::voices_net::Op, ok: &str) -> ControlResponse {
+        use crate::voices_net::Op;
+        let remote = match node.map(str::trim).filter(|n| !n.is_empty()) {
+            None => None,
+            Some(given) => {
+                let Some(net) = &self.voice_net else {
+                    return ControlResponse::err("this node is not on Weirdnet, so it cannot reach another node's stored voices");
+                };
+                let devices = net.devices();
+                let me = net.me();
+                match match_node(given, &devices) {
+                    Ok(peer) if peer == me => None,
+                    Ok(peer) => {
+                        let label = devices.iter().find(|(p, _)| *p == peer).map(|(_, l)| l.clone()).unwrap_or_else(|| peer.clone());
+                        Some((net.clone(), peer, label))
+                    }
+                    Err(e) => return ControlResponse::err(e.replace("model node", "node")),
+                }
+            }
+        };
+        let r = match remote {
+            Some((net, peer, label)) => net.call(&peer, &label, op).await.map_err(|e| e.to_string()),
+            None => match op {
+                Op::Call(call) => crate::voices::ctl::serve(&self.voices, call).await,
+                Op::Add { job, audio } => crate::voices::ctl::add(&self.voices, job, audio).await,
+            }
+            .map_err(|e| e.to_string()),
+        };
+        match r {
+            Ok(r) => {
+                let mut resp = ControlResponse::ok(ok);
+                resp.voices = Some(r);
+                resp
+            }
+            Err(e) => ControlResponse::err(e),
         }
     }
 
@@ -1158,14 +1203,7 @@ impl ControlHandler {
             ControlRequest::TranscribeTarget { model } => self.transcribe_target(model.as_deref()).await,
             ControlRequest::Speak(_) => ControlResponse::err("a speech request returns audio: send it over the control socket"),
             ControlRequest::SpeakTarget(job) => self.speak_target(job).await,
-            ControlRequest::Voice { call } => match crate::voices::ctl::serve(&self.voices, call).await {
-                Ok(r) => {
-                    let mut resp = ControlResponse::ok("voice");
-                    resp.voices = Some(r);
-                    resp
-                }
-                Err(e) => ControlResponse::err(e.to_string()),
-            },
+            ControlRequest::Voice { call, node } => self.voice(node.as_deref(), crate::voices_net::Op::Call(call), "voice").await,
             ControlRequest::VoiceAdd(_) => ControlResponse::err("a voice to add carries audio: send it over the control socket"),
             ControlRequest::Update { node, update: op } => {
                 let local = match &node {
@@ -1761,14 +1799,8 @@ async fn connection<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, handl
                 take.set_limit(take.limit().saturating_add(job.bytes));
                 let mut audio = vec![0u8; usize::try_from(job.bytes)?];
                 reader.read_exact(&mut audio).await?;
-                match crate::voices::ctl::add(&handler.voices, job, audio).await {
-                    Ok(r) => {
-                        let mut resp = ControlResponse::ok("voice added");
-                        resp.voices = Some(r);
-                        resp
-                    }
-                    Err(e) => ControlResponse::err(e.to_string()),
-                }
+                let node = job.node.clone();
+                handler.voice(node.as_deref(), crate::voices_net::Op::Add { job, audio }, "voice added").await
             }
             Ok(ControlRequest::Speak(job)) => {
                 let total = match job.check_clips() {
@@ -1981,8 +2013,8 @@ pub async fn speak_with(
 
 /// One call on the stored voices of the `ymird` on `socket` ([`ControlRequest::Voice`]). An error carries the
 /// store's own words, led by its code (`voice-not-found: ...`).
-pub async fn voice(socket: &Path, call: crate::voices::ctl::VoiceCall) -> Result<crate::voices::ctl::VoiceReply> {
-    let r = request(socket, &ControlRequest::Voice { call }).await?;
+pub async fn voice(socket: &Path, call: crate::voices::ctl::VoiceCall, node: Option<&str>) -> Result<crate::voices::ctl::VoiceReply> {
+    let r = request(socket, &ControlRequest::Voice { call, node: node.map(str::to_string) }).await?;
     if !r.ok {
         let m = r.message.unwrap_or_default();
         if m.starts_with("bad request:") {

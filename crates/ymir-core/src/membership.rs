@@ -48,6 +48,12 @@ pub const WAKE_TYPE: &str = "bragi.wake";
 /// does not list it).
 pub const PLAN_TYPE: &str = "ymir.plan";
 
+/// The owner's stored cloned voices (SV3, see [`crate::voices::replica`]): sealed records between inference
+/// nodes that hold a voice store. A service grant lists it for the inference role only (a model node's does
+/// not), so a model node can neither hold its key nor receive a clip. A cert-only inference node linked before
+/// 0.28 has no such type in its grant until it is linked again.
+pub const VOICES_TYPE: &str = "ymir.voices";
+
 /// The role a service grant gives an inference node (`ymir.inference`).
 pub const ROLE_INFERENCE: &str = "ymir.inference";
 
@@ -99,7 +105,7 @@ impl ServiceRole {
     /// its grant does not list, so the pool must be here for both.
     pub fn types(self) -> Vec<String> {
         match self {
-            Self::Inference => vec![SYNC_TYPE.to_string(), CONTEXT_TYPE.to_string(), PLAN_TYPE.to_string()],
+            Self::Inference => vec![SYNC_TYPE.to_string(), CONTEXT_TYPE.to_string(), PLAN_TYPE.to_string(), VOICES_TYPE.to_string()],
             Self::Model => vec![SYNC_TYPE.to_string(), TRAIN_TYPE.to_string()],
         }
     }
@@ -160,6 +166,7 @@ pub struct Membership {
     /// Whether sync passes also carry conversations (inference and app roles; a model-only
     /// node holds no conversation state).
     context_sync: std::sync::atomic::AtomicBool,
+    voices_sync: std::sync::atomic::AtomicBool,
     /// Held across [`Membership::save`]: the sync loop, the control socket and link flows all
     /// save, and two saves at once must not interleave (an older snapshot written last).
     saving: Mutex<()>,
@@ -235,6 +242,13 @@ fn load_log(dir: &Path, st: &mut SyncState) {
         let c = st.log.contiguous(&node_id);
         st.log.set_cursor(&node_id, c);
     }
+}
+
+/// The stored voices are sealed records too, and their clips (up to 30 MiB) go chunked: the record cap is a
+/// little over the largest clip a node accepts (`[voices] max_reference_mib` at most 30).
+fn configure_voices(st: &mut SyncState) -> Result<()> {
+    let limits = weirdnet_sync::Limits { record_max: 34 * 1024 * 1024, ..Default::default() };
+    st.configure(VOICES_TYPE, RecordOptions { sealed: true, limits }).map_err(|e| anyhow!("voice records: {e}"))
 }
 
 fn ensure_dir(dir: &Path) -> Result<()> {
@@ -359,12 +373,14 @@ impl Membership {
         ensure_dir(dir)?;
         st.configure(CONTEXT_TYPE, RecordOptions { sealed: true, ..Default::default() }).map_err(|e| anyhow!("context records: {e}"))?;
         st.configure(PLAN_TYPE, RecordOptions { sealed: true, ..Default::default() }).map_err(|e| anyhow!("plan records: {e}"))?;
+        configure_voices(&mut st)?;
         configure_wake(&mut st)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             node_key,
             state: Arc::new(Mutex::new(st)),
             context_sync: std::sync::atomic::AtomicBool::new(false),
+            voices_sync: std::sync::atomic::AtomicBool::new(false),
             saving: Mutex::new(()),
             wake_pulled: Mutex::default(),
         })
@@ -432,6 +448,7 @@ impl Membership {
         };
         st.configure(CONTEXT_TYPE, RecordOptions { sealed: true, ..Default::default() }).map_err(|e| anyhow!("context records: {e}"))?;
         st.configure(PLAN_TYPE, RecordOptions { sealed: true, ..Default::default() }).map_err(|e| anyhow!("plan records: {e}"))?;
+        configure_voices(&mut st)?;
         configure_wake(&mut st)?;
         load_log(dir, &mut st);
         st.publish_device_key(now_ms()).map_err(|e| anyhow!("device key: {e}"))?;
@@ -441,6 +458,7 @@ impl Membership {
             node_key,
             state: Arc::new(Mutex::new(st)),
             context_sync: std::sync::atomic::AtomicBool::new(false),
+            voices_sync: std::sync::atomic::AtomicBool::new(false),
             saving: Mutex::new(()),
             wake_pulled: Mutex::default(),
         })
@@ -475,6 +493,11 @@ impl Membership {
         write_private(&self.dir.join("keys"), &keys)?;
         write_private(&self.dir.join("log.json"), &log)?;
         Ok(())
+    }
+
+    /// Whether sync passes carry the stored voices (a node that holds a voice store).
+    pub fn set_voices_sync(&self, on: bool) {
+        self.voices_sync.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether sync passes carry conversations too.
@@ -533,6 +556,39 @@ impl Membership {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The ids of the records of `typ` this node can read (no values read, so a chunked clip is not loaded).
+    pub fn record_ids(&self, typ: &str) -> Vec<String> {
+        let st = self.lock();
+        st.latest_entries(typ).into_iter().map(|e| e.record_id.clone()).collect()
+    }
+
+    /// The latest value of one record of `typ`, when this node holds it whole.
+    pub fn record(&self, typ: &str, record_id: &str) -> Option<Vec<u8>> {
+        let st = self.lock();
+        let e = st.latest_entries(typ).into_iter().find(|e| e.record_id == record_id)?;
+        match st.read(e) {
+            Ok(RecordValue::Ready(v)) => Some(v.to_vec()),
+            _ => None,
+        }
+    }
+
+    /// Whether this node's own grant covers the stored voices (a full device always does; a cert-only node linked
+    /// before 0.28 does not until it is linked again).
+    pub fn holds_voices(&self) -> bool {
+        let st = self.lock();
+        match st.roster.grant_of(&st.our_cert.peer_id) {
+            Some(g) if g.class == DeviceClass::Service => g.types.iter().any(|t| t == VOICES_TYPE),
+            _ => true,
+        }
+    }
+
+    /// How many other active devices hold the stored voices too.
+    pub fn voice_peers(&self) -> usize {
+        let me = self.peer_id().to_string();
+        let peers: Vec<String> = self.lock().roster.active().filter(|c| c.peer_id != me).map(|c| c.peer_id.clone()).collect();
+        peers.iter().filter(|p| self.syncs_voices_with(p)).count()
     }
 
     /// One pull of conversations from `peer` now (blocking), for a request that names a
@@ -700,6 +756,18 @@ impl Membership {
         Ok(true)
     }
 
+    /// Whether the stored voices pass with `peer`: both ends hold them (a full device, or a service device whose
+    /// grant lists them). A model node, or a cert-only inference node linked before the type existed, does not.
+    fn syncs_voices_with(&self, peer: &str) -> bool {
+        let st = self.lock();
+        let holds = |p: &str| match st.roster.grant_of(p) {
+            Some(g) if g.class == DeviceClass::Service => g.types.iter().any(|t| t == VOICES_TYPE),
+            _ => true,
+        };
+        let me = st.our_cert.peer_id.clone();
+        holds(&me) && holds(peer)
+    }
+
     /// Whether the training jobs pass with `peer`: both ends hold them (a full device, or a
     /// service device whose grant lists them). A cert-only inference node holds no key for them.
     fn syncs_jobs_with(&self, peer: &str) -> bool {
@@ -769,6 +837,7 @@ impl Membership {
         let peers: Vec<NodeCert> = self.lock().roster.active().filter(|c| c.peer_id != me).cloned().collect();
         let mut reached = 0;
         let context = self.context_sync.load(std::sync::atomic::Ordering::SeqCst);
+        let voices = self.voices_sync.load(std::sync::atomic::Ordering::SeqCst);
         for cert in peers {
             let Ok(peer) = PeerId::from_str(&cert.peer_id) else { continue };
             let a = addrs(&cert);
@@ -781,6 +850,9 @@ impl Membership {
             if context {
                 types.push(CONTEXT_TYPE);
                 types.push(PLAN_TYPE);
+            }
+            if voices && self.syncs_voices_with(&cert.peer_id) {
+                types.push(VOICES_TYPE);
             }
             if wake {
                 types.push(WAKE_TYPE);

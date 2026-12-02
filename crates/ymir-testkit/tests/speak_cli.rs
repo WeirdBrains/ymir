@@ -49,6 +49,7 @@ async fn node(home: &Path) -> Seen {
         update: ymir_core::update_net::UpdateService::for_home("test", ymir_core::Paths::new(std::env::temp_dir().join("ymir-update-unused"))),
         group_workers: None,
         voices: Err("no stored voices in this test".into()),
+        voice_net: None,
     });
     let paths = Paths::new(home.to_path_buf());
     std::fs::create_dir_all(paths.state()).unwrap();

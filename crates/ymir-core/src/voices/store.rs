@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 use super::keys::{Key, KeyProvider};
 use super::{
     AudioInfo, AuditRow, BASIS_SELF, Consent, ConsentInput, ConsentStatement, CreatedBy, DESCRIPTION_MAX, Edit, Limits, Meta, NewVoice, Resolved,
-    Result, STATEMENT_VERSION, State, StoreStatus, VoiceError, VoiceList, VoiceView, check_name, code, is_voice_id,
+    Result, STATEMENT_VERSION, State, StoreStatus, SyncInfo, VoiceError, VoiceList, VoiceView, check_name, code, is_voice_id,
 };
 
 const META_MAGIC: &[u8; 4] = b"YVM1";
@@ -166,6 +166,10 @@ pub struct VoiceStore {
     kek: Mutex<Option<Key>>,
     /// Serializes changes.
     write: Mutex<()>,
+    /// Told after a local change (add, edit, disable, enable, delete), so replication runs at once.
+    hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// How replication stands, for `list` and the not-synced answer.
+    sync: Mutex<Option<SyncInfo>>,
 }
 
 impl std::fmt::Debug for VoiceStore {
@@ -177,7 +181,17 @@ impl std::fmt::Debug for VoiceStore {
 impl VoiceStore {
     /// A store in `dir` (made on first write). `device` is the label recorded as who added a voice.
     pub fn new(dir: PathBuf, limits: Limits, audit_days: u32, keys: Arc<dyn KeyProvider>, device: impl Into<String>) -> Self {
-        Self { dir, limits, audit_days, keys, device: device.into(), kek: Mutex::new(None), write: Mutex::new(()) }
+        Self {
+            dir,
+            limits,
+            audit_days,
+            keys,
+            device: device.into(),
+            kek: Mutex::new(None),
+            write: Mutex::new(()),
+            hook: Mutex::new(None),
+            sync: Mutex::new(None),
+        }
     }
 
     pub fn limits(&self) -> Limits {
@@ -367,7 +381,7 @@ impl VoiceStore {
             Err(_) if store.voices == 0 && store.state == "ready" => Vec::new(),
             Err(e) => return Err(e),
         };
-        Ok(VoiceList { voices, limits: self.limits, consent_statement: ConsentStatement::current(), store })
+        Ok(VoiceList { voices, limits: self.limits, consent_statement: ConsentStatement::current(), store, sync: self.sync_info() })
     }
 
     /// One voice, with its transcript.
@@ -465,6 +479,7 @@ impl VoiceStore {
             return Err(e);
         }
         self.audit(&key, &self.row("create", &meta, now));
+        self.changed();
         Ok(VoiceView::of(&meta, true))
     }
 
@@ -507,6 +522,7 @@ impl VoiceStore {
         m.updated_at = now;
         self.write_meta(&key, &dek, &m)?;
         self.audit(&key, &self.row("edit", &m, now));
+        self.changed();
         Ok(VoiceView::of(&m, true))
     }
 
@@ -539,6 +555,7 @@ impl VoiceStore {
         m.updated_at = now;
         self.write_meta(&key, &dek, &m)?;
         self.audit(&key, &self.row(op, &m, now));
+        self.changed();
         Ok(VoiceView::of(&m, true))
     }
 
@@ -553,6 +570,7 @@ impl VoiceStore {
         shred(&self.clip_path(&id));
         shred(&self.meta_path(&id));
         self.audit(&key, &self.row("delete", &m, now));
+        self.changed();
         Ok((m.id, m.name))
     }
 
@@ -594,8 +612,8 @@ impl VoiceStore {
     /// Loads a voice for one speech request: refused while consent is withdrawn. Nothing is audited here
     /// ([`Self::record_use`] does it once the speech was made).
     pub fn resolve_for_speech(&self, reference: &str) -> Result<Resolved> {
-        let key = self.key(false).map_err(not_found_if_empty(reference))?;
-        let id = self.find(&key, reference)?;
+        let key = self.key(false).map_err(not_found_if_empty(reference)).map_err(|e| self.not_synced(reference, e))?;
+        let id = self.find(&key, reference).map_err(|e| self.not_synced(reference, e))?;
         let (m, dek) = self.read_meta(&key, &id)?;
         if !m.consent.confirmed || m.consent.withdrawn_at.is_some() {
             return Err(VoiceError::new(
@@ -638,6 +656,213 @@ impl VoiceStore {
         m.last_used_at = Some(now);
         let _ = self.write_meta(&key, &dek, &m);
     }
+}
+
+/// What [`VoiceStore::apply`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// A voice this node did not hold, now stored.
+    Added,
+    /// A newer record of a voice already held (name, description, transcript, consent), now stored.
+    Updated,
+    /// The record is not newer than what is held.
+    Stale,
+    /// A voice this node does not hold and the clip has not arrived with it.
+    NeedsClip,
+}
+
+impl VoiceStore {
+    /// The folder the store lives in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Calls `f` after every local change; replication hooks in here. One hook; a new one replaces it.
+    pub fn on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    fn changed(&self) {
+        let f = self.hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// Sets how replication stands (the replicator does after each pass).
+    pub fn set_sync(&self, info: Option<SyncInfo>) {
+        *self.sync.lock().unwrap_or_else(|e| e.into_inner()) = info;
+    }
+
+    pub fn sync_info(&self) -> Option<SyncInfo> {
+        self.sync.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A not-found for a voice other nodes have and this one is still waiting for becomes `voice-not-synced`.
+    fn not_synced(&self, reference: &str, e: VoiceError) -> VoiceError {
+        if e.code != code::NOT_FOUND {
+            return e;
+        }
+        let lower = reference.to_lowercase();
+        let hit = self
+            .sync_info()
+            .is_some_and(|s| s.pending.iter().any(|p| p.id == reference || (!is_voice_id(reference) && p.name.to_lowercase() == lower)));
+        if hit {
+            VoiceError::new(
+                code::NOT_SYNCED,
+                format!("the voice `{reference}` is stored on another of your nodes and has not reached this one yet; try again in a moment (`ymirctl voice list` shows what is pending)"),
+            )
+        } else {
+            e
+        }
+    }
+
+    /// The node key when this store has one; `None` for a store nothing has been added to.
+    fn key_if_any(&self) -> Result<Option<Key>> {
+        match self.key(false) {
+            Ok(k) => Ok(Some(k)),
+            Err(e) if e.message.starts_with("no voices have been added") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `(id, updated_at)` of every voice held.
+    pub fn stamps(&self) -> Result<Vec<(String, i64)>> {
+        // No file, no key asked of the OS keychain: a node nothing was added to never touches it here.
+        if self.files().is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(key) = self.key_if_any()? else { return Ok(Vec::new()) };
+        Ok(self.all(&key)?.into_iter().map(|m| (m.id, m.updated_at)).collect())
+    }
+
+    /// One voice's record (with its transcript), for publishing.
+    pub fn export_meta(&self, id: &str) -> Result<Meta> {
+        let key = self.key(false).map_err(not_found_if_empty(id))?;
+        Ok(self.read_meta(&key, id)?.0)
+    }
+
+    /// One voice's WAV, for publishing. Wiped on drop.
+    pub fn export_clip(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let key = self.key(false).map_err(not_found_if_empty(id))?;
+        let (_, dek) = self.read_meta(&key, id)?;
+        let b = std::fs::read(self.clip_path(id)).map_err(|_| unavailable("a voice's clip is missing"))?;
+        let sealed = b.strip_prefix(CLIP_MAGIC).ok_or_else(|| unavailable("a voice's clip is damaged"))?;
+        open(&dek, &aad("clip", id), sealed).ok_or_else(|| unavailable("a voice's clip does not open"))
+    }
+
+    fn peer_row(&self, op: &str, m: &Meta, at: i64) -> AuditRow {
+        AuditRow { caller: "peer".into(), ..self.row(op, m, at) }
+    }
+
+    /// `name`, or `name-xxxx` (the end of the id) when another voice already has it.
+    fn free_name(&self, all: &[Meta], id: &str, name: &str) -> String {
+        let lower = name.to_lowercase();
+        if !all.iter().any(|o| o.id != id && o.name.to_lowercase() == lower) {
+            return name.to_string();
+        }
+        let tail = &id[id.len() - 4..];
+        let room = super::NAME_MAX - 5;
+        format!("{}-{tail}", clip_chars(name, room))
+    }
+
+    /// Stores a voice that came from another of the owner's nodes: a new one (with its clip) or a newer record of
+    /// one held. Checks what `add` checks (the owner's own consent only, name, WAV, the caps here) and refuses
+    /// what does not pass with `voice-sync-refused`. A name another voice holds gets the id's end appended. Use
+    /// counts stay local, and no hook runs (a change that arrived is not published again).
+    pub fn apply(&self, mut meta: Meta, clip: Option<&[u8]>) -> Result<Applied> {
+        let refuse = |why: String| VoiceError::new(code::SYNC_REFUSED, why);
+        if !is_voice_id(&meta.id) || meta.v != 1 {
+            return Err(refuse("not a voice record this version reads".into()));
+        }
+        if meta.consent.basis != BASIS_SELF || !meta.consent.confirmed {
+            return Err(refuse(format!("the voice `{}` is not marked as the owner's own", meta.name)));
+        }
+        check_name(&meta.name).map_err(|e| refuse(e.message))?;
+        if meta.description.chars().count() > DESCRIPTION_MAX {
+            return Err(refuse("a description is too long".into()));
+        }
+        if meta.ref_text.as_ref().is_some_and(|t| t.chars().count() > self.limits.max_ref_text_chars) {
+            return Err(refuse(format!("the transcript is over this node's [voices] max_ref_text_chars ({})", self.limits.max_ref_text_chars)));
+        }
+        let now = now_ms();
+        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let held = match self.key_if_any()? {
+            Some(k) if self.meta_path(&meta.id).exists() => Some(k),
+            _ => None,
+        };
+        if let Some(key) = held {
+            let (old, dek) = self.read_meta(&key, &meta.id)?;
+            if meta.updated_at <= old.updated_at {
+                return Ok(Applied::Stale);
+            }
+            let all = self.all(&key)?;
+            meta.name = self.free_name(&all, &meta.id, &meta.name);
+            // The clip never changes for an id; the counters are this node's own.
+            meta.audio = old.audio;
+            meta.use_count = old.use_count;
+            meta.last_used_at = old.last_used_at;
+            self.write_meta(&key, &dek, &meta)?;
+            self.audit(&key, &self.peer_row("sync-edit", &meta, now));
+            return Ok(Applied::Updated);
+        }
+        let Some(clip) = clip else { return Ok(Applied::NeedsClip) };
+        if clip.len() as u64 != meta.audio.bytes {
+            return Err(refuse(format!("the clip of `{}` is {} bytes, not the {} its record says", meta.name, clip.len(), meta.audio.bytes)));
+        }
+        if clip.len() as u64 > self.limits.max_reference_bytes {
+            return Err(refuse(format!("the clip of `{}` is over this node's [voices] max_reference_mib", meta.name)));
+        }
+        let audio = check_wav(clip).map_err(|e| refuse(e.message))?;
+        if audio.duration_ms > u64::from(self.limits.max_reference_seconds) * 1000 {
+            return Err(refuse(format!("the clip of `{}` is over this node's [voices] max_reference_seconds", meta.name)));
+        }
+        let key = self.key(true)?;
+        let all = self.all(&key)?;
+        if all.len() >= self.limits.max_voices {
+            return Err(refuse(format!("{} voices are stored here; [voices] max_voices is {}", all.len(), self.limits.max_voices)));
+        }
+        let used: u64 = all.iter().map(|m| m.audio.bytes).sum();
+        if used + audio.bytes > self.limits.max_total_bytes {
+            return Err(refuse(format!("the clips here are {used} bytes; this one would pass [voices] max_total_mib")));
+        }
+        meta.name = self.free_name(&all, &meta.id, &meta.name);
+        meta.audio = audio;
+        meta.use_count = 0;
+        meta.last_used_at = None;
+        let mut dek = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut dek[..]).map_err(|e| unavailable(format!("no random numbers: {e}")))?;
+        self.ensure_dir()?;
+        let sealed = seal(&dek, &aad("clip", &meta.id), clip)?;
+        let mut out = CLIP_MAGIC.to_vec();
+        out.extend_from_slice(&sealed);
+        write_private(&self.clip_path(&meta.id), &out).map_err(|e| io("writing the clip", e))?;
+        if let Err(e) = self.write_meta(&key, &dek, &meta) {
+            shred(&self.clip_path(&meta.id));
+            return Err(e);
+        }
+        self.audit(&key, &self.peer_row("sync-add", &meta, now));
+        Ok(Applied::Added)
+    }
+
+    /// Deletes a voice another node deleted: overwrites and removes the files. True when this node held it.
+    pub fn remove_synced(&self, id: &str) -> Result<bool> {
+        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(key) = self.key_if_any()? else { return Ok(false) };
+        if !is_voice_id(id) || !self.meta_path(id).exists() {
+            return Ok(false);
+        }
+        let (m, _) = self.read_meta(&key, id)?;
+        shred(&self.clip_path(id));
+        shred(&self.meta_path(id));
+        self.audit(&key, &self.peer_row("sync-delete", &m, now_ms()));
+        Ok(true)
+    }
+}
+
+/// Whether the segment of a voice name may be shortened to fit a suffix; the cut keeps whole characters.
+fn clip_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect::<String>().trim_end().to_string()
 }
 
 /// An empty store answers "not found" for a voice name, not "unavailable".

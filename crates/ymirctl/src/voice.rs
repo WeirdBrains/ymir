@@ -239,6 +239,25 @@ fn list_lines(out: &mut dyn Write, l: &VoiceList) -> Result<()> {
         lim.max_reference_bytes >> 20,
         lim.max_ref_text_chars
     )?;
+    if let Some(sy) = &l.sync {
+        if !sy.enabled {
+            writeln!(out, "replication: off ({})", sy.last_error.as_deref().unwrap_or("this node's link does not cover stored voices"))?;
+        } else {
+            writeln!(
+                out,
+                "replication: on, {} other node{} hold voices{}",
+                sy.replicas,
+                if sy.replicas == 1 { "" } else { "s" },
+                sy.last_at.map(|t| format!(", last pass {}", when(t))).unwrap_or_default()
+            )?;
+            if let Some(e) = &sy.last_error {
+                writeln!(out, "  last problem: {e}")?;
+            }
+        }
+        for p in &sy.pending {
+            writeln!(out, "  not here yet: {} ({}): {}", p.name, p.id, p.why)?;
+        }
+    }
     Ok(())
 }
 
@@ -249,22 +268,23 @@ fn json(out: &mut dyn Write, v: &impl serde::Serialize) -> Result<()> {
 
 /// The consent to send for the owner's own voice: the node's current statement, confirmed.
 pub async fn own_voice_consent(socket: &Path) -> Result<ConsentInput> {
-    let list = call(socket, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
+    let list = call(socket, None, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
     Ok(ConsentInput { confirmed: true, basis: ymir_core::voices::BASIS_SELF.into(), statement_version: list.consent_statement.version })
 }
 
-async fn call(socket: &Path, c: VoiceCall) -> Result<VoiceReply> {
-    control::voice(socket, c).await
+async fn call(socket: &Path, node: Option<&str>, c: VoiceCall) -> Result<VoiceReply> {
+    control::voice(socket, c, node).await
 }
 
 /// `ymirctl voice ...`. `confirm_tty`: whether a person can answer the delete question.
-pub async fn run(socket: &Path, cmd: VoiceCmd, out: &mut dyn Write, input: &mut dyn BufRead, confirm_tty: bool) -> Result<()> {
-    run_with(socket, cmd, out, input, confirm_tty, None).await
+pub async fn run(socket: &Path, node: Option<&str>, cmd: VoiceCmd, out: &mut dyn Write, input: &mut dyn BufRead, confirm_tty: bool) -> Result<()> {
+    run_with(socket, node, cmd, out, input, confirm_tty, None).await
 }
 
 /// [`run`] with the ffmpeg to convert a clip with (tests pass a fake).
 pub async fn run_with(
     socket: &Path,
+    node: Option<&str>,
     cmd: VoiceCmd,
     out: &mut dyn Write,
     input: &mut dyn BufRead,
@@ -273,7 +293,7 @@ pub async fn run_with(
 ) -> Result<()> {
     match cmd {
         VoiceCmd::Add(a) => {
-            let list = call(socket, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
+            let list = call(socket, node, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
             print_statement(&list.consent_statement);
             if !a.consent_self {
                 bail!("voice-needs-consent: confirm the voice is your own with --consent-self (a stored voice is always the owner's own)");
@@ -294,17 +314,18 @@ pub async fn run_with(
                     statement_version: list.consent_statement.version,
                 },
                 bytes: 0,
+                node: node.map(str::to_string),
             };
             let v = control::voice_add(socket, job, &clip).await?.voice.context("ymird sent no voice")?;
             writeln!(out, "stored {} as {}", v.name, v.id)?;
             view_lines(out, &v, false)
         }
         VoiceCmd::List { json: j } => {
-            let l = call(socket, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
+            let l = call(socket, node, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
             if j { json(out, &l) } else { list_lines(out, &l) }
         }
         VoiceCmd::Show { voice, json: j } => {
-            let v = call(socket, VoiceCall::Get { voice }).await?.voice.context("ymird sent no voice")?;
+            let v = call(socket, node, VoiceCall::Get { voice }).await?.voice.context("ymird sent no voice")?;
             if j { json(out, &v) } else { view_lines(out, &v, true) }
         }
         VoiceCmd::Edit(e) => {
@@ -315,24 +336,24 @@ pub async fn run_with(
                 (None, None, false) => None,
             };
             let edit = Edit { name: e.name, description: e.desc, ref_text };
-            let v = call(socket, VoiceCall::Edit { voice: e.voice, edit }).await?.voice.context("ymird sent no voice")?;
+            let v = call(socket, node, VoiceCall::Edit { voice: e.voice, edit }).await?.voice.context("ymird sent no voice")?;
             writeln!(out, "updated {}", v.name)?;
             view_lines(out, &v, false)
         }
         VoiceCmd::Disable { voice } => {
-            let v = call(socket, VoiceCall::Disable { voice }).await?.voice.context("ymird sent no voice")?;
+            let v = call(socket, node, VoiceCall::Disable { voice }).await?.voice.context("ymird sent no voice")?;
             writeln!(out, "{} is disabled: speech with it is refused until `ymirctl voice enable {}`", v.name, v.name)?;
             Ok(())
         }
         VoiceCmd::Enable { voice, consent_self } => {
-            let list = call(socket, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
+            let list = call(socket, node, VoiceCall::List).await?.list.context("ymird sent no voice list")?;
             print_statement(&list.consent_statement);
             if !consent_self {
                 bail!("voice-needs-consent: confirm the voice is your own with --consent-self");
             }
             let consent =
                 ConsentInput { confirmed: true, basis: ymir_core::voices::BASIS_SELF.into(), statement_version: list.consent_statement.version };
-            let v = call(socket, VoiceCall::Enable { voice, consent }).await?.voice.context("ymird sent no voice")?;
+            let v = call(socket, node, VoiceCall::Enable { voice, consent }).await?.voice.context("ymird sent no voice")?;
             writeln!(out, "{} is enabled", v.name)?;
             Ok(())
         }
@@ -341,7 +362,7 @@ pub async fn run_with(
                 if !confirm_tty {
                     bail!("deleting a voice is permanent: pass --yes (there is no terminal to ask)");
                 }
-                let v = call(socket, VoiceCall::Get { voice: voice.clone() }).await?.voice.context("ymird sent no voice")?;
+                let v = call(socket, node, VoiceCall::Get { voice: voice.clone() }).await?.voice.context("ymird sent no voice")?;
                 write!(out, "Delete the voice {} ({}) for good? Type its name to confirm: ", v.name, v.id)?;
                 out.flush()?;
                 let mut answer = String::new();
@@ -350,7 +371,7 @@ pub async fn run_with(
                     bail!("not deleted");
                 }
             }
-            let r = call(socket, VoiceCall::Remove { voice }).await?.removed.context("ymird sent no answer")?;
+            let r = call(socket, node, VoiceCall::Remove { voice }).await?.removed.context("ymird sent no answer")?;
             writeln!(out, "deleted {} ({})", r.name, r.id)?;
             Ok(())
         }
@@ -361,7 +382,7 @@ pub async fn run_with(
                 }
                 None => None,
             };
-            let rows = call(socket, VoiceCall::Audit { voice, since_ms }).await?.audit;
+            let rows = call(socket, node, VoiceCall::Audit { voice, since_ms }).await?.audit;
             if j {
                 return json(out, &json!({ "audit": rows }));
             }
@@ -373,7 +394,7 @@ pub async fn run_with(
                     (Some(m), Some(n), Some(c)) => format!("  {m} on {n}, {c} characters"),
                     _ => r.name.as_deref().map(|n| format!("  {n}")).unwrap_or_default(),
                 };
-                writeln!(out, "{}  {:<8} {}{extra}", when(r.at), r.op, r.voice)?;
+                writeln!(out, "{}  {:<11} {}{extra}", when(r.at), r.op, r.voice)?;
             }
             Ok(())
         }
