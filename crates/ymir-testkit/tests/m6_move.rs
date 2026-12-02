@@ -91,7 +91,13 @@ async fn move_finishes_the_answer_on_the_old_node_then_unloads_it() -> Result<()
     let (text, (moved, took)) = tokio::join!(chat, moving);
     let text = text?;
     let moved = moved?;
-    assert!(moved.contains(&format!("alpha moved from {p1} to {p2}")), "{moved}");
+    // The device names the roster has (ma1, ma2), not the peer ids it was given.
+    assert!(moved.contains("alpha moved from ma1 to ma2"), "{moved}");
+    // A node is also named by its device name.
+    let again = ctl(&inf_h.home, &["load", "alpha", "--node", "ma2"]).await?;
+    assert!(again.contains("alpha is ready on ma2"), "{again}");
+    let e = ctl(&inf_h.home, &["load", "alpha", "--node", "nobody"]).await.unwrap_err().to_string();
+    assert!(e.contains("no model node `nobody`"), "{e}");
     assert!(text.contains(&q), "the answer on ma1 was cut short: {text}");
     // It waited for the answer (about 2.4 s of words) instead of unloading under it.
     eprintln!("the move took {took:?}");
@@ -128,7 +134,7 @@ async fn move_finishes_the_answer_on_the_old_node_then_unloads_it() -> Result<()
     assert!(failed && text.contains("confirm=true"), "{text}");
     assert!(states(&inf_h, "alpha").await?.iter().any(|(n, st)| *n == p2 && *st == ModelState::Ready), "an unconfirmed move changed something");
     let (failed, text) = call(json!({"model": "alpha", "to": p1, "grace": 5, "confirm": true})).await;
-    assert!(!failed && text.contains(&format!("alpha moved from {p2} to {p1}")), "{text}");
+    assert!(!failed && text.contains("alpha moved from ma2 to ma1"), "{text}");
     eventually(30, "alpha is back on ma1", async || {
         let s = states(&inf_h, "alpha").await?;
         Ok(s.iter().any(|(n, st)| *n == p1 && *st == ModelState::Ready) && s.iter().any(|(n, st)| *n == p2 && *st == ModelState::Unloaded))

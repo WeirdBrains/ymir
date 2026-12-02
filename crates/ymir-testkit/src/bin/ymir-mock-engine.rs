@@ -18,7 +18,7 @@
 //! `--parallel` as llama-server's `default_generation_settings.n_ctx`, and `/v1/models` reports
 //! `--max-model-len` as vLLM's `max_model_len`, each only when given. `/v1/audio/transcriptions`
 //! answers vLLM-style: "heard N bytes" (N: the multipart body's size), with one segment when
-//! `verbose_json` is asked for.
+//! `verbose_json` is asked for; a model whose name has `noverbose` refuses `verbose_json` with a 400, as Qwen3-ASR does.
 //!
 //! Speech out (audio design milestone 5): `/v1/audio/speech` answers with a generated 440 Hz sine
 //! (60 ms a word, at least 200 ms, divided by `speed`) at `--mock-rate` Hz (default 24000), as
@@ -289,6 +289,12 @@ async fn transcriptions(State(st): State<Arc<Mock>>, headers: HeaderMap, body: a
     }
     let raw = String::from_utf8_lossy(&body);
     let text = format!("heard {} bytes", body.len());
+    if raw.contains("verbose_json") && st.alias.contains("noverbose") {
+        // Qwen3-ASR on vLLM 0.34.
+        let message = format!("Currently do not support verbose_json for {}", st.alias);
+        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": {"message": message, "type": "BadRequestError", "param": null, "code": 400}})))
+            .into_response();
+    }
     if raw.contains("verbose_json") {
         return axum::Json(json!({"text": text, "language": "en", "duration": 1.5, "segments": [{"start": 0.0, "end": 1.5, "text": text}]}))
             .into_response();

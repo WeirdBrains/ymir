@@ -558,7 +558,11 @@ pub struct SpeechReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u16>,
     pub model: String,
+    /// The inference node that answered.
     pub node: String,
+    /// The model node that spoke (its device name when it has one), when it said. Since 0.27.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<weirdnet_agent::remote::infer::v2::Usage>,
     /// Request fields the model received but does not use (`Meta::ignored`).
@@ -602,7 +606,11 @@ pub struct TranscribeJob {
 pub struct TranscribeReply {
     pub transcript: weirdnet_agent::remote::infer::v2::Transcript,
     pub model: String,
+    /// The inference node that answered.
     pub node: String,
+    /// The model node that transcribed (its device name when it has one), when it said. Since 0.27.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
 }
 
 /// The transcriber a request would be routed to, and what catalog/1 reports for it (each field
@@ -711,10 +719,26 @@ impl ControlHandler {
         if let Some(p) = job.prompt.filter(|p| !p.trim().is_empty()) {
             r = r.with_prompt(p);
         }
-        match pool.transcribe(r, &weirdnet_agent::CancelToken::new()).await {
+        // A model whose engine has no `verbose_json` (Qwen3-ASR on vLLM answers 400 "Currently do not
+        // support verbose_json") still transcribes: ask again for plain text, without segment timing.
+        let plain = r.clone().with_timestamps(false);
+        let cancel = weirdnet_agent::CancelToken::new();
+        let result = match pool.transcribe(r, &cancel).await {
+            Err(e) if job.timestamps && e.to_string().contains("verbose_json") => {
+                tracing::info!("the transcriber has no verbose_json ({e}); asking again without timestamps");
+                pool.transcribe(plain, &cancel).await
+            }
+            other => other,
+        };
+        match result {
             Ok(t) => {
                 let mut resp = ControlResponse::ok("transcribed");
-                resp.transcript = Some(TranscribeReply { transcript: t.transcript, model: t.model, node: t.node });
+                resp.transcript = Some(TranscribeReply {
+                    transcript: t.transcript,
+                    model: t.model,
+                    node: t.node,
+                    served_by: t.meta.served_by.as_deref().and_then(|n| self.serving_node(n)),
+                });
                 resp
             }
             Err(e) => ControlResponse::err(e.to_string()),
@@ -753,6 +777,7 @@ impl ControlHandler {
                     channels: s.channels,
                     model: s.model,
                     node: s.node,
+                    served_by: s.meta.served_by.as_deref().and_then(|n| self.serving_node(n)),
                     usage: s.usage,
                     ignored: s.meta.ignored.clone(),
                 });
@@ -904,10 +929,36 @@ pub struct ControlHandler {
 }
 
 impl ControlHandler {
+    /// A model node's device name (`m1`) when the roster has one, else its name (a peer id).
+    fn node_display(&self, name: &str) -> String {
+        self.roster_labels().get(name).filter(|l| !l.is_empty()).cloned().unwrap_or_else(|| name.to_string())
+    }
+
+    /// The model node a `Meta::served_by` names (`model@node` from a remote node, or a node's own name),
+    /// by its device name; `None` when it is only a backend's name.
+    fn serving_node(&self, served_by: &str) -> Option<String> {
+        match served_by.rsplit_once('@') {
+            Some((_, node)) => Some(self.node_display(node)),
+            None => self.nodes().iter().any(|n| n.name() == served_by).then(|| self.node_display(served_by)),
+        }
+    }
+
+    /// The model node `given` names: its name (a peer id), or its device name as `ymirctl nodes`
+    /// shows it (`m2`; case aside, and a part of it when only one node matches).
+    fn resolve_node(&self, given: &str) -> Result<String, String> {
+        let labels = self.roster_labels();
+        let nodes: Vec<(String, String)> =
+            self.nodes().iter().map(|n| (n.name().to_string(), labels.get(n.name()).cloned().unwrap_or_default())).collect();
+        match_node(given, &nodes)
+    }
+
     /// The node a `Reserve` or `Release` names, else this box's model role.
     fn reservable(&self, node: Option<&str>) -> Result<Arc<dyn ModelNode>, String> {
         match node {
-            Some(name) => self.nodes().into_iter().find(|n| n.name() == name).ok_or_else(|| format!("no model node `{name}` (see `ymirctl nodes`)")),
+            Some(name) => {
+                let name = self.resolve_node(name)?;
+                self.nodes().into_iter().find(|n| n.name() == name).ok_or_else(|| format!("no model node `{name}` (see `ymirctl nodes`)"))
+            }
             None => match &self.model_node {
                 Some(n) => Ok(n.clone() as Arc<dyn ModelNode>),
                 None => Err("this node runs no model role; name a model node with --node".into()),
@@ -1285,8 +1336,12 @@ impl ControlHandler {
                 }
             }
             ControlRequest::Load { model, node } => {
+                let node = match node.as_deref().map(|n| self.resolve_node(n)).transpose() {
+                    Ok(n) => n,
+                    Err(e) => return ControlResponse::err(e),
+                };
                 let result = match (&self.coordinator, &self.model_node) {
-                    (Some(c), _) => c.load(&model, node.as_deref(), true).await,
+                    (Some(c), _) => c.load(&model, node.as_deref(), true).await.map(|on| self.node_display(&on)),
                     (None, Some(n)) => n.load(&model, true).await.map(|_| n.name().to_string()),
                     (None, None) => return ControlResponse::err("this node runs neither the inference nor the model role"),
                 };
@@ -1309,13 +1364,24 @@ impl ControlHandler {
             }
             ControlRequest::Move { model, to, from, grace_secs } => {
                 let Some(c) = &self.coordinator else { return ControlResponse::err("moving a model needs the inference role") };
+                let to = match self.resolve_node(&to) {
+                    Ok(n) => n,
+                    Err(e) => return ControlResponse::err(e),
+                };
+                let from = match from.as_deref().map(|n| self.resolve_node(n)).transpose() {
+                    Ok(n) => n,
+                    Err(e) => return ControlResponse::err(e),
+                };
                 match c.move_model(&model, from.as_deref(), &to, std::time::Duration::from_secs(grace_secs)).await {
-                    Ok((from, to)) => ControlResponse::ok(format!("{model} moved from {from} to {to}")),
+                    Ok((from, to)) => ControlResponse::ok(format!("{model} moved from {} to {}", self.node_display(&from), self.node_display(&to))),
                     Err(e) => ControlResponse::err(e.to_string()),
                 }
             }
             ControlRequest::Drain { node, on } => {
-                let n = self.nodes().into_iter().find(|n| n.name() == node);
+                let n = match self.resolve_node(&node) {
+                    Ok(name) => self.nodes().into_iter().find(|n| n.name() == name),
+                    Err(e) => return ControlResponse::err(e),
+                };
                 let Some(n) = n else { return ControlResponse::err(format!("no model node `{node}` (see `ymirctl nodes`)")) };
                 match n.drain(on).await {
                     Ok(()) if on => ControlResponse::ok(format!("{node} is drained: no new requests, nothing in flight")),
@@ -1986,6 +2052,69 @@ pub async fn reachable(socket: &Path) -> bool {
 
 fn no_context() -> ControlResponse {
     ControlResponse::err("this node keeps no conversations: it needs the inference or app role and a device identity (see `ymirctl pool link`)")
+}
+
+/// The node `given` names among `nodes` (name, device name): a name, else a device name (case aside),
+/// else a part of exactly one device name. `Err` says what was wrong and what there is.
+fn match_node(given: &str, nodes: &[(String, String)]) -> Result<String, String> {
+    let g = given.trim().to_lowercase();
+    if g.is_empty() {
+        return Err("name a model node (see `ymirctl nodes`)".into());
+    }
+    let pick = |hits: Vec<&(String, String)>| (hits.len() == 1).then(|| hits[0].0.clone());
+    if let Some(n) = nodes.iter().find(|(name, _)| name == given) {
+        return Ok(n.0.clone());
+    }
+    let by_name_or_label = |(name, label): &(String, String)| name.to_lowercase() == g || label.to_lowercase() == g;
+    let by_label_word = |(_, label): &(String, String)| label.to_lowercase().split_whitespace().any(|w| w == g);
+    let by_label_part = |(_, label): &(String, String)| label.to_lowercase().contains(&g);
+    let tiers = [0, 1, 2];
+    for tier in tiers {
+        let hits: Vec<&(String, String)> = nodes
+            .iter()
+            .filter(|n| match tier {
+                0 => by_name_or_label(n),
+                1 => by_label_word(n),
+                _ => by_label_part(n),
+            })
+            .collect();
+        if let Some(n) = pick(hits.clone()) {
+            return Ok(n);
+        }
+        if hits.len() > 1 {
+            let names: Vec<String> = hits.iter().map(|(n, l)| if l.is_empty() { n.clone() } else { l.clone() }).collect();
+            return Err(format!("`{given}` matches more than one model node ({}); use the node's peer id", names.join(", ")));
+        }
+    }
+    let have: Vec<String> = nodes.iter().map(|(n, l)| if l.is_empty() { n.clone() } else { l.clone() }).collect();
+    Err(format!("no model node `{given}` (see `ymirctl nodes`: {})", have.join(", ")))
+}
+
+#[cfg(test)]
+mod node_name_tests {
+    use super::match_node;
+
+    fn nodes() -> Vec<(String, String)> {
+        [("alien-blue", ""), ("12D3KooWR2", "Ymir on m2"), ("12D3KooWQH", "m1"), ("12D3KooWHZ", "Ymir on starbase")]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .to_vec()
+    }
+
+    #[test]
+    fn a_node_is_found_by_peer_id_or_device_name() {
+        let n = nodes();
+        assert_eq!(match_node("12D3KooWQH", &n).unwrap(), "12D3KooWQH");
+        assert_eq!(match_node("alien-blue", &n).unwrap(), "alien-blue");
+        assert_eq!(match_node("m1", &n).unwrap(), "12D3KooWQH");
+        assert_eq!(match_node("M2", &n).unwrap(), "12D3KooWR2", "a word of `Ymir on m2`, any case");
+        assert_eq!(match_node("Ymir on starbase", &n).unwrap(), "12D3KooWHZ");
+        assert_eq!(match_node("star", &n).unwrap(), "12D3KooWHZ", "a part of one device name");
+        let e = match_node("ymir", &n).unwrap_err();
+        assert!(e.contains("more than one") && e.contains("Ymir on m2"), "{e}");
+        let e = match_node("m9", &n).unwrap_err();
+        assert!(e.contains("no model node `m9`") && e.contains("starbase"), "{e}");
+        assert!(match_node("", &n).is_err());
+    }
 }
 
 #[cfg(test)]

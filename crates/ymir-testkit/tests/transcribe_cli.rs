@@ -53,6 +53,13 @@ async fn node(home: &Path, limits: MediaLimits) -> Supervisor {
             limits,
             ..Default::default()
         },
+        LocalModel {
+            id: "x-noverbose".into(),
+            backend: Some("vllm".into()),
+            file: Some("org/asr".into()),
+            role: Some("transcribe".into()),
+            ..Default::default()
+        },
         LocalModel { id: "chatty".into(), backend: Some("vllm".into()), file: Some("org/chatty".into()), ..Default::default() },
     ];
     cfg.validate().unwrap();
@@ -141,6 +148,12 @@ async fn transcribe_through_the_control_socket() {
     assert_eq!(o.transcript.segments.len(), 1);
     assert_eq!(o.transcript.segments[0].end_ms, 1_500, "the engine's timing");
     assert_eq!(o.nodes, vec!["stt".to_string()]);
+
+    // A transcriber whose engine refuses `verbose_json` (Qwen3-ASR on vLLM) still answers, without timing.
+    let opts = Options { model: Some("x-noverbose".into()), timestamps: true, normalize: true, ..Default::default() };
+    let o = ymirctl::transcribe::transcribe(&socket, &opts, clip.clone(), None, &mut |_| {}).await.unwrap();
+    assert_eq!(o.model, "x-noverbose");
+    assert!(o.transcript.text.starts_with("heard "), "{}", o.transcript.text);
 
     // Long audio, chunked at silences to 30 s: 75 s is three requests, segments on the clip's timeline.
     let long = speech(16_000, 1, 75_000);

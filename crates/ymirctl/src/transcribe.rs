@@ -207,7 +207,14 @@ pub async fn transcribe(
         let (language, end) = (r.transcript.language.clone(), r.transcript.duration_ms.or(wav_ms).unwrap_or(0));
         let whole = Plan { duration_ms: end, pieces: vec![Piece { index: 0, start_ms: 0, end_ms: end }] };
         let transcript = realign(&whole, &[piece_transcript(r.transcript)])?;
-        return Ok(Outcome { transcript, duration_ms: end, language, model: r.model, nodes: vec![r.node], chunks: 1 });
+        return Ok(Outcome {
+            transcript,
+            duration_ms: end,
+            language,
+            model: r.model,
+            nodes: vec![crate::speak::served_name(&r.node, r.served_by.as_deref())],
+            chunks: 1,
+        });
     }
     if !opts.normalize {
         bail!("--chunk auto decodes the audio to cut it; leave out --no-normalize");
@@ -241,7 +248,7 @@ pub async fn transcribe(
             .await
             .with_context(|| format!("chunk {} of {n}", i + 1))?;
         language = language.or(r.transcript.language.clone());
-        dedup_push(&mut nodes, r.node);
+        dedup_push(&mut nodes, crate::speak::served_name(&r.node, r.served_by.as_deref()));
         results.push(piece_transcript(r.transcript));
     }
     let transcript = realign(&plan, &results)?;

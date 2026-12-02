@@ -303,6 +303,15 @@ impl Options {
     }
 }
 
+/// The node that served a request: the model node (`m1`) with the inference node that routed it
+/// (`m1 via alien-blue`), or just the inference node when the model node isn't known.
+pub fn served_name(inference: &str, model_node: Option<&str>) -> String {
+    match model_node {
+        Some(m) if m != inference => format!("{m} via {inference}"),
+        _ => inference.to_string(),
+    }
+}
+
 fn dedup_push(nodes: &mut Vec<String>, node: &str) {
     if nodes.last().map(String::as_str) != Some(node) {
         nodes.push(node.to_string());
@@ -435,7 +444,7 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
                 channels,
                 duration_ms,
                 model: reply.model,
-                nodes: vec![reply.node],
+                nodes: vec![served_name(&reply.node, reply.served_by.as_deref())],
                 pieces: 1,
                 usage,
                 ignored: reply.ignored,
@@ -458,7 +467,7 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
         .with_model(target.model.clone())
         .with_format(ask);
         let (reply, bytes) = control::speak_with(socket, req, stored).await.with_context(|| format!("piece {} of {n}", i + 1))?;
-        dedup_push(&mut nodes, &reply.node);
+        dedup_push(&mut nodes, &served_name(&reply.node, reply.served_by.as_deref()));
         add_usage(&mut usage, reply.usage);
         for f in &reply.ignored {
             if !ignored.contains(f) {
@@ -639,6 +648,13 @@ mod tests {
     }
 
     #[test]
+    fn the_serving_node_is_named_with_the_one_that_routed() {
+        assert_eq!(served_name("alien-blue", Some("m1")), "m1 via alien-blue");
+        assert_eq!(served_name("alien-blue", Some("alien-blue")), "alien-blue");
+        assert_eq!(served_name("alien-blue", None), "alien-blue");
+    }
+
+    #[test]
     fn raw_pcm_pieces_decode_at_their_rate() {
         let reply = SpeechReply {
             bytes: 8,
@@ -647,6 +663,7 @@ mod tests {
             channels: None,
             model: "m".into(),
             node: "n".into(),
+            served_by: None,
             usage: None,
             ignored: vec![],
         };
