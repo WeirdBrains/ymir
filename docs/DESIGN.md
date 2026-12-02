@@ -698,6 +698,29 @@ args = ["--trust-remote-code"]           # its model code ships in the repo
 
 They need the vLLM venv with the `audio` extra (`ymirctl engines install vllm`).
 
+**What ymird does for a vLLM transcriber (live runs on m1 and m2, 2026-12-01).** Three things went wrong on a GB10
+(Qwen3-ASR-1.7B) and ymird now handles them:
+
+- *Frontend.* vLLM 0.34's default HTTP frontend is the Rust one (`vllm-rs`), which has no `/v1/audio/transcriptions`
+  (404). A node with a non-wrapped vLLM transcriber starts vLLM with the Python frontend: ymird writes
+  `<home>/engines/vllm-python-frontend`, a two-line launcher that sets `VLLM_USE_RUST_FRONTEND=0` and execs the real
+  `vllm`, and uses it as the vLLM program. `[model] vllm_frontend = "auto"` (default) does that only when such a model is
+  configured and `VLLM_USE_RUST_FRONTEND` is not in ymird's environment; `"python"` always; `"rust"` never (then ymird logs
+  that a transcriber will 404). The setting is per node, not per model (`weirdnet-backends` has no per-model environment),
+  so a node with a vLLM transcriber serves all its vLLM models on the Python frontend. On the Rust frontend ymird also warns
+  at start when a model folder has no `tokenizer.json` (vllm-rs reads only that file).
+- *Attention backends.* On a GB10 (compute capability 12.1) the wheels' FlashAttention-2 has no code for `sm_121`; a
+  transcriber is started with `--mm-encoder-attn-backend TORCH_SDPA --attention-backend TRITON_ATTN` unless its `args` set
+  those flags. Other vLLM models on a GB10 (a vision model's encoder, say) still need their own `args`.
+- *Memory.* A transcriber with no `context` gets `min(8192, its trained length)` (none for Whisper, whose decoder is 448
+  tokens), and reserves its weights plus 4 GiB of KV, a 3 GiB audio encoder and runtime headroom (Qwen3-ASR-1.7B on a
+  121 GiB GB10: about 0.12 of the node, what worked by hand). `gpu_memory_utilization` still overrides.
+
+`ymird` also asks again without timestamps when a transcriber's engine answers 400 to `verbose_json` (Qwen3-ASR on vLLM
+does: "Currently do not support verbose_json"), so `ymirctl transcribe --format json` and the MCP tool work; the answer then
+has no segments. The bridge's `/v1/audio/transcriptions` lives in `weirdnet-openai`/`weirdnet-backends` and does not
+retry.
+
 **Native video (video design Phase 2, built 2026-11-27, mocks only).** `video = true` on a `[[model.local]]` says the
 model reads `video_url` parts whole (Qwen2.5-VL, Qwen3-VL and the like on vLLM; a wrapped server declared as vLLM). No
 engine reports it, so the operator does, and it needs `backend = "vllm"` (llama.cpp and MLX-LM take no video;

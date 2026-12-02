@@ -16,6 +16,19 @@ All notable changes to Ymir are listed here. The format follows
 - `ymirctl status`, `nodes` and `group status` show pooled members by device name (`m2`) instead of peer id
   (`PooledStatus::names` in the JSON; `head` and `members` are unchanged).
 
+- `[model] vllm_frontend` (`auto`, `python`, `rust`): a node with a non-wrapped vLLM transcriber starts vLLM with the
+  Python frontend (`VLLM_USE_RUST_FRONTEND=0`, through `engines/vllm-python-frontend`), because vLLM 0.34's Rust frontend has
+  no `/v1/audio/transcriptions`. On the Rust frontend ymird warns about a transcriber and about a model folder with no
+  `tokenizer.json`.
+- GB10 (`sm_121`) vLLM transcribers start with `--mm-encoder-attn-backend TORCH_SDPA --attention-backend TRITON_ATTN`
+  (unless `args` set them), and a transcriber with no `context` gets 8192 (or its trained length; none for Whisper) with a
+  larger reservation (4 GiB KV and a 3 GiB audio encoder on top of the weights, was 1 GiB): Qwen3-ASR-1.7B needs about 0.12
+  of a GB10.
+- `ymirctl load`, `move`, `drain`, `reserve` and `release` take a node's device name (`--node m1`, case aside, or a part of
+  one name) as well as its peer id; `load` and `move` say `m1`, not the peer id. `ymirctl speak` and `transcribe` name the
+  model node that served (`m1 via alien-blue`), where they named only the inference node (`served_by` on the control reply).
+- `ymirctl transcribe --format json` (and the MCP tool) on a model whose engine refuses `verbose_json` (Qwen3-ASR on vLLM)
+  asks again without timestamps instead of failing with a 400.
 - `ymirctl engines install vllm` installs `vllm[audio]` (and Ray): Whisper and Qwen3-ASR need the audio extra to read
   audio. Run it again on a node with an older venv to add the missing packages.
 - `ymirctl models pull --role` and `models upload --role` list every role: `main`, `standin`, `embedding`, `chat`,
@@ -36,6 +49,10 @@ All notable changes to Ymir are listed here. The format follows
 
 ### Fixed
 
+- The systemd unit (`ymirctl service install`, the packaged `ymird.service` and the Arch packages) allows ten starts in ten
+  minutes (`StartLimitBurst=10`, was 5): an operator's manual restarts count toward the limit, and five in ten minutes left
+  m1 down for six minutes. `ymirctl server restart` runs `systemctl reset-failed` first. Units already installed keep the
+  old limit until `ymirctl service install` is run again.
 - `ymirctl status`, `models`, `nodes` and `group status` no longer hang while a pooled model starts (a member held
   its group table locked for the whole start). The starting model shows `starting`; a member's part shows
   `starting` until its processes are up (`GroupPart::starting`).
