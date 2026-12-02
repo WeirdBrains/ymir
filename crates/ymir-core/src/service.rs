@@ -199,7 +199,7 @@ Description={DESCRIPTION}\n\
 Documentation=https://github.com/WeirdBrains/ymir\n\
 {after}\
 StartLimitIntervalSec=600\n\
-StartLimitBurst=5\n\
+StartLimitBurst=10\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -693,7 +693,9 @@ pub fn stop_plan(t: &Target) -> Plan {
 /// drains first over its control socket instead).
 pub fn restart_plan(t: &Target) -> Plan {
     let steps = match (t.os, t.scope) {
-        (Os::Linux, _) => vec![t.systemctl(&["restart", SYSTEMD_UNIT])],
+        // `reset-failed` first: systemd counts manual restarts toward StartLimitBurst, and a few
+        // restarts in a row (an operator iterating on node.toml) left the unit refusing to start.
+        (Os::Linux, _) => vec![t.systemctl(&["reset-failed", SYSTEMD_UNIT]), t.systemctl(&["restart", SYSTEMD_UNIT])],
         // `kickstart -k` restarts a loaded job; a job that isn't loaded is bootstrapped.
         (Os::Macos, _) => vec![
             Step::try_run(&["launchctl", "bootstrap", &t.launchd_domain(), &t.file().map(|f| s(&f)).unwrap_or_default()]),
@@ -1151,6 +1153,8 @@ mod tests {
         let u = systemd_unit(&spec());
         assert!(u.contains("ExecStart=/opt/ymir/bin/ymird --home \"/home/u/My Config/ymir\"\n"), "{u}");
         assert!(u.contains("Restart=on-failure") && u.contains("WantedBy=default.target") && !u.contains("User="));
+        // Ten starts in ten minutes before systemd gives up (five tripped on an operator's restarts).
+        assert!(u.contains("StartLimitIntervalSec=600\n") && u.contains("StartLimitBurst=10\n"), "{u}");
         // An update's drain exits with 75; systemd restarts it whatever `Restart=` says.
         assert!(u.contains(&format!("RestartForceExitStatus={}\n", crate::autoupdate::RESTART_EXIT_CODE)), "{u}");
         let mut sys = spec();
@@ -1177,12 +1181,12 @@ mod tests {
     fn server_restart_enable_and_disable_plans() {
         let lines_of = |p: Plan| lines(&p);
         let user = target(Os::Linux, Scope::User);
-        assert_eq!(lines_of(restart_plan(&user)), ["systemctl --user restart ymird.service"]);
+        assert_eq!(lines_of(restart_plan(&user)), ["systemctl --user reset-failed ymird.service", "systemctl --user restart ymird.service"]);
         assert_eq!(lines_of(enable_plan(&user)), ["systemctl --user enable ymird.service"]);
         assert_eq!(lines_of(disable_plan(&user)), ["systemctl --user disable ymird.service"]);
         let sys = target(Os::Linux, Scope::System);
         assert_eq!(lines_of(enable_plan(&sys)), ["systemctl enable ymird.service"]);
-        assert_eq!(lines_of(restart_plan(&sys)), ["systemctl restart ymird.service"]);
+        assert_eq!(lines_of(restart_plan(&sys)), ["systemctl reset-failed ymird.service", "systemctl restart ymird.service"]);
 
         let mac = target(Os::Macos, Scope::User);
         let plist = s(&mac.file().unwrap());

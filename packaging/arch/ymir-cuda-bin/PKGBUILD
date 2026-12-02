@@ -38,7 +38,7 @@ package() {
 Description=Ymir node (model, inference and app roles)
 Documentation=https://github.com/WeirdBrains/ymir
 StartLimitIntervalSec=600
-StartLimitBurst=5
+StartLimitBurst=10
 
 [Service]
 Type=simple
