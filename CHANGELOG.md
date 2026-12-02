@@ -6,9 +6,12 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-02
+
 ### Fixed
 
 - Tests: the model-hub mock now closes connections after the client has read (a Windows runner saw "Peer disconnected" on a whole response), and the pool-update test waits up to ten minutes (was three) for a node to report its rollback on a loaded runner.
+- Voices: a reader that races a delete no longer sees a half-deleted voice (the metadata read maps a since-deleted file to not-found and delete removes the metadata first), so listing voices cannot fail with "a voice record is damaged"
 
 ## [0.28.0] - 2026-12-02
 
