@@ -6,6 +6,8 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-02
+
 ### Added
 
 - The catalog's vLLM speech-to-text models (`weirdnet-model` 0.5.6/0.5.7): `qwen3-asr-1.7b`, `whisper-large-v3-turbo` and
@@ -16,7 +18,6 @@ All notable changes to Ymir are listed here. The format follows
   window is 30 s, and no `file` means the entry's Hub repo. Each vLLM transcriber starts with `VLLM_USE_RUST_FRONTEND=0` in its
   own environment (`weirdnet-backends` 0.4.15). `ymirctl setup --download` fetches every shard of a sharded catalog model under
   one consent. Pins: `weirdnet-model` 0.5.7, `weirdnet-backends` =0.4.15.
-
 - Stored voices replicate between your inference nodes (SV3): a voice added, edited, disabled, enabled or deleted on one
   inference node reaches the others as sealed `ymir.voices` records (the clip once, chunked; the record without use counts),
   each node re-sealing it under its own keychain key and checking it as `voice add` does (your own voice only, this node's
@@ -28,6 +29,7 @@ All notable changes to Ymir are listed here. The format follows
   device that holds the seed).
 - `/ymir/voices/1` and `ymirctl voice --node NAME ...`: add to, list, show, edit, disable, enable, delete and audit another of
   your nodes' stored voices over Weirdnet (your linked devices only; a stored clip never comes out of it).
+- Stored voices replicate between inference nodes (SV3). Upgrade note: a cert-only inference node linked before 0.28.0 must be linked again (ymirctl pool link --cert-only there, pool add CODE --service inference on a device that holds the seed) before its voices replicate
 
 ### Fixed
 
