@@ -704,7 +704,9 @@ pub async fn run(cli: Cli, out: &mut dyn Write, input: &mut dyn BufRead) -> Resu
         }
         Cmd::Transcribe(args) => transcribe::run(&paths.socket(), args, out, input).await,
         Cmd::Speak(args) => speak::run(&paths.socket(), args, out, input, speak::stdout_is_tty()).await,
-        Cmd::Voice { node, cmd } => voice::run(&paths.socket(), node.as_deref(), cmd, out, input, std::io::IsTerminal::is_terminal(&std::io::stdin())).await,
+        Cmd::Voice { node, cmd } => {
+            voice::run(&paths.socket(), node.as_deref(), cmd, out, input, std::io::IsTerminal::is_terminal(&std::io::stdin())).await
+        }
         Cmd::Batch { file, model, concurrency, retries, jsonl } if jsonl.jsonl => {
             batch_jsonl(&paths, out, file, model, concurrency, retries, jsonl).await
         }

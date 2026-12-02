@@ -584,7 +584,7 @@ impl Membership {
         }
     }
 
-    /// How many other active devices hold the stored voices too.
+    /// How many other active devices the stored voices sync with (cert-only inference nodes, and full devices).
     pub fn voice_peers(&self) -> usize {
         let me = self.peer_id().to_string();
         let peers: Vec<String> = self.lock().roster.active().filter(|c| c.peer_id != me).map(|c| c.peer_id.clone()).collect();

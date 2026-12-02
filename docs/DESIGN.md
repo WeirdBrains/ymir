@@ -773,7 +773,11 @@ in ymird (`SpeakJob.stored`, `voices::ctl::resolve`) into an ordinary inline clo
 `check_model` against the catalog profile (`model-cannot-clone`, `voice-needs-text`, `voice-clip-too-long-for-model`); a
 `use` audit row (counts only) follows each success. Only speak uses a stored voice; transcribers never do. The control
 socket carries `ControlRequest::Voice` (a `VoiceCall`) and `VoiceAdd` (the JSON line, then the raw WAV). Caps are `[voices]`
-keys with hard bounds (below). Replication, `/ymir/voices/1`, guests and Bragi are SV3 onward, not built:
+keys with hard bounds (below). SV3 (built 2026-12-02) replicates the store to the owner's other inference nodes as the sealed
+sync type `ymir.voices` (two records per voice: `meta.<id>`, `clip.<id>`; `ServiceRole::Inference` grants list the type, model
+nodes and app-only devices hold none; `voices::replica::Replicator`; `[voices] sync`), and serves the control socket's voice
+calls to the owner's other devices on `/ymir/voices/1` (`voices_net`, CBOR, `roster_auth`, `ymirctl voice --node`). Guests,
+speak by reference on the wire (SV4) and Bragi are not built:
 [docs/design/stored-voices.md](design/stored-voices.md).
 
 **Speakers (weirdnet-backends 0.4.10, audio milestones 7 to 12, built 2026-11-27, mocks only).** A `[[model.local]]`
@@ -1942,6 +1946,7 @@ max_reference_seconds = 30           # 1..=300, one clip
 max_reference_mib = 30               # 1..=30, one clip
 max_ref_text_chars = 2000            # 1..=20000, a transcript
 audit_days = 90                      # 1..=3650, how long the audit log keeps rows
+sync = true                          # replicate to the owner's other inference nodes (SV3); false keeps them here
 
 # ---- app role ----
 [app.bridge]

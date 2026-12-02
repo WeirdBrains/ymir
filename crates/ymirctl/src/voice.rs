@@ -245,7 +245,7 @@ fn list_lines(out: &mut dyn Write, l: &VoiceList) -> Result<()> {
         } else {
             writeln!(
                 out,
-                "replication: on, {} other node{} hold voices{}",
+                "replication: on, syncing with {} other device{}{}",
                 sy.replicas,
                 if sy.replicas == 1 { "" } else { "s" },
                 sy.last_at.map(|t| format!(", last pass {}", when(t))).unwrap_or_default()

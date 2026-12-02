@@ -1,6 +1,6 @@
 # Stored cloned voices
 
-Status: **decided, SV1 and SV2 built (2026-12-01); SV3 onward (replication, the wire protocol, Bragi) not built.** Asked for by
+Status: **decided, SV1 and SV2 built (2026-12-01), SV3 (replication, `/ymir/voices/1`, `--node`) built (2026-12-02); speak by reference on the wire (SV4) and Bragi not built.** Asked for by
 Michael through llm fu: "store cloned voices in Ymir so a reference clip isn't sent on every call." Michael approved the design
 on 2026-12-01 with the decisions in [Decisions](#decisions-approved-2026-12-01). Read [audio.md](audio.md) first (speech out,
 the speech profile, the cloning rules this document changes) and [pool-sharing.md](pool-sharing.md) (guests).
@@ -20,7 +20,7 @@ the speech profile, the cloning rules this document changes) and [pool-sharing.m
 - **Consent is `self` only**: the voice is the owner's own. There is no `permission` basis and no speaker name.
 - Storage is Ymir's own sealed file store on the node (XChaCha20-Poly1305, a node key in the OS keychain, a random key per
   voice); a node with no keychain holds no voices and never falls back to plaintext. Replication to every inference node is
-  the sealed sync type `ymir.voices` (SV3, not built).
+  the sealed sync type `ymir.voices` (SV3, built).
 - The caps (32 voices, 256 MiB, 30 s and 30 MiB per clip, ...) are defaults, and every one is a `[voices]` key in `node.toml`
   with a hard upper bound, so they can grow later.
 - Speaking by reference through `ymird` (`ymirctl`, MCP) needs no Weirdnet change and works now on a node that holds the
@@ -428,6 +428,62 @@ voice or its transcript; `ymir_speak` returns the speech it made, as before. Dis
 - **Model node cache (not done):** the inference node still sends the clip to the model node on each synthesis. A cache on
   the model node would keep audio on a machine that is otherwise data-free (it holds no keys) and is rejected for now.
 
+### SV3 as built
+
+How a voice travels. Two sealed records of the sync type `ymir.voices`, sealed by Weirdnet under the owner's keys (the epoch
+key, or the type-scoped key on a cert-only node), so a node whose grant lacks the type holds no key for them:
+
+- `meta.<voice id>`: JSON, the voice's `Meta` without the use counters, or a tombstone `{deleted: true}`, with the time written.
+- `clip.<voice id>`: the WAV, written once (a clip never changes) and chunked (a record is at most 34 MiB; the clip cap is 30).
+  A deleted voice's clip record is overwritten with one byte.
+
+`Replicator::reconcile` runs on a local change (the store's `on_change` hook) and every `[network] sync_secs`, and is idempotent:
+a voice held here and not in the records is published (clip first); a record newer than the voice here is applied (the voice's
+`updated_at` decides; the newest wins); a record older is published over; a tombstone deletes (a delete always wins); a record
+for a voice never held here is stored with `VoiceStore::apply`, which checks what `add` checks (consent basis `self` and
+confirmed, name, description and transcript limits, WAV, this node's own caps) and refuses anything else with
+`voice-sync-refused`. A refused or incomplete voice is listed as `pending` in `voice list` (name, id, why) and a request that
+names it gets `voice-not-synced` instead of `voice-not-found`; a refusal is looked at again every ten minutes. A voice this
+node held and no longer has is published as a tombstone: the set of ids ever held is kept in `replica.json` in the store
+folder (ids only), so a node that was offline during a delete drops the voice when it returns, and a node that joins late
+never stores a deleted one.
+
+Decisions and deviations:
+
+- **Each node seals under its own node key.** A received voice is re-sealed with a fresh per-voice key under the receiving node's
+  key, not a copy of the sender's files; the sender's keychain key never leaves it. Two nodes' folders do not open with each
+  other's keys.
+- **Not replicated:** use counts and last-used times (each node counts its own), and the audit log (the draft replicated it as
+  `voice/_audit/<hlc>`; each node's log stays on it, with `sync-add`, `sync-edit` and `sync-delete` rows, caller `peer`, for what
+  arrived). `created_by.device` travels, so a voice says which node added it.
+- **Name clash:** a received voice whose name another voice here holds is stored as `Name-xxxx` (the end of its id) and the
+  new name is not published back.
+- **Only inference nodes.** `store = "auto"` holds voices on an inference-role node with a keychain key; the type is in the
+  grant of `--service inference` and not of `--service model`. App-only devices and model nodes hold none (tested). A node
+  whose grant lacks the type (a cert-only inference node linked before 0.28.0) reports `replication: off` with the reason and
+  changes nothing: link it again (`ymirctl pool link --cert-only` there, `pool add CODE --service inference` on a seed
+  holder) to give it the grant. A node that holds the seed and the inference role replicates too (and, as before, could read
+  anything the roster key opens). Guests never: `ymir.voices` is a roster type, and `/ymir/voices/1` uses `roster_auth`.
+- **`/ymir/voices/1` is the control socket's calls over the network**, for `ymirctl voice --node NAME` (a device name from the
+  roster, or a peer id) and so an app-only device can add a voice to, list, show, edit, disable, enable, delete and read the
+  audit log of an inference node's store. A stored clip never comes out of it (replication carries clips between inference
+  nodes; a `show` returns the transcript only), and an add carries the clip in. CBOR, 32 MiB frames. The draft's
+  node-to-node fetch of a missing voice is not a protocol: the voice arrives by sync, and until then `voice-not-synced` lets the
+  client's failover try another inference node.
+- **`replicas`** is `sync.replicas`: the devices this node syncs voices with (inference nodes with the grant, and devices that
+  hold the seed), not a count of nodes that answered the protocol; "stored on 2 of 3 nodes" is not built.
+- **A delete is a tombstone, not a removal from Weirdnet's log.** The local files are overwritten and unlinked as before and the
+  record is replaced by a tombstone and a one-byte clip, but weirdnet-sync keeps superseded entries (and the chunks of the old
+  clip) in each node's op log (`state/pool/log.json`), sealed under the roster's keys. Nodes that hold the type and the roster
+  seed can still read an old clip from a copy of that log. This is the same exposure as a deleted conversation, is listed under
+  Weirdnet requests, and is why `voice rm` is documented as not recalling a backup.
+- **Cost.** A clip is in the op log of every holder (and of any device that carries the type along), the log is written whole on
+  each sync pass, and a chunked record is read whole into memory when it is applied or published (at most 34 MiB at a time, one
+  at a time). With the defaults (32 voices, 256 MiB of clips) the log can reach a few hundred MiB; lower `max_total_mib` on a small
+  node, or set `sync = false` there.
+- **`[voices] sync`** (default true) turns replication off on one node: it neither publishes nor takes records and does not serve
+  the sync type. `store = "off"` already keeps a laptop's copy off it.
+
 ## Migration from the no-cache design
 
 Nothing to migrate: no clip has ever been stored. The change is additive: inline `Voice::Clone` and `--ref-audio` behave
@@ -450,10 +506,17 @@ Each is built and tested on mocks and in-process transports only. Nothing runs a
    the stored clip and transcript reaching the engine as the `data:` reference an inline clone sends (compared by hash),
    and the refusals. The llama-server flavor's `speaker_ref_b64` path is covered by the existing inline-clone tests: the mock
    llama-server cannot be given a cloning profile without a real projector header (the catalog derives it from one).
-3. **SV3: `/ymir/voices/1` and replication.** Not built. The roster-only protocol (create, list, get, patch, delete, plus an
-   inference-node-to-inference-node fetch of a missing voice), the sealed `ymir.voices` type, `--service` grants,
-   `replicas`, `voice-not-synced`, `--node`. *Done when:* two in-process inference nodes and an app node replicate, delete and
-   refuse a guest.
+3. **SV3: replication and `/ymir/voices/1`. Built 2026-12-02.** The sealed `ymir.voices` sync type (two records per voice, see
+   [SV3 as built](#sv3-as-built)), `ServiceRole::Inference` grants that list it, the reconcile loop, `voice-not-synced`,
+   `[voices] sync`, the roster-only `/ymir/voices/1` (the control socket's `VoiceCall` and add, over CBOR), `ymirctl voice
+   --node`, and `sync` (replication state, pending voices) in `voice list`. Tests: replication between stores with in-memory
+   records (new, edit, consent, delete, offline return, late joiner, caps, name clash, a refused record, a clip still on its
+   way), the protocol over an in-memory dialer (CBOR round trip, a refused caller changes nothing, wrong clip length, an older
+   node named), and `ymir-testkit/tests/voices_pool.rs`: two cert-only inference nodes, a cert-only model node and the app
+   node over Weirdnet on 127.0.0.1 (each store with its own in-memory key) replicate add, edit, disable, enable and delete, the
+   app node adds to `inf1` and `inf2` with `--node`, and the model node and app node hold no record of the type. A guest or
+   stranger is refused by the same `roster_auth` the other roster-only protocols use (covered with the in-memory dialer's
+   refusing authorizer here, and by `guests.rs` for `RosterAuth`).
 4. **SV4: speak by reference on the wire.** Not built. Needs W1 (and W2 for the bridge): `Voice::Stored` resolved in
    `open_speak`, `guest-voice`, `Done` meta, routing from clip needs. *Done when:* an app-only client speaks with a stored
    voice through an inference node and a mock model node, a guest is refused, and the model node never sees `Voice::Stored`.
@@ -497,7 +560,7 @@ Each is built and tested on mocks and in-process transports only. Nothing runs a
 
 ## Weirdnet requests (for the Weirdnet Lead Developer)
 
-All additive and `#[non_exhaustive]`; nothing here blocks SV1 to SV3.
+All additive and `#[non_exhaustive]`; nothing here blocks SV1 to SV3 (W1 and W2 are SV4).
 
 - **W1, `weirdnet-agent`:** `infer::v2::Voice::Stored { reference: String }` (an id or a name; no audio), accepted by
   `SpeakRequest::check` (no consent flag on it), mapped by `SpeakRequest::needs()` to a clone need with unknown reference
@@ -506,9 +569,13 @@ All additive and `#[non_exhaustive]`; nothing here blocks SV1 to SV3.
 - **W2, `weirdnet-openai`:** in `/v1/audio/speech`, `voice` may be an object `{"stored": "<id or name>"}` mapped to
   `Voice::Stored` (a string stays a preset name; unknown objects are a 400). Optional, later: a host trait for
   `GET|POST|DELETE /v1/audio/voices` so the bridge can serve the HTTP in this document under that path.
-- **W3, `weirdnet-sync`/`weirdnet-storage` (confirm only):** a sealed type configured per node can hold a chunked value of
-  up to 32 MiB, and `secure_delete` can be set on the storage database. If either is not so, say which, and the clip size cap
-  or the delete rule moves.
+- **W3, `weirdnet-sync` (confirmed by SV3, 2026-12-02):** a sealed type configured per node (`Limits { record_max: 34 MiB, .. }`,
+  accepted by `Limits::check` with the default 48 KiB chunks) holds a chunked clip; `voices_pool.rs` replicates a 3.8 MB clip
+  between cert-only inference nodes over Weirdnet on 127.0.0.1. A full 30 MiB clip was not sent in a test.
+- **W4, `weirdnet-sync` (new, not blocking):** a way to drop superseded entries of a record (and the chunks of an overwritten
+  chunked value) from the op log, so a deleted voice's clip does not stay in every holder's `state/pool/log.json`; and saving
+  the op log incrementally, so a sync pass does not rewrite every stored clip. Until then Ymir overwrites the clip record
+  with one byte and says so (SV3 as built).
 
 ## Still open
 

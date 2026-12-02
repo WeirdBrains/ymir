@@ -36,7 +36,7 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Reply {
-    Done(VoiceReply),
+    Done(Box<VoiceReply>),
     /// `code: message`, as the control socket words it.
     Failed(String),
 }
@@ -70,13 +70,18 @@ impl VoicesService {
             Op::Call(call) => ctl::serve(&self.held, call).await,
             Op::Add { job, audio } => {
                 if job.bytes != audio.len() as u64 {
-                    return Reply::Failed(format!("{}: the clip is {} bytes, not the {} the request says", crate::voices::code::BAD_AUDIO, audio.len(), job.bytes));
+                    return Reply::Failed(format!(
+                        "{}: the clip is {} bytes, not the {} the request says",
+                        crate::voices::code::BAD_AUDIO,
+                        audio.len(),
+                        job.bytes
+                    ));
                 }
                 ctl::add(&self.held, job, audio).await
             }
         };
         match r {
-            Ok(r) => Reply::Done(r),
+            Ok(r) => Reply::Done(Box::new(r)),
             Err(e) => Reply::Failed(e.to_string()),
         }
     }
@@ -133,7 +138,7 @@ impl VoicesClient {
         let mut ch = self.dialer.open(peer, VOICES_PROTOCOL).await.map_err(explain)?;
         ch.send_cbor(&req).await.map_err(explain)?;
         match ch.recv_cbor::<Reply>().await {
-            Ok(Some(Reply::Done(r))) => Ok(r),
+            Ok(Some(Reply::Done(r))) => Ok(*r),
             Ok(Some(Reply::Failed(m))) => Err(anyhow!("{m}")),
             Ok(None) => Err(anyhow!("{label} closed the stream")),
             Err(e) => Err(explain(e)),
@@ -163,5 +168,103 @@ impl VoiceNet {
 
     pub async fn call(&self, peer: &str, label: &str, op: Op) -> Result<VoiceReply> {
         self.client.request(peer, label, op).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use weirdnet_agent::remote::MemoryDialer;
+
+    use super::*;
+    use crate::voices::keys::MemoryKeys;
+    use crate::voices::store::VoiceStore;
+    use crate::voices::{ConsentInput, code};
+
+    fn wav() -> Vec<u8> {
+        let (rate, frames) = (16_000u32, 24_000usize);
+        let mut data = Vec::new();
+        for i in 0..frames {
+            data.extend_from_slice(&(((i % 97) as i16 - 48) * 301).to_le_bytes());
+        }
+        let mut w = b"RIFF".to_vec();
+        w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32, 0x0001_0001, rate, rate * 2, 0x0010_0002] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        w.extend_from_slice(&data);
+        w
+    }
+
+    fn job(clip: &[u8]) -> VoiceAddJob {
+        VoiceAddJob {
+            name: "Remote".into(),
+            description: None,
+            ref_text: Some("zebra".into()),
+            consent: ConsentInput::own_voice(),
+            bytes: clip.len() as u64,
+            node: None,
+        }
+    }
+
+    fn served(allow: bool) -> (VoicesClient, Arc<VoiceStore>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(VoiceStore::new(dir.path().join("v"), Default::default(), 90, MemoryKeys::new(), "n"));
+        let auth: Arc<dyn Authorize> = Arc::new(move |_: &Caller| if allow { Ok(()) } else { Err(RemoteError::refused("not-a-linked-device")) });
+        let svc = Arc::new(VoicesService::new(Ok(store.clone()), auth));
+        let d = MemoryDialer::new();
+        d.route("inf", move |ch, _| {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                let _ = svc.serve(ch, Caller::new("peer")).await;
+            });
+        });
+        (VoicesClient::new(Arc::new(d), None), store, dir)
+    }
+
+    #[tokio::test]
+    async fn a_linked_device_adds_lists_and_deletes_over_cbor() {
+        let (c, store, _d) = served(true);
+        let clip = wav();
+        let r = c.request("inf", "inf", Op::Add { job: job(&clip), audio: clip.clone() }).await.unwrap();
+        let v = r.voice.unwrap();
+        assert_eq!(store.get(&v.id).unwrap().name, "Remote");
+        let l = c.request("inf", "inf", Op::Call(VoiceCall::List)).await.unwrap().list.unwrap();
+        assert_eq!(l.voices.len(), 1);
+        // The clip never comes back out; a show carries the transcript only.
+        let g = c.request("inf", "inf", Op::Call(VoiceCall::Get { voice: "remote".into() })).await.unwrap().voice.unwrap();
+        assert_eq!(g.ref_text.as_deref(), Some("zebra"));
+        let e = c.request("inf", "inf", Op::Call(VoiceCall::Get { voice: "nope".into() })).await.unwrap_err().to_string();
+        assert!(e.starts_with(code::NOT_FOUND), "{e}");
+        c.request("inf", "inf", Op::Call(VoiceCall::Remove { voice: v.id.clone() })).await.unwrap();
+        assert!(store.get(&v.id).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_caller_the_roster_refuses_gets_nothing_and_changes_nothing() {
+        let (c, store, _d) = served(false);
+        let clip = wav();
+        for op in [Op::Add { job: job(&clip), audio: clip.clone() }, Op::Call(VoiceCall::List)] {
+            let e = c.request("inf", "inf", op).await.unwrap_err().to_string();
+            assert!(e.contains("refused") && e.contains("linked devices"), "{e}");
+        }
+        assert!(store.list().unwrap().voices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_clip_of_the_wrong_length_is_refused_and_an_older_node_is_named() {
+        let (c, store, _d) = served(true);
+        let clip = wav();
+        let mut j = job(&clip);
+        j.bytes += 1;
+        let e = c.request("inf", "inf", Op::Add { job: j, audio: clip }).await.unwrap_err().to_string();
+        assert!(e.starts_with(code::BAD_AUDIO), "{e}");
+        assert!(store.list().unwrap().voices.is_empty());
+        let d = MemoryDialer::new();
+        d.route_only("old", &["/ymir/update/1"], |_, _| {});
+        let e = VoicesClient::new(Arc::new(d), None).request("old", "old", Op::Call(VoiceCall::List)).await.unwrap_err().to_string();
+        assert!(e.contains("old runs no ymird with /ymir/voices/1"), "{e}");
     }
 }

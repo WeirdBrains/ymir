@@ -550,7 +550,9 @@ mod replication {
         a.rep.reconcile(ON);
         b.rep.reconcile(ON);
         assert_eq!(r.puts_of("clip."), 1);
-        a.store.edit("Narrator", Edit { name: Some("Storyteller".into()), description: Some(String::new()), ref_text: Some("new words".into()) }).unwrap();
+        a.store
+            .edit("Narrator", Edit { name: Some("Storyteller".into()), description: Some(String::new()), ref_text: Some("new words".into()) })
+            .unwrap();
         a.rep.reconcile(ON);
         assert_eq!(b.rep.reconcile(ON).applied, 1);
         let got = b.store.get(&v.id).unwrap();

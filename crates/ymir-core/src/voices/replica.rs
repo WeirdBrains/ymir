@@ -81,7 +81,7 @@ struct Envelope {
 pub struct Probe {
     /// Whether this node's Weirdnet grant covers the stored voices.
     pub enabled: bool,
-    /// Other nodes that hold voices too.
+    /// Other devices voices sync with.
     pub replicas: usize,
 }
 
@@ -126,7 +126,15 @@ impl Replicator {
             .and_then(|b| serde_json::from_slice::<SeenFile>(&b).ok())
             .map(|f| f.seen.into_iter().filter(|i| is_voice_id(i)).collect())
             .unwrap_or_default();
-        Self { store, records, seen_path, seen: Mutex::new(seen), refused: Mutex::new(HashMap::new()), retry: Duration::from_secs(600), pass: Mutex::new(()) }
+        Self {
+            store,
+            records,
+            seen_path,
+            seen: Mutex::new(seen),
+            refused: Mutex::new(HashMap::new()),
+            retry: Duration::from_secs(600),
+            pass: Mutex::new(()),
+        }
     }
 
     /// How long a refused voice is left alone before it is looked at again (a clip may have arrived since).
@@ -266,7 +274,10 @@ impl Replicator {
                         }
                         Ok(_) => {}
                         Err(x) if x.code == code::SYNC_REFUSED => {
-                            self.refused.lock().unwrap_or_else(|y| y.into_inner()).insert(id.clone(), (e.updated_at, x.message.clone(), std::time::Instant::now()));
+                            self.refused
+                                .lock()
+                                .unwrap_or_else(|y| y.into_inner())
+                                .insert(id.clone(), (e.updated_at, x.message.clone(), std::time::Instant::now()));
                             report.pending.push(PendingVoice { id: id.clone(), name: meta.name, why: x.message });
                         }
                         Err(x) => fail(&mut report, "storing a voice from another node", x.to_string()),
@@ -314,7 +325,13 @@ impl Replicator {
             if let Ok(r) = r
                 && (r.published + r.applied + r.deleted > 0 || r.error.is_some())
             {
-                tracing::info!(published = r.published, applied = r.applied, deleted = r.deleted, pending = r.pending.len(), "stored voices replicated");
+                tracing::info!(
+                    published = r.published,
+                    applied = r.applied,
+                    deleted = r.deleted,
+                    pending = r.pending.len(),
+                    "stored voices replicated"
+                );
             }
             tokio::select! {
                 _ = wake.notified() => {}

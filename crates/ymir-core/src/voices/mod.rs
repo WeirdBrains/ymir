@@ -473,7 +473,8 @@ pub struct PendingVoice {
 pub struct SyncInfo {
     /// Whether this node can publish and receive voices (its Weirdnet grant lists `ymir.voices`).
     pub enabled: bool,
-    /// Other nodes that hold voices too.
+    /// Other devices this node syncs stored voices with: the owner's other inference nodes, and the devices that
+    /// hold the seed (which only carry the sealed records along).
     pub replicas: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingVoice>,

@@ -710,7 +710,9 @@ impl VoiceStore {
         if hit {
             VoiceError::new(
                 code::NOT_SYNCED,
-                format!("the voice `{reference}` is stored on another of your nodes and has not reached this one yet; try again in a moment (`ymirctl voice list` shows what is pending)"),
+                format!(
+                    "the voice `{reference}` is stored on another of your nodes and has not reached this one yet; try again in a moment (`ymirctl voice list` shows what is pending)"
+                ),
             )
         } else {
             e

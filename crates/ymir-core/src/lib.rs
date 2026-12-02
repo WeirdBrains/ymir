@@ -57,7 +57,6 @@ pub mod train_jobs_ctl;
 pub mod train_net;
 pub mod update;
 pub mod update_net;
-pub mod voices_net;
 pub mod update_publish;
 pub mod upload;
 pub mod upload_net;
@@ -67,6 +66,7 @@ pub mod vllm_install;
 pub mod vllm_omni_install;
 pub mod vllm_reserve;
 pub mod voices;
+pub mod voices_net;
 pub mod wake;
 
 pub use config::NodeConfig;

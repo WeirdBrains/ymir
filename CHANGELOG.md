@@ -6,6 +6,20 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Stored voices replicate between your inference nodes (SV3): a voice added, edited, disabled, enabled or deleted on one
+  inference node reaches the others as sealed `ymir.voices` records (the clip once, chunked; the record without use counts),
+  each node re-sealing it under its own keychain key and checking it as `voice add` does (your own voice only, this node's
+  `[voices]` caps). A delete reaches every node, including one that was offline. Model nodes, app-only devices and guests hold
+  none. `[voices] sync = false` keeps a node's voices to itself. `ymirctl voice list` shows replication (devices synced with,
+  voices waiting for their clip or refused here), and a request for a voice that has not arrived yet answers
+  `voice-not-synced`. A cert-only inference node linked before this version has no `ymir.voices` in its grant and reports
+  replication off until it is linked again (`ymirctl pool link --cert-only` there, `pool add CODE --service inference` on a
+  device that holds the seed).
+- `/ymir/voices/1` and `ymirctl voice --node NAME ...`: add to, list, show, edit, disable, enable, delete and audit another of
+  your nodes' stored voices over Weirdnet (your linked devices only; a stored clip never comes out of it).
+
 ## [0.27.0] - 2026-12-02
 
 ### Added
