@@ -2,6 +2,18 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-12-02 14:35 EST: v0.28.0 released (stored voices replicate between inference nodes, catalog vLLM speech-to-text models)
+
+**Release:** [v0.28.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.28.0). Release commit `5a57cf8` on `a1dbdf1`, tag `v0.28.0`, Release run 46936856710 green (windows x86_64/aarch64/cuda, macOS aarch64 only, linux x86_64/aarch64 default and cuda, FreeBSD, MSI/setup, Arch packages).
+- **Contents:** SV3, replication of stored voices between your inference nodes over the `ymir.voices` sync type (clip once, chunked; re-sealed under each node's keychain key; deletes reach every node; model nodes, app-only devices and guests hold none; `[voices] sync = false`), `/ymir/voices/1` and `ymirctl voice --node NAME`; see [docs/design/stored-voices.md](docs/design/stored-voices.md). The crate adoption: `weirdnet-model` 0.5.7 (the catalog's vLLM transcribers `qwen3-asr-1.7b`, `whisper-large-v3-turbo`, gated `cohere-transcribe-03-2026`; sharded checkpoints, `engine_args`, `weights_bytes`) and `weirdnet-backends` =0.4.15 (`with_env`, the `verbose_json` retry).
+- **Upgrade note:** a cert-only inference node linked before 0.28.0 has no `ymir.voices` in its grant, so replication stays off there until it is linked again (`ymirctl pool link --cert-only` on that node, then `pool add CODE --service inference` on a device that holds the seed). Nothing was re-linked here.
+- **Race found by the cut's own checks:** the SV3 test `voices_pool` failed once with "a voice record is damaged": a delete zeroed the record in place and a reader without a lock saw the zeros. Fixed in `a1dbdf1` (the delete moves the record aside first) and, after the release commit, in `eb8b73b` (a reader that already had the file open gets "no such voice"; the record goes before the clip; `list` skips a voice deleted meanwhile; stress test `readers_never_see_a_voice_half_deleted`). **The tag `v0.28.0` (`5a57cf8`) has the `a1dbdf1` fix but not `eb8b73b`**, so the new stress test is flaky on the tag (it failed on macOS runners twice); a 0.28.1 would carry `eb8b73b`.
+- **Checks:** the cut ran fmt, clippy `-D warnings` and `cargo test --workspace --locked` (the fourth try failed once on `update_pool` timing under load, the fifth passed). CI on `a1dbdf1` green (46934472906). On `5a57cf8`: Pages green; CI and macOS failed on the new stress test (macOS) and one unrelated Windows `models` test ("Peer disconnected").
+- **Publishing:** 31 files from `pub.sh` (sums ok 30, leak scan 0 hits), plus 4 Arch `.sig`s and 6 signed update bundles (`com.weirdbrains.ymir-stable-28000`) from `sign-release.sh 0.28.0` (EXIT 0); `weirdnet_release.py assets 0.28.0` ok incl. both FreeBSD files. Arch recipes `d7262ba`; TAUR ymir-bin and ymir-cuda-bin 0.28.0-1 (dry run first). Homebrew not published.
+- **Not done:** the Weirdnet request to prune the op log (W4, in the stored-voices design); `--revision` pinning for vLLM catalog models.
+
+**Next:** 0.28.1 with `eb8b73b` when wanted; nodes updated to 0.28.0 as a separate step.
+
 ## 2026-12-02 06:00 EST: v0.27.0 released (stored cloned voices SV1/SV2, live-run fixes, 0.26.1 pooled fixes)
 
 **Release:** [v0.27.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.27.0). Release commit `db5d8f5` on `1a06a8a`, tag `v0.27.0`, Release run 46855578951 green (windows x86_64/aarch64/cuda, macOS aarch64 only, linux x86_64/aarch64 default and cuda, FreeBSD, MSI/setup, Arch packages).
