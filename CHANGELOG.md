@@ -6,6 +6,8 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-02
+
 ### Added
 
 - Pooled vLLM picks the model's reasoning and tool-call parsers: the head reads `architectures` in the model's
@@ -15,7 +17,6 @@ All notable changes to Ymir are listed here. The format follows
   flag in `args` still wins. The head logs `pooled vLLM parsers: ...`.
 - `ymirctl status`, `nodes` and `group status` show pooled members by device name (`m2`) instead of peer id
   (`PooledStatus::names` in the JSON; `head` and `members` are unchanged).
-
 - `[model] vllm_frontend` (`auto`, `python`, `rust`): a node with a non-wrapped vLLM transcriber starts vLLM with the
   Python frontend (`VLLM_USE_RUST_FRONTEND=0`, through `engines/vllm-python-frontend`), because vLLM 0.34's Rust frontend has
   no `/v1/audio/transcriptions`. On the Rust frontend ymird warns about a transcriber and about a model folder with no
@@ -59,6 +60,10 @@ All notable changes to Ymir are listed here. The format follows
 - `ymirctl group down MODEL` stops a pooled model that is still starting: the coordinator and the members cancel the
   start and stop what had started, and the start fails with "stopped while it started". Before, it said no group was
   up and the start went on.
+
+### Changed
+
+- Stored voices are checked against a real keychain (Secret Service) by the ignored test `real_keyring`, with a throwaway entry
 
 ## [0.26.0] - 2026-11-29
 
