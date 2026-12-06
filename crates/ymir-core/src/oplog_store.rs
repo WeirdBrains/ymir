@@ -16,7 +16,7 @@
 //! stubs in memory; [`SegmentStore::rewrite`] then rewrites (crash-safe) every segment holding
 //! one, so the old payload (a superseded 30 MiB voice clip, say) leaves the disk.
 //! When there are more than [`MERGE_AT`] segments, the small ones (under [`SMALL`]) are merged
-//! into one ([`SegmentStore::compact`]); big segments are left alone so a clip is not copied
+//! into one ([`SegmentStore::merge`]); big segments are left alone so a clip is not copied
 //! again and again. A key held by two segments (a merge interrupted after its new segment was
 //! written) loads once, a stub winning over a full entry.
 //!
@@ -36,7 +36,7 @@ use weirdnet_sync::{Compaction, LogEntry, NodeId, OpLog};
 
 /// More segments than this and the small ones are merged.
 pub const MERGE_AT: usize = 16;
-/// A segment under this size is merged ([`SegmentStore::compact`]); a bigger one stays.
+/// A segment under this size is merged ([`SegmentStore::merge`]); a bigger one stays.
 pub const SMALL: u64 = 4 * 1024 * 1024;
 const DIR: &str = "oplog";
 const LEGACY: &str = "log.json";
