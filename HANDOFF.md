@@ -2,6 +2,16 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-12-06 16:15 EST: v0.29.0 released (stored voices SV4 with Weirdnet W1/W2, the op log in CBOR segments with pruning); alien-blue updated
+
+**Release:** [v0.29.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.29.0). Release commit `f3bd406` on `2aea238`, tag `v0.29.0`, Release run 47693785326 green. CI 47693785097 (its Windows job hit the known `kvfit` `StorageFull` runner-disk flake once, green on rerun), macOS 47693784971 and Pages 47693785065 are green on the tag commit.
+- **Contents:** SV4 (`ymirctl speak --voice-id NAME [--node NODE]`, `/ymir/voices/1` `Op::Speak`), the Weirdnet W1/W2 adoption (infer/2 `Voice::Stored`, `/v1/audio/speech` `{"stored": ...}`; weirdnet-agent 0.5.14, openai 0.2.6, backends =0.4.16), and the op log cleanup (weirdnet-sync 0.8.7): append-only CBOR segments in `state/pool/oplog/`, stubs for superseded entries, and `applied/<peer>` records so a delete of a voice is dropped only once every holder applied it. See [docs/design/stored-voices.md](docs/design/stored-voices.md) and the CHANGELOG.
+- **Rollback note:** a node rolled back to 0.28.1 or older finds no `log.json`, starts with an empty op log and re-pulls it from the other devices.
+- **Publishing:** 31 files (sums ok 30, leak scan 0 hits), 4 Arch `.sig`s and 6 signed update bundles (`sign-release.sh 0.29.0`, EXIT 0); `weirdnet_release.py assets 0.29.0` ok incl. both FreeBSD files; 41 assets in all. Arch recipes `71fb6aa`; TAUR ymir-bin and ymir-cuda-bin 0.29.0-1 (dry run first). Homebrew not published.
+- **alien-blue only** (`ymirctl update now`, TAUR source): 0.28.1 to 0.29.0, committed after a healthy start. `log.json` (545112 B, 68 entries) was imported and removed on first start; `oplog/` is now 157 KB, and the first pruning pass stubbed 7 entries. Replication stays on (8 devices). starbase, m1 and m2 are still on 0.28.1; vkng1 untouched.
+- **Live check (alien-blue):** a throwaway voice was added (self consent), renamed, disabled (speech refused with `voice-consent-withdrawn`, by `ymirctl speak` and through the bridge), enabled and deleted; its `.clip` and `.meta` files are gone, and the 335 KB op log segment holding its clip shrank to 2 KB at the next prune. The bridge's 400s are as designed for an empty `stored`, an unknown voice, and `stored` with `design`. **Speech with a stored voice was not tried:** the only clone-capable model is `voxcpm2` on starbase and it is unloaded; speaking would have loaded it there, which was out of scope. Still to try once `voxcpm2` is loaded.
+- **Open risk:** a node on 0.28.1 or older in the pool never publishes `applied/<peer>`, so deletes of voices are kept (not dropped) while it is there.
+
 ## 2026-12-06 EST: Weirdnet W1/W2 adopted: `Voice::Stored` over infer/2 and the bridge
 
 The Weirdnet Lead published W1/W2 the same morning: weirdnet-agent 0.5.14 (`Voice::Stored { reference }`, `SpeakRequest::stored`, `check` refuses an empty reference), weirdnet-openai 0.2.6 (`/v1/audio/speech` `voice: {"stored": ...}`; stored with `design`/`ref_audio` is a 400) and weirdnet-backends 0.4.16 (an unresolved `Voice::Stored` is a 400, never the default voice).
