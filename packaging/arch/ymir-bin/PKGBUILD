@@ -2,8 +2,8 @@
 # Prebuilt binaries from the GitHub release. scripts/package.py --recipe (and the release workflow)
 # fill in pkgver and the sha256sums; scripts/weirdnet_release.py taur publishes this recipe to TAUR.
 pkgname=ymir-bin
-_ver=0.28.1
-pkgver=0.28.1
+_ver=0.29.0
+pkgver=0.29.0
 pkgrel=1
 pkgdesc="Private cloud of LLM models on your own machines (node daemon and CLI), llama.cpp included (prebuilt binary)"
 arch=('x86_64' 'aarch64')
@@ -17,8 +17,8 @@ conflicts=('ymir' 'ymir-git' 'ymir-cuda' 'ymir-cuda-bin')
 options=('!strip' '!debug')
 source_x86_64=("ymir-${_ver}-x86_64-unknown-linux-gnu.tar.gz::${url}/releases/download/v${_ver}/ymir-${_ver}-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("ymir-${_ver}-aarch64-unknown-linux-gnu.tar.gz::${url}/releases/download/v${_ver}/ymir-${_ver}-aarch64-unknown-linux-gnu.tar.gz")
-sha256sums_x86_64=('11273114ad6326597edd71cc1c81c060fc06fc3927474de919ed77d2bc6000c0')
-sha256sums_aarch64=('0a38868b4b27d5ab15061639c85f058076a0b563c1ec2c0ada766229c72a4392')
+sha256sums_x86_64=('3c71728757a2575fb512606b5a350881a68d3f507d7e0ea8f7460ce8a98249e6')
+sha256sums_aarch64=('8abe85f91317bf56bf6f9e6fc55d117f3182fef7dd30e839d4f4695733376a7c')
 
 package() {
   cd "ymir-${_ver}-${CARCH}-unknown-linux-gnu"
