@@ -499,6 +499,11 @@ pub struct SpeakJob {
     /// looks the voice up first ([`voice`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored: Option<String>,
+    /// With `stored`: the node that holds the voice and speaks with it (its device name or peer id), over
+    /// `/ymir/voices/1`. `None`: this node when it holds voices, else the first of the owner's nodes that can. Since
+    /// 0.29.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 impl SpeakJob {
@@ -513,7 +518,7 @@ impl SpeakJob {
             }
         }
         request.cert = None;
-        (Self { request, clips: clips.iter().map(|c| c.len() as u64).collect(), stored: None }, clips)
+        (Self { request, clips: clips.iter().map(|c| c.len() as u64).collect(), stored: None, node: None }, clips)
     }
 
     /// The request with `clips` put back, checked against [`Self::clips`].
@@ -571,6 +576,9 @@ pub struct SpeechReply {
     /// Request fields the model received but does not use (`Meta::ignored`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// The stored voice it was spoken with. Since 0.29.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<crate::voices::speak::UsedVoice>,
 }
 
 /// The speaker a request would be routed to, and its profile from catalog/1 (absent when no node
@@ -752,27 +760,50 @@ impl ControlHandler {
     /// [`ControlRequest::Speak`], with its clips read: the whole speech, through the pool. The
     /// audio comes back beside the answer (to write after its line).
     pub async fn speak(&self, job: SpeakJob, clips: Vec<Vec<u8>>) -> (ControlResponse, Vec<u8>) {
-        let Some(pool) = &self.pool else {
-            return (ControlResponse::err("speech needs the app role (it asks the pool like the bridge does)"), Vec::new());
+        use crate::voices::speak::{self as stored_speak, Asker, StoredVoice};
+        let stored = job.stored.clone().map(StoredVoice::new);
+        let place = match &stored {
+            Some(_) => match self.stored_place(job.node.as_deref()) {
+                Ok(p) => p,
+                Err(e) => return (ControlResponse::err(e), Vec::new()),
+            },
+            None => StoredPlace::Here,
         };
-        let stored = job.stored.clone();
-        let mut request = match job.join(clips) {
+        let request = match job.join(clips) {
             Ok(r) => r,
             Err(e) => return (ControlResponse::err(e.to_string()), Vec::new()),
         };
-        let mut used = None;
-        if let Some(reference) = stored {
-            match self.stored_voice(pool, &mut request, &reference).await {
-                Ok(id) => used = Some(id),
-                Err(e) => return (ControlResponse::err(e.to_string()), Vec::new()),
-            }
-        }
-        let chars = u64::from(request.needs().input_chars);
-        match pool.speak(request, &weirdnet_agent::CancelToken::new()).await {
-            Ok(s) => {
-                if let Some(id) = used {
-                    crate::voices::ctl::used(&self.voices, id, s.model.clone(), s.node.clone(), chars).await;
+        // A stored voice another node holds: that node speaks with it and sends the speech back.
+        if let (Some(stored), StoredPlace::Remote(net, nodes)) = (&stored, &place) {
+            let mut last = String::new();
+            for (peer, label) in nodes {
+                match net.speak(peer, label, request.clone(), stored.clone()).await {
+                    Ok((mut reply, audio)) => {
+                        reply.served_by = reply.served_by.as_deref().and_then(|n| self.serving_node(n));
+                        reply.node = label.clone();
+                        let mut resp = ControlResponse::ok("spoken");
+                        resp.speech = Some(reply);
+                        return (resp, audio);
+                    }
+                    Err(e) => {
+                        last = e.to_string();
+                        if !stored_speak::try_next(&last) {
+                            break;
+                        }
+                    }
                 }
+            }
+            return (ControlResponse::err(last), Vec::new());
+        }
+        let Some(pool) = &self.pool else {
+            return (ControlResponse::err("speech needs the app role (it asks the pool like the bridge does)"), Vec::new());
+        };
+        let spoken = match &stored {
+            Some(stored) => stored_speak::speak(pool, &self.voices, Asker::Owner, stored, request).await.map(|(s, used)| (s, Some(used))),
+            None => pool.speak(request, &weirdnet_agent::CancelToken::new()).await.map(|s| (s, None)).map_err(|e| e.to_string()),
+        };
+        match spoken {
+            Ok((s, voice)) => {
                 let mut resp = ControlResponse::ok("spoken");
                 resp.speech = Some(SpeechReply {
                     bytes: s.audio.len() as u64,
@@ -784,44 +815,41 @@ impl ControlHandler {
                     served_by: s.meta.served_by.as_deref().and_then(|n| self.serving_node(n)),
                     usage: s.usage,
                     ignored: s.meta.ignored.clone(),
+                    voice,
                 });
                 (resp, s.audio)
             }
-            Err(e) => (ControlResponse::err(e.to_string()), Vec::new()),
+            Err(e) => (ControlResponse::err(e), Vec::new()),
         }
     }
 
-    /// Puts the stored voice `reference` into `request` as an inline clone (consent from the record, which must be
-    /// confirmed and not withdrawn), after checking a named model can use it. Returns the voice's id.
-    async fn stored_voice(
-        &self,
-        pool: &weirdnet_agent::pool::Pool,
-        request: &mut weirdnet_agent::remote::infer::v2::SpeakRequest,
-        reference: &str,
-    ) -> Result<String, crate::voices::VoiceError> {
-        use crate::voices::{VoiceError, ctl};
-        if request.voice.is_some() {
-            return Err(VoiceError::new(
-                "voice-conflict",
-                "a request names a stored voice or sets a voice of its own (a preset, design or clip), not both",
-            ));
-        }
-        let held = &self.voices;
-        // Withdrawn consent and a missing voice are refused here, before anything reaches the pool.
-        let loaded = ctl::resolve(held, reference).await?;
-        if let Some(model) = request.model.clone()
-            && let Ok(catalog) = pool.catalog().await
-            && let Some(m) = catalog.find(&model).filter(|m| !crate::coordinator::speaker_unknown(m))
-        {
-            let profile = m.speech.clone().unwrap_or_default();
-            let view = match ctl::serve(held, crate::voices::ctl::VoiceCall::Get { voice: loaded.id.clone() }).await?.voice {
-                Some(v) => v,
-                None => return Err(VoiceError::new(crate::voices::code::NOT_FOUND, "no such voice")),
-            };
-            ctl::check_model(&model, &profile, &view)?;
-        }
-        request.voice = Some(ctl::as_clone(&loaded));
-        Ok(loaded.id.clone())
+    /// The stored voice `reference` as [`StoredPlace`] holds it (never its clip or transcript off this node).
+    async fn stored_view(&self, place: &StoredPlace, reference: &str) -> Result<crate::voices::VoiceView, String> {
+        use crate::voices::ctl::VoiceCall;
+        let call = || VoiceCall::Get { voice: reference.to_string() };
+        let reply = match place {
+            StoredPlace::Here => crate::voices::ctl::serve(&self.voices, call()).await.map_err(|e| e.to_string())?,
+            StoredPlace::Remote(net, nodes) => {
+                let mut last = String::new();
+                let mut got = None;
+                for (peer, label) in nodes {
+                    match net.call(peer, label, crate::voices_net::Op::Call(call())).await {
+                        Ok(r) => {
+                            got = Some(r);
+                            break;
+                        }
+                        Err(e) => {
+                            last = e.to_string();
+                            if !crate::voices::speak::try_next(&last) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                got.ok_or(last)?
+            }
+        };
+        reply.voice.ok_or_else(|| format!("{}: no such voice", crate::voices::code::NOT_FOUND))
     }
 
     /// [`ControlRequest::SpeakTarget`]: routed as the speech request would be, from catalog/1.
@@ -840,10 +868,13 @@ impl ControlHandler {
         needs.reference_bytes = job.clips.iter().max().copied();
         if let Some(reference) = &job.stored {
             // A stored voice routes as the clone it becomes: its length, size and whether it has a transcript.
-            use crate::voices::{State, ctl};
-            match ctl::serve(&self.voices, ctl::VoiceCall::Get { voice: reference.clone() }).await {
-                Ok(r) => {
-                    let Some(v) = r.voice else { return ControlResponse::err("voice-not-found: no such voice") };
+            use crate::voices::State;
+            let place = match self.stored_place(job.node.as_deref()) {
+                Ok(p) => p,
+                Err(e) => return ControlResponse::err(e),
+            };
+            match self.stored_view(&place, reference).await {
+                Ok(v) => {
                     if v.state == State::Disabled {
                         return ControlResponse::err(format!("{}: the voice `{}` is disabled", crate::voices::code::CONSENT_WITHDRAWN, v.name));
                     }
@@ -858,7 +889,7 @@ impl ControlHandler {
                     needs.reference_ms = Some(v.audio.duration_ms);
                     needs.reference_bytes = Some(v.audio.bytes);
                 }
-                Err(e) => return ControlResponse::err(e.to_string()),
+                Err(e) => return ControlResponse::err(e),
             }
         }
         needs.input_chars = 0;
@@ -898,6 +929,13 @@ impl ControlHandler {
             Err(e) => ControlResponse::err(e.to_string()),
         }
     }
+}
+
+/// Where a stored voice is spoken with ([`ControlHandler::stored_place`]).
+enum StoredPlace {
+    Here,
+    /// Other nodes of the owner's, `(peer id, label)`, tried in order.
+    Remote(Arc<crate::voices_net::VoiceNet>, Vec<(String, String)>),
 }
 
 /// What the control socket can reach.
@@ -955,27 +993,17 @@ impl ControlHandler {
         use crate::voices_net::Op;
         let remote = match node.map(str::trim).filter(|n| !n.is_empty()) {
             None => None,
-            Some(given) => {
-                let Some(net) = &self.voice_net else {
-                    return ControlResponse::err("this node is not on Weirdnet, so it cannot reach another node's stored voices");
-                };
-                let devices = net.devices();
-                let me = net.me();
-                match match_node(given, &devices) {
-                    Ok(peer) if peer == me => None,
-                    Ok(peer) => {
-                        let label = devices.iter().find(|(p, _)| *p == peer).map(|(_, l)| l.clone()).unwrap_or_else(|| peer.clone());
-                        Some((net.clone(), peer, label))
-                    }
-                    Err(e) => return ControlResponse::err(e.replace("model node", "node")),
-                }
-            }
+            Some(given) => match self.voice_node(given) {
+                Ok(r) => r,
+                Err(e) => return ControlResponse::err(e),
+            },
         };
         let r = match remote {
             Some((net, peer, label)) => net.call(&peer, &label, op).await.map_err(|e| e.to_string()),
             None => match op {
                 Op::Call(call) => crate::voices::ctl::serve(&self.voices, call).await,
                 Op::Add { job, audio } => crate::voices::ctl::add(&self.voices, job, audio).await,
+                Op::Speak { .. } => Err(crate::voices::VoiceError::new(crate::voices::code::CONFLICT, "speech goes through `speak`")),
             }
             .map_err(|e| e.to_string()),
         };
@@ -986,6 +1014,46 @@ impl ControlHandler {
                 resp
             }
             Err(e) => ControlResponse::err(e),
+        }
+    }
+
+    /// The node `given` names for the stored voices (its device name or peer id): `None` for this one, else the way
+    /// to it and its `(peer id, label)`.
+    #[allow(clippy::type_complexity)]
+    fn voice_node(&self, given: &str) -> Result<Option<(Arc<crate::voices_net::VoiceNet>, String, String)>, String> {
+        let Some(net) = &self.voice_net else {
+            return Err("this node is not on Weirdnet, so it cannot reach another node's stored voices".into());
+        };
+        let devices = net.devices();
+        let me = net.me();
+        match match_node(given, &devices) {
+            Ok(peer) if peer == me => Ok(None),
+            Ok(peer) => {
+                let label = devices.iter().find(|(p, _)| *p == peer).map(|(_, l)| l.clone()).unwrap_or_else(|| peer.clone());
+                Ok(Some((net.clone(), peer, label)))
+            }
+            Err(e) => Err(e.replace("model node", "node")),
+        }
+    }
+
+    /// Where a stored voice is spoken with: `node` when named; else this node when it holds voices; else the
+    /// owner's other nodes that hold them, to try in order; else this node (whose store then says why it has none).
+    fn stored_place(&self, node: Option<&str>) -> Result<StoredPlace, String> {
+        if let Some(given) = node.map(str::trim).filter(|n| !n.is_empty()) {
+            return Ok(match self.voice_node(given)? {
+                None => StoredPlace::Here,
+                Some((net, peer, label)) => StoredPlace::Remote(net, vec![(peer, label)]),
+            });
+        }
+        if self.voices.is_ok() {
+            return Ok(StoredPlace::Here);
+        }
+        match &self.voice_net {
+            Some(net) => {
+                let holders = net.holders();
+                Ok(if holders.is_empty() { StoredPlace::Here } else { StoredPlace::Remote(net.clone(), holders) })
+            }
+            None => Ok(StoredPlace::Here),
         }
     }
 
@@ -1984,8 +2052,19 @@ pub async fn speak_with(
     request: weirdnet_agent::remote::infer::v2::SpeakRequest,
     stored: Option<&str>,
 ) -> Result<(SpeechReply, Vec<u8>)> {
+    speak_on(socket, request, stored, None).await
+}
+
+/// [`speak_with`], the stored voice spoken with on `node` (see [`SpeakJob::node`]).
+pub async fn speak_on(
+    socket: &Path,
+    request: weirdnet_agent::remote::infer::v2::SpeakRequest,
+    stored: Option<&str>,
+    node: Option<&str>,
+) -> Result<(SpeechReply, Vec<u8>)> {
     let (mut job, clips) = SpeakJob::split(request);
     job.stored = stored.map(str::to_string);
+    job.node = node.map(str::to_string);
     job.check_clips().map_err(|e| anyhow::anyhow!(e))?;
     let stream = connect(socket).await?;
     let (r, mut w) = tokio::io::split(stream);
@@ -2060,8 +2139,19 @@ pub async fn speak_target(socket: &Path, speech: &weirdnet_agent::remote::infer:
 
 /// [`speak_target`] for a stored voice (routed as the clone it becomes).
 pub async fn speak_target_with(socket: &Path, speech: &weirdnet_agent::remote::infer::v2::SpeakRequest, stored: Option<&str>) -> Result<Speaker> {
+    speak_target_on(socket, speech, stored, None).await
+}
+
+/// [`speak_target_with`], the stored voice looked up on `node` (see [`SpeakJob::node`]).
+pub async fn speak_target_on(
+    socket: &Path,
+    speech: &weirdnet_agent::remote::infer::v2::SpeakRequest,
+    stored: Option<&str>,
+    node: Option<&str>,
+) -> Result<Speaker> {
     let (mut job, _) = SpeakJob::split(speech.clone());
     job.stored = stored.map(str::to_string);
+    job.node = node.map(str::to_string);
     let r = request(socket, &ControlRequest::SpeakTarget(job)).await?;
     if !r.ok {
         bail!("{}", r.message.unwrap_or_default());

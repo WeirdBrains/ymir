@@ -758,7 +758,7 @@ impl Membership {
 
     /// Whether the stored voices pass with `peer`: both ends hold them (a full device, or a service device whose
     /// grant lists them). A model node, or a cert-only inference node linked before the type existed, does not.
-    fn syncs_voices_with(&self, peer: &str) -> bool {
+    pub(crate) fn syncs_voices_with(&self, peer: &str) -> bool {
         let st = self.lock();
         let holds = |p: &str| match st.roster.grant_of(p) {
             Some(g) if g.class == DeviceClass::Service => g.types.iter().any(|t| t == VOICES_TYPE),

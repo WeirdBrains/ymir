@@ -788,3 +788,121 @@ mod replication {
         assert_eq!(hb.load(Ordering::SeqCst), 0);
     }
 }
+
+mod speak_by_reference {
+    //! SV4: a stored voice named in a speech request becomes the inline clone, in memory, after the checks.
+    use weirdnet_agent::remote::infer::v2::{SpeakRequest, Voice};
+    use weirdnet_agent::speech::{CloneMode, SpeechProfile};
+
+    use super::*;
+    use crate::voices::speak::{Asker, StoredVoice, apply, try_next};
+
+    fn held(fx: &Fx) -> ctl::Held {
+        Ok(Arc::new(fx.store()))
+    }
+
+    #[tokio::test]
+    async fn the_owner_gets_the_stored_clip_transcript_and_consent_by_name_or_id() {
+        let fx = Fx::new();
+        let h = held(&fx);
+        let v = h.as_ref().unwrap().add(new_voice("Narrator")).unwrap();
+        for reference in ["narrator", v.id.as_str()] {
+            let mut req = SpeakRequest::text("hello");
+            let used = apply(&h, Asker::Owner, &StoredVoice::new(reference), &mut req, None).await.unwrap();
+            assert_eq!((used.id.as_str(), used.name.as_str()), (v.id.as_str(), "Narrator"));
+            match req.voice {
+                Some(Voice::Clone { audio, format, text, consent }) => {
+                    assert_eq!(audio, wav(1500));
+                    assert_eq!(format, "wav");
+                    assert_eq!(text.as_deref(), Some("zebra quartz marmalade"));
+                    assert!(consent, "the record's consent stands for the per-request flag");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_is_refused_before_the_store_is_read() {
+        // Even a node with no store at all answers `guest-voice` first: nothing about the store reaches a guest.
+        let none: ctl::Held = Err("no store here".into());
+        let mut req = SpeakRequest::text("hi");
+        let e = apply(&none, Asker::Guest, &StoredVoice::new("Narrator"), &mut req, None).await.unwrap_err();
+        assert_eq!(e.code, code::GUEST_VOICE);
+        assert!(req.voice.is_none());
+        let fx = Fx::new();
+        let h = held(&fx);
+        h.as_ref().unwrap().add(new_voice("Narrator")).unwrap();
+        let e = apply(&h, Asker::Guest, &StoredVoice::new("Narrator"), &mut req, None).await.unwrap_err();
+        assert_eq!(e.code, code::GUEST_VOICE);
+        assert!(req.voice.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_disabled_unavailable_and_conflicting_voices_say_why() {
+        let fx = Fx::new();
+        let h = held(&fx);
+        let v = h.as_ref().unwrap().add(new_voice("Narrator")).unwrap();
+        let stored = StoredVoice::new("Narrator");
+        let mut req = SpeakRequest::text("hi");
+        assert_eq!(apply(&h, Asker::Owner, &StoredVoice::new("nobody"), &mut req, None).await.unwrap_err().code, code::NOT_FOUND);
+        assert_eq!(apply(&h, Asker::Owner, &StoredVoice::new("  "), &mut req, None).await.unwrap_err().code, code::NOT_FOUND);
+        h.as_ref().unwrap().disable(&v.id).unwrap();
+        let e = apply(&h, Asker::Owner, &stored, &mut req, None).await.unwrap_err();
+        assert_eq!(e.code, code::CONSENT_WITHDRAWN);
+        assert!(e.message.contains("ymirctl voice enable"), "{e}");
+        assert!(req.voice.is_none());
+        let none: ctl::Held = Err("this node holds no stored voices ([voices] store = \"off\")".into());
+        let e = apply(&none, Asker::Owner, &stored, &mut req, None).await.unwrap_err();
+        assert_eq!(e.code, code::STORE_UNAVAILABLE);
+        assert!(e.message.contains("store = \"off\""), "{e}");
+        let mut own = SpeakRequest::text("hi").with_voice(Voice::preset("vivian"));
+        assert_eq!(apply(&h, Asker::Owner, &stored, &mut own, None).await.unwrap_err().code, code::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_named_model_that_cannot_use_the_voice_is_refused_and_the_voice_kept() {
+        let fx = Fx::new();
+        let h = held(&fx);
+        let mut nv = new_voice("Quiet");
+        nv.ref_text = None;
+        h.as_ref().unwrap().add(nv).unwrap();
+        let stored = StoredVoice::new("quiet");
+        let mut req = SpeakRequest::text("hi");
+        let kokoro = SpeechProfile::new();
+        let e = apply(&h, Asker::Owner, &stored, &mut req, Some(("kokoro-82m", &kokoro))).await.unwrap_err();
+        assert_eq!(e.code, code::MODEL_CANNOT_CLONE);
+        let drama = SpeechProfile::new().with_clone(CloneMode::AudioTextRequired);
+        assert_eq!(apply(&h, Asker::Owner, &stored, &mut req, Some(("drama", &drama))).await.unwrap_err().code, code::NEEDS_TEXT);
+        let short = SpeechProfile::new().with_clone(CloneMode::Audio).with_max_reference_seconds(1);
+        assert_eq!(apply(&h, Asker::Owner, &stored, &mut req, Some(("short", &short))).await.unwrap_err().code, code::CLIP_TOO_LONG_FOR_MODEL);
+        assert!(req.voice.is_none());
+        assert!(h.as_ref().unwrap().get("quiet").is_ok(), "the voice is kept");
+        let voxcpm = SpeechProfile::new().with_clone(CloneMode::Audio);
+        apply(&h, Asker::Owner, &stored, &mut req, Some(("voxcpm2", &voxcpm))).await.unwrap();
+        assert!(matches!(req.voice, Some(Voice::Clone { .. })));
+    }
+
+    #[tokio::test]
+    async fn resolving_writes_no_plaintext_to_the_store() {
+        let fx = Fx::new();
+        let h = held(&fx);
+        h.as_ref().unwrap().add(new_voice("Narrator")).unwrap();
+        let mut req = SpeakRequest::text("hi");
+        apply(&h, Asker::Owner, &StoredVoice::new("Narrator"), &mut req, None).await.unwrap();
+        for f in fx.files() {
+            let b = std::fs::read(&f).unwrap();
+            assert!(!contains(&b, b"RIFF") && !contains(&b, b"zebra quartz"), "{} holds plaintext", f.display());
+        }
+    }
+
+    #[test]
+    fn a_node_that_cannot_help_is_passed_over_and_a_final_answer_is_not() {
+        for next in ["voice-store-unavailable: no store", "voice-not-synced: on its way", "inf2 runs a ymird older than 0.29.0", "inf2: timed out"] {
+            assert!(try_next(next), "{next}");
+        }
+        for done in ["voice-not-found: no such voice", "voice-consent-withdrawn: disabled", "model-cannot-clone: x", "refused: only the owner's"] {
+            assert!(!try_next(done), "{done}");
+        }
+    }
+}

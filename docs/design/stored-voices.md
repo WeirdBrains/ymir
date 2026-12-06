@@ -1,6 +1,6 @@
 # Stored cloned voices
 
-Status: **decided, SV1 and SV2 built (2026-12-01), SV3 (replication, `/ymir/voices/1`, `--node`) built (2026-12-02); speak by reference on the wire (SV4) and Bragi not built.** Asked for by
+Status: **decided, SV1 and SV2 built (2026-12-01), SV3 (replication, `/ymir/voices/1`, `--node`) built (2026-12-02); SV4's Ymir side (a device without voices speaks with one over `/ymir/voices/1`) built (2026-12-06), its infer/2 and bridge parts wait on W1 and W2; SV5 (Bragi's clone-voice screen) built against `/ymir/voices/1` (2026-12-06).** Asked for by
 Michael through llm fu: "store cloned voices in Ymir so a reference clip isn't sent on every call." Michael approved the design
 on 2026-12-01 with the decisions in [Decisions](#decisions-approved-2026-12-01). Read [audio.md](audio.md) first (speech out,
 the speech profile, the cloning rules this document changes) and [pool-sharing.md](pool-sharing.md) (guests).
@@ -327,9 +327,19 @@ translate it but must send back its `version`.
 - **infer/2 (needs W1):** `Voice::Stored { reference: String }` (id or name), resolved by the inference node in
   `open_speak` after admission into a `Voice::Clone` for the model node, with the stored `ref_text` as `text` and
   `consent: true` from the record. `Done`'s meta gains `voice: {"id": ..., "name": ...}`.
-- **ymirctl / MCP (no Weirdnet change needed):** `ymirctl speak "..." --voice-id NAME|ID`; MCP `ymir_speak` takes
-  `stored_voice`. ymird on a node that holds the store builds the inline clone itself (`SpeakJob` gains a `stored` field of
-  Ymir's own), so this works before W1.
+- **ymirctl / MCP (no Weirdnet change needed):** `ymirctl speak "..." --voice-id NAME|ID` (also `ymirctl say
+  --voice-stored NAME`); MCP `ymir_speak` takes `stored_voice`. ymird on a node that holds the store builds the inline clone
+  itself (`SpeakJob` gains a `stored` field of Ymir's own), so this works before W1.
+- **A device that holds no voices (SV4, built 2026-12-06, no Weirdnet change):** `ymirctl speak --voice-id NAME [--node
+  NODE]` on an app-only device, and Bragi, send `/ymir/voices/1` `Op::Speak { request, stored }` (Ymir 0.29.0) to an
+  inference node that holds the voice (`--node`, else the owner's devices the voices sync with, in turn: one that holds no
+  store, has not received the voice, is older or unreachable is passed over; an unknown, disabled or unfitting voice is a
+  final answer). The node resolves the voice from its own store into the inline clone in memory, speaks through its own
+  inference role (its pool in process) and sends back the speech only (`Reply::Spoken`, with `voice: {id, name}`). The
+  roster check admits the owner's devices only, so a guest never gets this far. All three ways in (control socket, this,
+  and later infer/2) go through one function, `ymir_core::voices::speak::speak`, over Ymir's own `StoredVoice {
+  reference }`, which W1's `Voice::Stored` and W2's `{"stored"}` map onto. Errors add `guest-voice` (an `Asker::Guest`, for
+  the W1 path) and `voice-conflict` (a stored voice and a voice of its own in one request).
 - **Errors on speak:** `404 voice-not-found`; `403 voice-consent-withdrawn`; `403 guest-voice`; `400 model-cannot-clone`
   (a named model whose profile has no clone; the message names the model); `400 voice-needs-text` (the model requires a
   transcript, `CloneMode::AudioTextRequired` as Drama 3, and the voice has none); `400 voice-clip-too-long-for-model` (the
@@ -385,7 +395,8 @@ mono; it needs `ffmpeg` on the machine running ymirctl); the node refuses clips 
 the voice up, so an older `ymird` (which would ignore the unknown field and speak in the model's default voice) is refused with
 "update it", and a disabled voice is refused with its reason; the speech then names the voice by id. Naming a model that cannot
 use the voice fails with `model-cannot-clone`, `voice-needs-text` or `voice-clip-too-long-for-model` (the voice is kept).
-`--node PEER` (running any of these against a named inference node) comes with SV3.
+`--node PEER` (running any of these against a named inference node) came with SV3; `speak --node` (with `--voice-id`) with
+SV4, and without it a device that holds no voices finds a node that does.
 
 MCP (built in SV2, `ymir_` prefix like every Ymir tool): `ymir_voices_stored` (read-only; never a transcript), `ymir_voice_add`,
 `ymir_voice_edit` and `ymir_voice_rm` (mutating: hidden under `--read-only`, each behind `confirm: true`; `ymir_voice_add` also
@@ -517,11 +528,24 @@ Each is built and tested on mocks and in-process transports only. Nothing runs a
    app node adds to `inf1` and `inf2` with `--node`, and the model node and app node hold no record of the type. A guest or
    stranger is refused by the same `roster_auth` the other roster-only protocols use (covered with the in-memory dialer's
    refusing authorizer here, and by `guests.rs` for `RosterAuth`).
-4. **SV4: speak by reference on the wire.** Not built. Needs W1 (and W2 for the bridge): `Voice::Stored` resolved in
-   `open_speak`, `guest-voice`, `Done` meta, routing from clip needs. *Done when:* an app-only client speaks with a stored
-   voice through an inference node and a mock model node, a guest is refused, and the model node never sees `Voice::Stored`.
-5. **SV5: Bragi.** Not built. The clone-voice screen, `GET /v1/voices` additions, the `/v1/voices/stored` HTTP in `bragi
-   serve`, `voices` MCP tools in bragi-mcp. Bragi's own tests; a Bragi owner writes it against this document.
+4. **SV4: speak by reference on the wire.** Ymir side built 2026-12-06 (above, "A device that holds no voices"):
+   `voices::speak` (`StoredVoice`, `Asker`, `apply`, `speak`), `/ymir/voices/1` `Op::Speak`/`Reply::Spoken`,
+   `SpeakJob.node`, `SpeechReply.voice`, `ymirctl speak --node`/`say`/`--voice-stored`. Tests: `voices::tests::
+   speak_by_reference` (owner by name and id, guest refused before the store is read, unknown/disabled/no store/conflict,
+   a named model that cannot use it, no plaintext written), `voices_speak_wire.rs` (over the in-memory dialer: the speech
+   only comes back, the mock speaker gets the stored clip and transcript as an inline clone, refusals, a refused caller, a
+   node that does not speak, an older node), and `voices_pool.rs` (separate ymirds over Weirdnet on 127.0.0.1: the app node,
+   which holds no voices, speaks with one through `inf1`/`inf2` and the model node's mock vLLM-Omni cloner, by name and with
+   `say --voice-stored --node inf2`; the cloner gets the stored clip's hash; not-found and disabled come back in the store's
+   words). **Waits on W1/W2:** infer/2 `Voice::Stored` resolved in `InferenceHost::open_speak` (guest check through
+   `Asker::Guest`, then `voices::speak::apply`), `Done`'s meta `voice`, routing from the stored clip's needs on the
+   inference node, and the bridge's `"voice": {"stored": ...}`. Until then the infer/2 path (the bridge, a pool client
+   such as Bragi's chat) cannot name a stored voice; `ymirctl` and Bragi's clone-voice screen can.
+5. **SV5: Bragi.** The clone-voice screen is built (2026-12-06, in `WeirdBrains/bragi`): `bragi_core::stored_voices`
+   (a temporary client for `/ymir/voices/1`, like Bragi's other Ymir protocol clients) for list, add (record or pick a WAV,
+   transcript, name, the node's consent statement, own voice only), rename, edit, disable/enable, delete with confirmation
+   and preview (`Op::Speak`); the demo node serves a stand-in. Not built yet: the `GET /v1/voices` additions and
+   `/v1/voices/stored` HTTP in `bragi serve`, and `voices` MCP tools in bragi-mcp.
 6. **SV6: hardening and docs.** Partly: the log-capture test (every SV1/SV2 path) and key-loss behavior are in. Left: a
    backup/restore note (the store is not usable from a backup without the keychain key), the operator page, the compatibility
    rows, the DESIGN.md/audio.md pointers (done with SV2), and a real-model run (VoxCPM2 and Qwen3-TTS Base cloning from a
@@ -550,7 +574,7 @@ Each is built and tested on mocks and in-process transports only. Nothing runs a
   transcript required and absent → `voice-needs-text`, clip longer than the profile's reference limit →
   `voice-clip-too-long-for-model`; the mock engine records hashes of the reference and transcript it got and they match the
   stored ones; `store = "off"` leaves inline cloning unchanged and makes no key and no folder; the caps in `node.toml` apply.
-- **Pool (SV3, SV4), not built:** `pool_sharing.rs`: a guest dialing `/ymir/voices/1` is refused and a guest speaking with
+- **Pool (SV3, SV4): SV3's and SV4's Ymir side built (above); still to build with W1:** `pool_sharing.rs`: a guest dialing `/ymir/voices/1` is refused and a guest speaking with
   `{"stored"}` gets `guest-voice`, also with a `clone = true` grant; the owner's devices succeed. Two inference nodes plus an
   app node: create on one, list on the other within a sync pass, delete on one refuses on the other after the pass, a node with
   `store = "off"` is skipped, a node that has not synced answers `voice-not-synced` and the client's second attempt succeeds,

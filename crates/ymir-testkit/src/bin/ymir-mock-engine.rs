@@ -125,6 +125,8 @@ async fn main() {
         .route("/v1/audio/speech", post(speech))
         .route("/tts", post(speech))
         .route("/v1/audio/voices", get(voices))
+        // Real engines take a long reference clip inline (base64 in the JSON body); axum's 2 MB default would not.
+        .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(st);
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.expect("bind");
     // With `--port 0` the OS picks the port; tests read it from this line.

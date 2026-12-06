@@ -2,6 +2,15 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-12-06 EST: stored voices SV4, the Ymir side (a device without voices speaks with one)
+
+Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2) were asked of the Weirdnet Lead the same day; nothing in a `weirdnet-*` crate changed here.
+
+- **What:** `ymir_core::voices::speak` (`StoredVoice { reference }`, the small type W1/W2 map onto; `Asker::{Owner, Guest}`; `apply` resolves the voice in memory into the inline clone for the request; `speak`; `try_next`). `/ymir/voices/1` gains `Op::Speak { request, stored }` answered by `Reply::Spoken` (speech only, `voice: {id, name}`), served by an inference node through its own pool. `ymirctl speak --voice-id NAME` on a device without a store finds a node that holds the voice (or `--node NODE`); `ymirctl say` and `--voice-stored` are aliases. New codes `guest-voice` and `voice-conflict`; `SpeechReply.voice`. The mock engine takes request bodies up to 64 MB (a 20 s 48 kHz stereo clip inline was a 413 at axum's 2 MB default; real engines have no such limit).
+- **Tests:** `voices::tests::speak_by_reference` (6), `voices_speak_wire.rs` (4, in-memory dialer), and `voices_pool.rs` now ends with the app node speaking with a stored voice through `inf1`/`inf2` and the model node's mock cloner, by name and with `say --voice-stored --node`, plus not-found and disabled refusals. Its shred check waits (the record goes before the clip since 0.28.1). Also run: `voices_cli`, `speak_cli`, `voices_e2e`, `speak_e2e`, `speak_pool`, the ymirctl `speak` unit tests, clippy `-D warnings` on the workspace.
+- **Waits on W1/W2:** infer/2 `Voice::Stored` resolved in `InferenceHost::open_speak` (guest refusal via `Asker::Guest`), `Done` meta `voice`, routing from the stored clip's needs, and the bridge's `"voice": {"stored": ...}` / `/v1/audio/voices` listing. See [docs/design/stored-voices.md](docs/design/stored-voices.md) SV4.
+- **Not done:** no release, no node updated.
+
 ## 2026-12-02 17:40 EST: v0.28.1 released (the reader/delete race fix for stored voices, two flaky tests made steadier)
 
 **Release:** [v0.28.1](https://github.com/WeirdBrains/ymir/releases/tag/v0.28.1). Release commit `b7aa052` on `d942f04`, tag `v0.28.1`, Release run 46974260171 green. CI, macOS and Pages are green on the tag commit.

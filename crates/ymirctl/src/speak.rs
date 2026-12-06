@@ -57,8 +57,12 @@ pub struct SpeakArgs {
     #[arg(long, conflicts_with = "clone_audio")]
     pub design: Option<String>,
     /// Speak with a stored voice (`ymirctl voice list`) by id or name, when the model clones.
-    #[arg(long, alias = "stored", conflicts_with_all = ["design", "clone_audio", "voice"])]
+    #[arg(long, alias = "stored", visible_alias = "voice-stored", conflicts_with_all = ["design", "clone_audio", "voice"])]
     pub voice_id: Option<String>,
+    /// With --voice-id: the node that holds the voice and speaks with it (a device name from `ymirctl nodes`, or a
+    /// peer id). Default: this node when it holds voices, else one of your nodes that does.
+    #[arg(long, requires = "voice_id")]
+    pub node: Option<String>,
     /// Clone the voice in this reference clip (WAV, MP3, FLAC, OGG; at most 30 MB), when the model clones.
     #[arg(long, alias = "ref-audio")]
     pub clone_audio: Option<PathBuf>,
@@ -145,6 +149,8 @@ pub struct Options {
     pub voice: Option<Voice>,
     /// A stored voice (id or name) instead of `voice`; ymird loads the clip from its store.
     pub stored: Option<String>,
+    /// With `stored`: the node that holds it and speaks with it (`None`: this node, or one of the owner's that can).
+    pub node: Option<String>,
     pub voices: Vec<(u8, Voice)>,
     pub instructions: Option<String>,
     pub language: Option<String>,
@@ -383,25 +389,34 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
     let whole = opts.whole()?;
     // A stored voice is looked up first: this tells a ymird that has none (older, or a node with no store) from
     // one that does, and a disabled voice is refused here with the reason. Later requests use its id.
+    // On a device that holds no voices (`voice-store-unavailable` here, no --node), the lookup is left to ymird,
+    // which finds one of the owner's nodes that holds them (since 0.29.0).
+    let node = opts.node.as_deref();
     let stored = match &opts.stored {
         Some(reference) => {
-            use ymir_core::voices::{State, ctl::VoiceCall};
-            let v = control::voice(socket, VoiceCall::Get { voice: reference.clone() }, None).await?.voice.context("ymird sent no voice")?;
-            if v.state == State::Disabled {
-                bail!(
-                    "{}: the voice `{}` is disabled; confirm it is your own voice again with `ymirctl voice enable`",
-                    ymir_core::voices::code::CONSENT_WITHDRAWN,
-                    v.name
-                );
+            use ymir_core::voices::{State, code, ctl::VoiceCall};
+            match control::voice(socket, VoiceCall::Get { voice: reference.clone() }, node).await {
+                Ok(r) => {
+                    let v = r.voice.context("ymird sent no voice")?;
+                    if v.state == State::Disabled {
+                        bail!(
+                            "{}: the voice `{}` is disabled; confirm it is your own voice again with `ymirctl voice enable`",
+                            code::CONSENT_WITHDRAWN,
+                            v.name
+                        );
+                    }
+                    Some(v.id)
+                }
+                Err(e) if node.is_none() && e.to_string().starts_with(code::STORE_UNAVAILABLE) => Some(reference.clone()),
+                Err(e) => return Err(e),
             }
-            Some(v.id)
         }
         None => None,
     };
     let stored = stored.as_deref();
     // The speaker it would go to, its profile (formats, max_input_chars) and the same model for
     // every piece.
-    let target = control::speak_target_with(socket, &whole, stored).await?;
+    let target = control::speak_target_on(socket, &whole, stored, node).await?;
     let profile = target.profile.as_ref();
     let want = opts.format.wire();
     let max_chars = profile.and_then(|p| p.max_input_chars).map(|m| m as usize);
@@ -420,7 +435,7 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
             let ask = ask_format(want, profile)?;
             let req = whole.with_model(target.model.clone()).with_format(ask);
             progress("speaking in one request".into());
-            let (reply, bytes) = control::speak_with(socket, req, stored).await?;
+            let (reply, bytes) = control::speak_on(socket, req, stored, node).await?;
             let mut usage = Usage::default();
             add_usage(&mut usage, reply.usage);
             let (audio, duration_ms, rate, channels) = if reply.format == want {
@@ -466,7 +481,7 @@ pub async fn speak(socket: &Path, opts: &Options, ffmpeg: Option<Ffmpeg>, progre
         }
         .with_model(target.model.clone())
         .with_format(ask);
-        let (reply, bytes) = control::speak_with(socket, req, stored).await.with_context(|| format!("piece {} of {n}", i + 1))?;
+        let (reply, bytes) = control::speak_on(socket, req, stored, node).await.with_context(|| format!("piece {} of {n}", i + 1))?;
         dedup_push(&mut nodes, &served_name(&reply.node, reply.served_by.as_deref()));
         add_usage(&mut usage, reply.usage);
         for f in &reply.ignored {
@@ -558,6 +573,7 @@ pub async fn run(socket: &Path, args: SpeakArgs, out: &mut dyn Write, input: &mu
         model: args.model,
         voice,
         stored: args.voice_id,
+        node: args.node,
         voices,
         instructions: args.instructions,
         language: args.language,
@@ -666,6 +682,7 @@ mod tests {
             served_by: None,
             usage: None,
             ignored: vec![],
+            voice: None,
         };
         let p = decode_piece(&reply, &[1, 0, 2, 0, 3, 0, 4, 0]).unwrap();
         assert_eq!((p.sample_rate, p.channels, p.samples), (24_000, 1, vec![1, 2, 3, 4]));

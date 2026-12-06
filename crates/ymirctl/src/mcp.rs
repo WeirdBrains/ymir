@@ -875,6 +875,7 @@ impl YmirTools {
             model: str_arg(args, "model").map(str::to_string),
             voice,
             stored,
+            node: None,
             voices,
             instructions: str_arg(args, "instructions").map(str::to_string),
             language: str_arg(args, "language").map(str::to_string),

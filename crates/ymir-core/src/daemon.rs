@@ -664,7 +664,14 @@ impl Daemon {
         // them over `/ymir/voices/1`.
         let voice_net = network.as_ref().map(|net| {
             if let Ok(store) = &voices {
-                let svc = crate::voices_net::VoicesService::new(voices.clone(), remote::roster_auth(&net.membership));
+                // SV4: the owner's devices that hold no voices speak with them here, through this node's inference
+                // role in process (the bridge's own pool when it has one).
+                let speech = coordinator.as_ref().map(|c| {
+                    app_pool.clone().unwrap_or_else(|| {
+                        Arc::new(host::local_pool(c.clone(), &name, host::admission(cfg.network.slots, cfg.network.queue), context.clone()))
+                    })
+                });
+                let svc = crate::voices_net::VoicesService::new(voices.clone(), remote::roster_auth(&net.membership)).with_speech(speech);
                 match crate::voices_net::VoicesServer::start(&net.node, Arc::new(svc)) {
                     Ok(server) => serving.push(Box::new(server)),
                     Err(e) => tracing::warn!("serving stored voices on Weirdnet: {e}"),

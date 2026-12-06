@@ -6,6 +6,16 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Stored voices, SV4's Ymir side: a device that holds no voices (an app-only laptop, Bragi) speaks with one held by your
+  inference nodes. `ymirctl speak --voice-id NAME` finds a node that holds it (or `--node NODE`; also `ymirctl say
+  --voice-stored NAME`); on the wire it is `/ymir/voices/1` `Op::Speak`, answered with the speech only. The node resolves
+  the voice in memory into the inline clone, as for a local request; unknown, disabled and unfitting voices come back in the
+  store's words. One code path (`ymir_core::voices::speak`, over Ymir's `StoredVoice`) serves the control socket, the wire
+  and, once Weirdnet adds `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2), those too. New error codes
+  `guest-voice` and `voice-conflict`; the speech reply names the stored voice used.
+
 ## [0.28.1] - 2026-12-02
 
 ### Fixed

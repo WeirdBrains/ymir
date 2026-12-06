@@ -287,7 +287,8 @@ pub enum Cmd {
     /// VTT. `--chunk auto` cuts long audio at silences to the transcriber's reported length.
     Transcribe(transcribe::TranscribeArgs),
     /// Text to speech through the pool: text, a file, stdin or a multi-speaker script, with a
-    /// preset, designed or cloned voice; long text is split, spoken and stitched.
+    /// preset, designed, cloned or stored voice; long text is split, spoken and stitched.
+    #[command(visible_alias = "say")]
     Speak(speak::SpeakArgs),
     /// Stored cloned voices on this node, kept encrypted and referred to by name when you speak
     /// (`ymirctl speak --voice-id NAME`): add a clip of your own voice, list, show, edit, disable,

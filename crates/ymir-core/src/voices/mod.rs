@@ -1,4 +1,4 @@
-//! Stored cloned voices (docs/design/stored-voices.md, milestones SV1 and SV2): a reference clip, an optional
+//! Stored cloned voices (docs/design/stored-voices.md, milestones SV1 to SV4): a reference clip, an optional
 //! transcript, a name and the owner's consent, kept encrypted on this node so a speech request can name the
 //! voice instead of carrying the clip.
 //!
@@ -12,6 +12,7 @@
 pub mod ctl;
 pub mod keys;
 pub mod replica;
+pub mod speak;
 pub mod store;
 
 #[cfg(test)]
@@ -248,6 +249,10 @@ pub mod code {
     pub const NOT_SYNCED: &str = "voice-not-synced";
     /// A voice that arrived from another node was refused here (damaged, not the owner's own, over a cap).
     pub const SYNC_REFUSED: &str = "voice-sync-refused";
+    /// A guest of a shared pool named a stored voice (SV4): never allowed, whatever the grant says.
+    pub const GUEST_VOICE: &str = "guest-voice";
+    /// A request named a stored voice and set a voice of its own.
+    pub const CONFLICT: &str = "voice-conflict";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

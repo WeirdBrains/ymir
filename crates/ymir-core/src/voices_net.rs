@@ -3,6 +3,11 @@
 //! and get the node's answer, exactly as the control socket would give it. A clip travels only as the audio of an
 //! add, going in; a stored clip never goes out over this protocol (replication, [`crate::voices::replica`], moves
 //! it between inference nodes as sealed records). CBOR frames (a clip is up to 30 MiB).
+//!
+//! Since 0.29.0 a device that holds no voices (an app-only laptop, Bragi's machine) can also speak with one here
+//! ([`Op::Speak`], SV4): the node resolves the voice from its own store into the inline clone, speaks through its
+//! inference role, and sends back the speech only. This is the way in before Weirdnet's infer/2 has
+//! `Voice::Stored` (request W1); both go through [`crate::voices::speak::speak`].
 
 use std::sync::Arc;
 
@@ -12,7 +17,12 @@ use weirdnet_agent::remote::{Authorize, Caller, Channel, Dialer, RemoteError};
 use weirdnet_agent::serve::{channel, stream_limits};
 use weirdnet_net::node::{Message, Node};
 
+use weirdnet_agent::pool::Pool;
+use weirdnet_agent::remote::infer::v2::SpeakRequest;
+
+use crate::control::SpeechReply;
 use crate::voices::ctl::{self, Held, VoiceAddJob, VoiceCall, VoiceReply};
+use crate::voices::speak::{Asker, StoredVoice};
 
 pub const VOICES_PROTOCOL: &str = "/ymir/voices/1";
 
@@ -23,6 +33,12 @@ pub enum Op {
         job: VoiceAddJob,
         #[serde(with = "serde_bytes")]
         audio: Vec<u8>,
+    },
+    /// Speak `request` with the stored voice `stored` (since 0.29.0). `request` sets no voice of its own and carries
+    /// no clip; the answer is [`Reply::Spoken`].
+    Speak {
+        request: Box<SpeakRequest>,
+        stored: StoredVoice,
     },
 }
 
@@ -39,17 +55,31 @@ pub enum Reply {
     Done(Box<VoiceReply>),
     /// `code: message`, as the control socket words it.
     Failed(String),
+    /// The speech for an [`Op::Speak`]: what the control socket says of it, and the audio (`reply.bytes` long).
+    Spoken {
+        reply: Box<SpeechReply>,
+        #[serde(with = "serde_bytes")]
+        audio: Vec<u8>,
+    },
 }
 
 /// A node's side: answers from its voice store (or why it has none).
 pub struct VoicesService {
     held: Held,
     auth: Arc<dyn Authorize>,
+    /// How this node speaks ([`Op::Speak`]): its inference role's pool, in process. `None`: it does not.
+    speech: Option<Arc<Pool>>,
 }
 
 impl VoicesService {
     pub fn new(held: Held, auth: Arc<dyn Authorize>) -> Self {
-        Self { held, auth }
+        Self { held, auth, speech: None }
+    }
+
+    /// Also speaks with the stored voices ([`Op::Speak`]) through `pool`.
+    pub fn with_speech(mut self, pool: Option<Arc<Pool>>) -> Self {
+        self.speech = pool;
+        self
     }
 
     pub async fn serve(&self, mut ch: Channel, caller: Caller) -> Result<(), RemoteError> {
@@ -79,10 +109,40 @@ impl VoicesService {
                 }
                 ctl::add(&self.held, job, audio).await
             }
+            Op::Speak { request, stored } => return self.speak(*request, stored).await,
         };
         match r {
             Ok(r) => Reply::Done(Box::new(r)),
             Err(e) => Reply::Failed(e.to_string()),
+        }
+    }
+}
+
+impl VoicesService {
+    /// [`Op::Speak`]. The caller passed the roster check, so it is the owner's ([`Asker::Owner`]). Neither the text,
+    /// the clip nor the audio is logged.
+    async fn speak(&self, mut request: SpeakRequest, stored: StoredVoice) -> Reply {
+        let Some(pool) = &self.speech else {
+            return Reply::Failed(format!("{}: this node does not speak (it has no inference role)", crate::voices::code::STORE_UNAVAILABLE));
+        };
+        request.cert = None;
+        match crate::voices::speak::speak(pool, &self.held, Asker::Owner, &stored, request).await {
+            Ok((s, used)) => {
+                let reply = SpeechReply {
+                    bytes: s.audio.len() as u64,
+                    format: s.format,
+                    sample_rate: s.sample_rate,
+                    channels: s.channels,
+                    model: s.model,
+                    node: s.node,
+                    served_by: s.meta.served_by.clone(),
+                    usage: s.usage,
+                    ignored: s.meta.ignored.clone(),
+                    voice: Some(used),
+                };
+                Reply::Spoken { reply: Box::new(reply), audio: s.audio }
+            }
+            Err(e) => Reply::Failed(e),
         }
     }
 }
@@ -140,8 +200,33 @@ impl VoicesClient {
         match ch.recv_cbor::<Reply>().await {
             Ok(Some(Reply::Done(r))) => Ok(*r),
             Ok(Some(Reply::Failed(m))) => Err(anyhow!("{m}")),
+            Ok(Some(Reply::Spoken { .. })) => Err(anyhow!("{label} sent speech for a request that asked for none")),
             Ok(None) => Err(anyhow!("{label} closed the stream")),
             Err(e) => Err(explain(e)),
+        }
+    }
+}
+
+impl VoicesClient {
+    /// [`Op::Speak`] on `peer`: the speech and its audio. A node older than 0.29.0 cannot read the request and closes
+    /// the stream; that is said in so many words.
+    pub async fn speak(&self, peer: &str, label: &str, request: SpeakRequest, stored: StoredVoice) -> Result<(SpeechReply, Vec<u8>)> {
+        let older = || anyhow!("{label} runs a ymird older than 0.29.0, which cannot speak with a stored voice over Weirdnet (update it)");
+        let req = Request { cert: self.cert.clone(), op: Op::Speak { request: Box::new(request), stored } };
+        let mut ch = match self.dialer.open(peer, VOICES_PROTOCOL).await {
+            Ok(ch) => ch,
+            Err(RemoteError::Unsupported { .. } | RemoteError::Protocol { .. }) => {
+                return Err(anyhow!("{label} runs no ymird with {VOICES_PROTOCOL} (older than 0.28.0, or not a Ymir node)"));
+            }
+            Err(e) => return Err(anyhow!("{label}: {e}")),
+        };
+        ch.send_cbor(&req).await.map_err(|e| anyhow!("{label}: {e}"))?;
+        match ch.recv_cbor::<Reply>().await {
+            Ok(Some(Reply::Spoken { reply, audio })) if reply.bytes == audio.len() as u64 => Ok((*reply, audio)),
+            Ok(Some(Reply::Spoken { .. })) => Err(anyhow!("{label} sent speech of another length than it said")),
+            Ok(Some(Reply::Failed(m))) => Err(anyhow!("{m}")),
+            Ok(Some(Reply::Done(_))) | Ok(None) | Err(RemoteError::Protocol { .. }) => Err(older()),
+            Err(e) => Err(anyhow!("{label}: {e}")),
         }
     }
 }
@@ -168,6 +253,17 @@ impl VoiceNet {
 
     pub async fn call(&self, peer: &str, label: &str, op: Op) -> Result<VoiceReply> {
         self.client.request(peer, label, op).await
+    }
+
+    /// `(peer id, device label)` of the other active devices the stored voices sync with: where a device that holds
+    /// none finds them.
+    pub fn holders(&self) -> Vec<(String, String)> {
+        let me = self.me();
+        self.devices().into_iter().filter(|(p, _)| *p != me && self.membership.syncs_voices_with(p)).collect()
+    }
+
+    pub async fn speak(&self, peer: &str, label: &str, request: SpeakRequest, stored: StoredVoice) -> Result<(SpeechReply, Vec<u8>)> {
+        self.client.speak(peer, label, request, stored).await
     }
 }
 

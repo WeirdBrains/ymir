@@ -69,6 +69,7 @@ fn opts(text: Text) -> Options {
         voice: None,
         voices: Vec::new(),
         stored: None,
+        node: None,
         instructions: None,
         language: None,
         speed: None,

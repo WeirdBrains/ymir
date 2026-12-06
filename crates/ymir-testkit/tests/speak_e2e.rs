@@ -145,6 +145,7 @@ fn opts(text: &str, model: &str, voice: &str) -> Options {
         voice: Some(weirdnet_agent::remote::infer::v2::Voice::preset(voice)),
         voices: Vec::new(),
         stored: None,
+        node: None,
         instructions: None,
         language: None,
         speed: None,
