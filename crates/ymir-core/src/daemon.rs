@@ -387,6 +387,20 @@ impl Daemon {
         let mut bridge_task = None;
 
         // Weirdnet: the roles reach the user's other devices.
+        let voice_keys: Arc<dyn crate::voices::keys::KeyProvider> =
+            opts.voice_keys.clone().unwrap_or_else(|| Arc::new(crate::voices::keys::NativeKeyring::new()));
+        // Before the inference role is served: infer/2 `Voice::Stored` resolves here (SV4).
+        let voices = match (cfg.voices.store, roles.inference) {
+            (crate::voices::StoreMode::Off, _) => Err("this node holds no stored voices ([voices] store = \"off\")".to_string()),
+            (_, false) => Err("this node holds no stored voices: they live on inference nodes ([roles] inference = true)".to_string()),
+            _ => Ok(Arc::new(crate::voices::store::VoiceStore::new(
+                paths.voices(),
+                cfg.voices.limits(),
+                cfg.voices.audit_days,
+                voice_keys.clone(),
+                name.clone(),
+            ))),
+        };
         let network = Network::start(&cfg, &paths).await?;
         let ropts = remote::RemoteOptions::default();
         // Conversations: the inference and app roles keep them and sync them among themselves.
@@ -421,6 +435,7 @@ impl Daemon {
                     net.hints.clone(),
                     context.clone(),
                     host::admission(cfg.network.slots, cfg.network.queue),
+                    voices.as_ref().ok().map(|_| voices.clone()),
                 )
                 .map_err(|e| anyhow!("serving the inference role on Weirdnet: {e}"))?;
                 serving.push(Box::new(server));
@@ -616,7 +631,13 @@ impl Daemon {
         let mut app_pool = None;
         if roles.app {
             let pool = match (&coordinator, &network) {
-                (Some(c), _) => host::local_pool(c.clone(), &name, host::admission(cfg.network.slots, cfg.network.queue), context.clone()),
+                (Some(c), _) => host::local_pool_with_voices(
+                    c.clone(),
+                    &name,
+                    host::admission(cfg.network.slots, cfg.network.queue),
+                    context.clone(),
+                    voices.as_ref().ok().map(|_| voices.clone()),
+                ),
                 (None, Some(net)) => remote::connect_pool(net.node.clone(), &net.membership, &net.hints, &ropts),
                 (None, None) => {
                     return Err(anyhow!(
@@ -647,19 +668,6 @@ impl Daemon {
         let listener = control::bind(&paths.socket()).await?;
         let socket_id = file_id(&paths.socket());
         let exit = Arc::new(tokio::sync::Notify::new());
-        let voice_keys: Arc<dyn crate::voices::keys::KeyProvider> =
-            opts.voice_keys.clone().unwrap_or_else(|| Arc::new(crate::voices::keys::NativeKeyring::new()));
-        let voices = match (cfg.voices.store, roles.inference) {
-            (crate::voices::StoreMode::Off, _) => Err("this node holds no stored voices ([voices] store = \"off\")".to_string()),
-            (_, false) => Err("this node holds no stored voices: they live on inference nodes ([roles] inference = true)".to_string()),
-            _ => Ok(Arc::new(crate::voices::store::VoiceStore::new(
-                paths.voices(),
-                cfg.voices.limits(),
-                cfg.voices.audit_days,
-                voice_keys.clone(),
-                name.clone(),
-            ))),
-        };
         // Stored voices replicate to the owner's other inference nodes (SV3), and `ymirctl voice --node` reaches
         // them over `/ymir/voices/1`.
         let voice_net = network.as_ref().map(|net| {
@@ -668,7 +676,13 @@ impl Daemon {
                 // role in process (the bridge's own pool when it has one).
                 let speech = coordinator.as_ref().map(|c| {
                     app_pool.clone().unwrap_or_else(|| {
-                        Arc::new(host::local_pool(c.clone(), &name, host::admission(cfg.network.slots, cfg.network.queue), context.clone()))
+                        Arc::new(host::local_pool_with_voices(
+                            c.clone(),
+                            &name,
+                            host::admission(cfg.network.slots, cfg.network.queue),
+                            context.clone(),
+                            voices.as_ref().ok().map(|_| voices.clone()),
+                        ))
                     })
                 });
                 let svc = crate::voices_net::VoicesService::new(voices.clone(), remote::roster_auth(&net.membership)).with_speech(speech);

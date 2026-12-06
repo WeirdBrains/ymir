@@ -801,6 +801,25 @@ mod speak_by_reference {
         Ok(Arc::new(fx.store()))
     }
 
+    /// W1 (weirdnet-agent 0.5.14): `Voice::Stored`'s wire form, Ymir's type mapped onto it, and the empty reference
+    /// refused by `check` before any host opens a speaker.
+    #[test]
+    fn the_wire_form_maps_onto_ymirs_stored_voice_and_an_empty_reference_is_refused() {
+        let v = StoredVoice::new("Narrator").voice();
+        assert_eq!(serde_json::to_value(&v).unwrap(), serde_json::json!({"stored": {"reference": "Narrator"}}));
+        assert_eq!(serde_json::from_str::<Voice>(r#"{"stored":{"reference":"Narrator"}}"#).unwrap(), v);
+        assert_eq!(StoredVoice::of(&v), Some(StoredVoice::new("Narrator")));
+        assert_eq!(StoredVoice::of(&Voice::preset("ryan")), None);
+        let r = SpeakRequest::text("Hi").with_voice(v);
+        assert!(r.check().is_ok() && r.stored() && !r.clones());
+        let back: SpeakRequest = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        for empty in ["", "   "] {
+            let e = SpeakRequest::text("Hi").with_voice(Voice::stored(empty)).check().unwrap_err();
+            assert!(e.to_string().contains("stored voice"), "{e}");
+        }
+    }
+
     #[tokio::test]
     async fn the_owner_gets_the_stored_clip_transcript_and_consent_by_name_or_id() {
         let fx = Fx::new();

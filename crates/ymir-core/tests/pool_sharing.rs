@@ -162,7 +162,17 @@ async fn a_second_identity_uses_a_shared_pool_until_unshared() {
     let guest = Device::start(Membership::create(&tmp.path().join("guest"), "morph").unwrap());
     assert_ne!(owner.m.user_id(), guest.m.user_id());
     let store = ContextStore::new(owner.m.clone());
-    let (_server, _feed) = remote::serve(&owner.node, coordinator("owner"), &owner.m, Vec::new(), Some(store), host::admission(2, 8)).unwrap();
+    // The owner's stored voices are here too (SV4): a guest still never speaks with one.
+    let voices = ymir_core::voices::store::VoiceStore::new(
+        tmp.path().join("voices"),
+        Default::default(),
+        90,
+        ymir_core::voices::keys::MemoryKeys::new(),
+        "owner",
+    );
+    let (_server, _feed) =
+        remote::serve(&owner.node, coordinator("owner"), &owner.m, Vec::new(), Some(store), host::admission(2, 8), Some(Ok(Arc::new(voices))))
+            .unwrap();
     let share = share_of(&owner);
     let parsed = PoolShare::parse(&share.to_link().unwrap()).unwrap();
     let pool = guest_pool(&guest, &parsed);
@@ -186,6 +196,12 @@ async fn a_second_identity_uses_a_shared_pool_until_unshared() {
     let clone = SpeakRequest::text("hi").with_voice(Voice::clone_from(vec![1; 64], "wav", None, true));
     let r = pool.speak(clone, &CancelToken::new()).await.map(|s| s.model);
     assert!(matches!(&r, Err(RemoteError::Refused { message }) if message.contains("guest-clone")), "{r:?}");
+    // Nor with the owner's stored voice (infer/2 `Voice::Stored`, weirdnet-agent 0.5.14), by any reference.
+    for reference in ["Narrator", "0a1b2c"] {
+        let stored = SpeakRequest::text("hi").with_voice(Voice::stored(reference));
+        let r = pool.speak(stored, &CancelToken::new()).await.map(|s| s.model);
+        assert!(matches!(&r, Err(RemoteError::Refused { message }) if message.contains("guest-voice")), "{r:?}");
+    }
     // A preset on an open (apache-2.0) speaker works; with no model named the pick is made
     // among the speakers a guest may use, so never Drama 3 (a restricted license, guests off).
     let preset = || SpeakRequest::text("hi").with_voice(Voice::preset("vivian"));
@@ -251,7 +267,7 @@ async fn an_expired_share_admits_no_one() {
     let tmp = tempfile::tempdir().unwrap();
     let owner = Device::start(Membership::create(&tmp.path().join("owner"), "inference").unwrap());
     let guest = Device::start(Membership::create(&tmp.path().join("guest"), "bragi").unwrap());
-    let (_server, _feed) = remote::serve(&owner.node, coordinator("owner"), &owner.m, Vec::new(), None, host::admission(2, 8)).unwrap();
+    let (_server, _feed) = remote::serve(&owner.node, coordinator("owner"), &owner.m, Vec::new(), None, host::admission(2, 8), None).unwrap();
     let pool = guest_pool(&guest, &share_of(&owner));
     let mut g = GuestGrant::new(guest.m.user_id(), now_ms());
     g.expires_at = Some(now_ms() - 1);

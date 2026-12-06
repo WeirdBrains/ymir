@@ -215,3 +215,68 @@ async fn inline_cloning_is_unchanged_and_never_touches_the_store() {
     assert!(ymir_core::voices::keys::KeyProvider::load(&*node.keys).unwrap().is_none(), "no key was made for a store that is off");
     node.daemon.shutdown().await;
 }
+
+/// W1/W2 (weirdnet-agent 0.5.14, weirdnet-openai 0.2.6): the bridge's `/v1/audio/speech` with `voice: {"stored": ...}`
+/// goes over infer/2 as `Voice::Stored`; the inference host resolves it from the store into the inline clone before
+/// anything reaches the engine, which gets the same clip and transcript as `ymirctl speak --voice-id`. An empty
+/// reference, a stored voice with a clip of its own, an unknown voice and a disabled one are 400s, and none of them
+/// reaches an engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bridge_speaks_with_a_stored_voice_resolved_on_the_inference_node() {
+    let node = Node::start("").await;
+    let wav = encode_wav(&Pcm::new(16_000, 1, (0..16_000 * 2).map(|i| ((i % 89) as i16 - 44) * 307).collect()));
+    let clip = node.dir.path().join("me.wav");
+    std::fs::write(&clip, &wav).unwrap();
+    node.ctl(&["voice", "add", "Narrator", "--audio", clip.to_str().unwrap(), "--text", TRANSCRIPT, "--consent-self"]).await.unwrap();
+    let token = ymir_core::token::load(&node.paths).unwrap().unwrap();
+    let url = format!("http://127.0.0.1:{}/v1/audio/speech", node.daemon.bridge_addr.unwrap().port());
+    let http = reqwest::Client::new();
+    let post = async |body: Value| {
+        let r = http.post(&url).bearer_auth(&token).json(&body).send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.bytes().await.unwrap().to_vec())
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+
+    let (status, audio) =
+        post(serde_json::json!({"model": BASE, "input": "Said in my own voice.", "voice": {"stored": "Narrator"}, "response_format": "wav"})).await;
+    assert_eq!(status, 200, "{}", text(&audio));
+    assert_eq!(&audio[..4], b"RIFF");
+    let want_b64 = sha(base64::engine::general_purpose::STANDARD.encode(&wav).as_bytes());
+    let rows = node.recorded("omni");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["ref_b64_sha256"], want_b64);
+    assert_eq!(rows[0]["ref_text_sha256"], sha(TRANSCRIPT.as_bytes()));
+
+    // No model named: routed to the speaker that clones; by id as well as by name. Each use is in the audit log.
+    let shown: Value = serde_json::from_str(&node.ctl(&["voice", "show", "Narrator", "--json"]).await.unwrap()).unwrap();
+    let id = shown["id"].as_str().or_else(|| shown["voice"]["id"].as_str()).expect("the voice's id").to_string();
+    let (status, body) = post(serde_json::json!({"input": "Again.", "voice": {"stored": id}, "response_format": "wav"})).await;
+    assert_eq!(status, 200, "{}", text(&body));
+    assert_eq!(node.recorded("omni").len(), 2);
+    assert!(node.recorded("plain").is_empty(), "never the speaker that does not clone");
+    let audit = node.ctl(&["voice", "audit", "Narrator"]).await.unwrap();
+    assert_eq!(audit.matches(" use ").count(), 2, "{audit}");
+
+    // Refused, and nothing reached an engine.
+    for (body, why) in [
+        (serde_json::json!({"model": BASE, "input": "Hi", "voice": {"stored": ""}}), "stored voice"),
+        (serde_json::json!({"model": BASE, "input": "Hi", "voice": {"stored": "  "}}), "stored voice"),
+        (
+            serde_json::json!({"model": BASE, "input": "Hi", "voice": {"stored": "Narrator"},
+                "weirdnet": {"ref_audio": format!("data:audio/wav;base64,{}", base64::engine::general_purpose::STANDARD.encode(&wav)), "consent": true}}),
+            "choose one voice",
+        ),
+        (serde_json::json!({"model": BASE, "input": "Hi", "voice": {"stored": "Nobody"}}), "voice-not-found"),
+    ] {
+        let (status, b) = post(body).await;
+        assert_eq!(status, 400, "{}", text(&b));
+        assert!(text(&b).contains(why), "{why}: {}", text(&b));
+    }
+    node.ctl(&["voice", "disable", "Narrator"]).await.unwrap();
+    let (status, b) = post(serde_json::json!({"model": BASE, "input": "Hi", "voice": {"stored": "Narrator"}})).await;
+    assert_eq!(status, 400, "{}", text(&b));
+    assert!(text(&b).contains("voice-consent-withdrawn"), "{}", text(&b));
+    assert_eq!(node.recorded("omni").len(), 2, "no refused request reached the engine");
+    node.daemon.shutdown().await;
+}

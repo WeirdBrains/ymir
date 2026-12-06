@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use weirdnet_agent::CancelToken;
 use weirdnet_agent::pool::Pool;
-use weirdnet_agent::remote::infer::v2::SpeakRequest;
+use weirdnet_agent::remote::infer::v2::{SpeakRequest, Voice};
 use weirdnet_agent::remote::pool::Speech;
 use weirdnet_agent::speech::SpeechProfile;
 
@@ -19,8 +19,9 @@ use super::ctl::{self, Held, VoiceCall};
 use super::{VoiceError, code};
 
 /// The stored voice a speech request names, by id or name. Ymir's own form of infer/2 `Voice::Stored { reference }`
-/// (Weirdnet request W1) and of the bridge's `"voice": {"stored": "..."}` (W2): until those land it travels in
-/// Ymir's own requests (`SpeakJob::stored`, `Op::Speak`), and then theirs is mapped onto it.
+/// (weirdnet-agent 0.5.14, W1) and of the bridge's `"voice": {"stored": "..."}` (weirdnet-openai 0.2.6, W2): it
+/// travels in Ymir's own requests (`SpeakJob::stored`, `Op::Speak`), and theirs maps onto it ([`Self::of`]); the
+/// inference host resolves either the same way ([`apply`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredVoice {
     pub reference: String,
@@ -29,6 +30,19 @@ pub struct StoredVoice {
 impl StoredVoice {
     pub fn new(reference: impl Into<String>) -> Self {
         Self { reference: reference.into() }
+    }
+
+    /// The stored voice `voice` names, if it is one.
+    pub fn of(voice: &Voice) -> Option<Self> {
+        match voice {
+            Voice::Stored { reference } => Some(Self::new(reference.clone())),
+            _ => None,
+        }
+    }
+
+    /// As infer/2 names it.
+    pub fn voice(&self) -> Voice {
+        Voice::stored(self.reference.clone())
     }
 }
 

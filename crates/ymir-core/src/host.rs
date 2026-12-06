@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use weirdnet_agent::pool::Pool;
 use weirdnet_agent::remote::catalog::{self, CatalogFeed};
 use weirdnet_agent::remote::infer::v2::{
-    self, EmbedBackend, Finish, InferBackend, Output, SpeakBackend, SpeakRequest, TranscribeBackend, TranscribeRequest, Transcript, Usage,
+    self, EmbedBackend, Finish, InferBackend, Output, SpeakBackend, SpeakRequest, TranscribeBackend, TranscribeRequest, Transcript, Usage, Voice,
 };
 use weirdnet_agent::remote::infer::{self, Admission, InferHost};
 use weirdnet_agent::remote::{Authorize, Caller, MemoryDialer, RemoteError};
@@ -80,6 +80,8 @@ pub struct InferenceHost {
     auth: Arc<dyn Authorize>,
     context: Option<ContextAccess>,
     guests: Option<Guests>,
+    /// This node's stored voices, for infer/2 `Voice::Stored` (SV4); `None` where the node keeps none.
+    voices: Option<crate::voices::ctl::Held>,
 }
 
 /// Guests of a shared pool (see [`crate::guests`]): who they are, and their live grants.
@@ -101,7 +103,7 @@ impl Guests {
 
 impl InferenceHost {
     pub fn new(coord: Arc<Coordinator>, auth: Arc<dyn Authorize>) -> Self {
-        Self { coord, auth, context: None, guests: None }
+        Self { coord, auth, context: None, guests: None, voices: None }
     }
 
     /// Also answers guests of a shared pool: `guests.auth` decides who gets in (it replaces the
@@ -116,6 +118,46 @@ impl InferenceHost {
     pub fn with_context(mut self, context: Option<ContextAccess>) -> Self {
         self.context = context;
         self
+    }
+
+    /// Speaks infer/2 `Voice::Stored` requests with this node's stored voices (SV4): the owner's devices only,
+    /// resolved here into the inline clone before anything reaches a model node.
+    pub fn with_voices(mut self, voices: Option<crate::voices::ctl::Held>) -> Self {
+        self.voices = voices;
+        self
+    }
+
+    /// The stored voice `request` names, checked: `(the store, the reference, what routing needs)`. `None` when it
+    /// names none. A guest is refused (`guest-voice`), as is a stored voice per script speaker (not yet), a node
+    /// that keeps no voices, and an unknown voice, before any model is picked.
+    fn stored_voice(
+        &self,
+        request: &SpeakRequest,
+        guest: bool,
+    ) -> Result<Option<(crate::voices::ctl::Held, String, weirdnet_agent::speech::SpeechNeeds)>, RemoteError> {
+        use crate::voices::code;
+        if !request.stored() {
+            return Ok(None);
+        }
+        let bad = |m: String| RemoteError::BadRequest { message: m };
+        if guest {
+            return Err(RemoteError::refused(code::GUEST_VOICE));
+        }
+        let Some(Voice::Stored { reference }) = &request.voice else {
+            return Err(bad(format!("{}: a stored voice names the whole request's voice, not a script speaker's (not yet)", code::CONFLICT)));
+        };
+        if request.all_voices().filter(|v| matches!(v, Voice::Stored { .. })).count() > 1 {
+            return Err(bad(format!("{}: a stored voice names the whole request's voice, not a script speaker's (not yet)", code::CONFLICT)));
+        }
+        let Some(held) = self.voices.clone() else {
+            return Err(bad(format!("{}: this node keeps no stored voices", code::STORE_UNAVAILABLE)));
+        };
+        let store = held.as_ref().map_err(|e| bad(format!("{}: {e}", code::STORE_UNAVAILABLE)))?;
+        let view = store.get(reference.trim()).map_err(|e| bad(e.to_string()))?;
+        let mut base = request.clone();
+        base.voice = None;
+        let needs = base.needs().with_clone(view.has_ref_text).with_reference(view.audio.bytes, Some(view.audio.duration_ms));
+        Ok(Some((held, reference.trim().to_string(), needs)))
     }
 }
 
@@ -208,6 +250,7 @@ impl InferHost for InferenceHost {
             Some(g) => g.grant_of(caller)?,
             None => None,
         };
+        let stored = self.stored_voice(request, grant.is_some())?;
         if let Some(grant) = &grant {
             if request.clones() {
                 return Err(RemoteError::refused("guest-clone"));
@@ -223,8 +266,10 @@ impl InferHost for InferenceHost {
         }
         let coord = self.coord.clone();
         let allowed = |id: &str| grant.as_ref().is_none_or(|g| g.allows_model(id) && coord.guests_may_speak(id));
-        let model = self.coord.resolve_speaker(request.model.as_deref(), &request.needs(), &allowed)?;
-        Ok(Arc::new(Speaker { coord: self.coord.clone(), model, caller: caller.clone() }))
+        let needs = stored.as_ref().map_or_else(|| request.needs(), |(_, _, n)| n.clone());
+        let model = self.coord.resolve_speaker(request.model.as_deref(), &needs, &allowed)?;
+        let stored = stored.map(|(held, reference, _)| (held, reference));
+        Ok(Arc::new(Speaker { coord: self.coord.clone(), model, caller: caller.clone(), stored }))
     }
 }
 
@@ -234,6 +279,8 @@ struct Speaker {
     coord: Arc<Coordinator>,
     model: String,
     caller: Caller,
+    /// A stored voice to resolve (in memory) into the inline clone before speaking: the store and the reference.
+    stored: Option<(crate::voices::ctl::Held, String)>,
 }
 
 #[async_trait]
@@ -245,12 +292,27 @@ impl SpeakBackend for Speaker {
     async fn speak(&self, request: &SpeakRequest, cancel: &CancelToken) -> Result<v2::AudioStream, RemoteError> {
         // A device's batch work is capped, as for chat, so it can't crowd out the others.
         let _hold = if request.priority == v2::Priority::Interactive { None } else { Some(self.coord.enter_batch(&self.caller.peer)?) };
+        // A stored voice becomes the inline clone here, in memory; the model node never sees `Voice::Stored`.
+        let mut resolved = None;
+        if let Some((held, reference)) = &self.stored {
+            let mut r = request.clone();
+            r.voice = None;
+            let stored = crate::voices::speak::StoredVoice::new(reference.clone());
+            let used = crate::voices::speak::apply(held, crate::voices::speak::Asker::Owner, &stored, &mut r, None)
+                .await
+                .map_err(|e| RemoteError::BadRequest { message: e.to_string() })?;
+            resolved = Some((r, used, held));
+        }
+        let request = resolved.as_ref().map_or(request, |(r, _, _)| r);
         let run = self.coord.speak(&self.model, request);
         let (audio, node) = tokio::select! {
             _ = cancel.cancelled() => return Err(RemoteError::Cancelled),
             r = run => r?,
         };
         tracing::debug!(model = %self.model, node = %node, chars = request.input.chars(), "speaking");
+        if let Some((_, used, held)) = &resolved {
+            crate::voices::ctl::used(held, used.id.clone(), self.model.clone(), node.to_string(), request.input.chars()).await;
+        }
         Ok(audio)
     }
 }
@@ -512,9 +574,20 @@ pub fn admission(slots: usize, queue: usize) -> Admission {
 /// without a network hop (the same infer/2 and catalog/1 protocol, over memory channels).
 /// Answers name `node` as the node that served them.
 pub fn local_pool(coord: Arc<Coordinator>, node: &str, admission: Admission, context: Option<ContextStore>) -> Pool {
+    local_pool_with_voices(coord, node, admission, context, None)
+}
+
+/// [`local_pool`], speaking infer/2 `Voice::Stored` with this node's stored voices (SV4).
+pub fn local_pool_with_voices(
+    coord: Arc<Coordinator>,
+    node: &str,
+    admission: Admission,
+    context: Option<ContextStore>,
+    voices: Option<crate::voices::ctl::Held>,
+) -> Pool {
     let auth: Arc<dyn Authorize> = Arc::new(AllowAll);
     let access = context.map(|store| ContextAccess { store, sync: None });
-    let host: Arc<dyn InferHost> = Arc::new(InferenceHost::new(coord.clone(), auth.clone()).with_context(access));
+    let host: Arc<dyn InferHost> = Arc::new(InferenceHost::new(coord.clone(), auth.clone()).with_context(access).with_voices(voices));
     let feed = catalog_feed(coord, auth, Duration::from_secs(1));
     let dialer = MemoryDialer::new();
     let me = node.to_string();

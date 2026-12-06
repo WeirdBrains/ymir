@@ -2,6 +2,14 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
+## 2026-12-06 EST: Weirdnet W1/W2 adopted: `Voice::Stored` over infer/2 and the bridge
+
+The Weirdnet Lead published W1/W2 the same morning: weirdnet-agent 0.5.14 (`Voice::Stored { reference }`, `SpeakRequest::stored`, `check` refuses an empty reference), weirdnet-openai 0.2.6 (`/v1/audio/speech` `voice: {"stored": ...}`; stored with `design`/`ref_audio` is a 400) and weirdnet-backends 0.4.16 (an unresolved `Voice::Stored` is a 400, never the default voice).
+
+- **What:** deps bumped (backends pinned `=0.4.16`), release.toml `requires` follow. `InferenceHost::with_voices` (wired from `remote::serve` and the new `host::local_pool_with_voices`; the daemon now opens the voice store before serving the inference role): `open_speak` refuses a guest's stored voice (`guest-voice`), looks the voice up and routes on the stored clip's own needs; the speaker resolves it in memory through `voices::speak::apply` into the inline clone just before the model node is asked, and records the use in the audit log. `StoredVoice::of`/`voice` map Ymir's type onto Weirdnet's. A stored voice per script speaker is refused for now.
+- **Tests:** `voices::tests::speak_by_reference` (wire form, empty reference), `voices_e2e.rs` (the bridge with `{"stored"}` by name and id, no model named, audit; 400s for empty, `ref_audio` with it, unknown, disabled; nothing reaches the engine), `pool_sharing.rs` (a guest's `Voice::Stored` → `guest-voice`), clippy, then the whole workspace.
+- **Not done:** `Done` meta `voice` (no field in Weirdnet yet), stored voices in the bridge's `/v1/audio/voices`; Bragi still on weirdnet-agent 0.5.13 (its preview uses `/ymir/voices/1`; chat speech with a stored voice is next there). No release, no node updated.
+
 ## 2026-12-06 EST: stored voices SV4, the Ymir side (a device without voices speaks with one)
 
 Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2) were asked of the Weirdnet Lead the same day; nothing in a `weirdnet-*` crate changed here.

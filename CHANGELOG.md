@@ -15,6 +15,15 @@ All notable changes to Ymir are listed here. The format follows
   store's words. One code path (`ymir_core::voices::speak`, over Ymir's `StoredVoice`) serves the control socket, the wire
   and, once Weirdnet adds `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2), those too. New error codes
   `guest-voice` and `voice-conflict`; the speech reply names the stored voice used.
+- Stored voices over infer/2 and the bridge (Weirdnet W1/W2): `/v1/audio/speech` takes `"voice": {"stored": "<id or
+  name>"}`, and any pool client can send infer/2 `Voice::Stored`. The inference node resolves it from its own store, in
+  memory, into the inline clone before a model node is asked, routes on the stored clip's needs, and notes the use in the
+  voice's audit log; guests get `guest-voice`. An empty reference, or a stored voice with a clip of its own, is a 400.
+
+### Changed
+
+- weirdnet-agent 0.5.14, weirdnet-openai 0.2.6 and weirdnet-backends =0.4.16 (an unresolved stored voice is a 400,
+  never the default voice).
 
 ## [0.28.1] - 2026-12-02
 

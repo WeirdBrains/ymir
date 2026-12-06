@@ -83,12 +83,13 @@ pub fn serve(
     hints: Hints,
     store: Option<ContextStore>,
     admission: Admission,
+    voices: Option<crate::voices::ctl::Held>,
 ) -> Result<(Server, Arc<LiveCatalog>), RemoteError> {
     let auth = roster_auth(m);
     let guests = guests(m);
     let feed = catalog_feed(coord.clone(), guests.auth.scoped(GuestScope::Catalog), Duration::from_secs(1));
     let access = store.map(|store| ContextAccess { store, sync: Some(ContextSync { membership: m.clone(), node: Arc::downgrade(node), hints }) });
-    let host: Arc<dyn InferHost> = Arc::new(InferenceHost::new(coord, auth).with_context(access).with_guests(Some(guests)));
+    let host: Arc<dyn InferHost> = Arc::new(InferenceHost::new(coord, auth).with_context(access).with_guests(Some(guests)).with_voices(voices));
     let server = Server::start(node, Serving { infer: Some((host, admission)), catalog: Some(feed.clone()), announce: true })?;
     Ok((server, feed))
 }
