@@ -2633,8 +2633,9 @@ nodes and sync among them. On published crates only: `weirdnet-agent` 0.4.2, `we
   records of type `ymir.context`: a meta register (title, system prompt, model, a tombstone flag) and one
   append-only record per message. An assistant message is written when its answer completes,
   under the job's id, so a retry or a resume writes the same record: one answer, never two. Tombstones
-  and age-based retention (`expire`) hide a conversation everywhere. The op log is saved to `log.json`
-  (sealed values) and reloaded, so sequence numbers carry on after a restart.
+  and age-based retention (`expire`) hide a conversation everywhere. The op log is saved as append-only
+  CBOR segments under `pool/oplog/` (sealed values; `log.json` before 0.28.3, imported once) and reloaded, so sequence
+  numbers carry on after a restart; superseded entries are pruned to stubs (`ymir_core::oplog_store`, `membership::prune`).
 - **`context_ref` requests.** The inference node assembles the prompt (system prompt, messages through
   `head`) from its store. A request that names a conversation pulls from the caller first, so the newest turn
   is there before the periodic pass; the cache is never used for these. `ymirctl context show|add|ask|delete|train|export|withdrawn`

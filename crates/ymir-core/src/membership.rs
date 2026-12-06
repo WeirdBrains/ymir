@@ -18,6 +18,11 @@
 //!
 //! The pull itself (snapshot, pull every type in one session, merge back) is
 //! `weirdnet_sync::pull_types_shared`.
+//!
+//! The op log lives in append-only CBOR segments under `oplog/` ([`crate::oplog_store`]; it was
+//! `log.json`, rewritten whole on every save, through 0.28.1). After each pass the live log is
+//! pruned ([`prune`]): superseded entries of the whole-record types become stubs and the segments
+//! holding them are rewritten.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -29,6 +34,11 @@ use serde::{Deserialize, Serialize};
 use weirdnet_net::user::NodeCert;
 use weirdnet_net::{Keypair, Multiaddr, Node, PeerId, PublicKey, WEIRDNET};
 use weirdnet_sync::{Device, DeviceClass, EpochKeys, LinkBundle, LogEntry, LogPage, RecordOptions, RecordValue, Roster, SyncState};
+
+use crate::oplog_store::SegmentStore;
+
+pub mod prune;
+pub use prune::Pruned;
 
 /// The sync type Ymir announces. It carries no records yet; the roster rides along with every
 /// pass.
@@ -169,7 +179,10 @@ pub struct Membership {
     voices_sync: std::sync::atomic::AtomicBool,
     /// Held across [`Membership::save`]: the sync loop, the control socket and link flows all
     /// save, and two saves at once must not interleave (an older snapshot written last).
-    saving: Mutex<()>,
+    /// The op log's segments on disk ([`crate::oplog_store`]); held across a save or a prune.
+    saving: Mutex<SegmentStore>,
+    /// Our last `applied/<peer>` record in [`SYNC_TYPE`] (its body and when), for [`Membership::tick`].
+    applied_sent: Mutex<Option<(std::time::Instant, String)>>,
     /// When each full device's wake cards were last pulled ([`WAKE_TYPE`]): every
     /// [`WAKE_PULL_EVERY`], since each type pulled is a sync session of its own.
     wake_pulled: Mutex<std::collections::HashMap<String, std::time::Instant>>,
@@ -197,7 +210,7 @@ fn user_from_seed(seed: &[u8]) -> Result<Keypair> {
     Ok(key)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     // A temporary name of its own per write: two writers of one file sharing `x.tmp` would
     // rename it away from each other ("writing x: No such file or directory", seen in p2).
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -223,16 +236,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Reloads the op log saved by [`Membership::save`], so our own sequence numbers carry on and
-/// conversations survive a restart.
-fn load_log(dir: &Path, st: &mut SyncState) {
-    let Ok(bytes) = std::fs::read(dir.join("log.json")) else { return };
-    let Ok(entries) = serde_json::from_slice::<Vec<LogEntry>>(&bytes) else {
-        tracing::warn!("log.json is unreadable; starting the op log empty");
-        return;
-    };
+/// Reloads the op log from its segments ([`crate::oplog_store`], importing `log.json` once),
+/// so our own sequence numbers carry on and conversations survive a restart, and restores the
+/// pruning watermark.
+fn load_log(dir: &Path, st: &mut SyncState) -> Result<SegmentStore> {
+    let (store, loaded) = SegmentStore::open(dir)?;
     let mut by_node: std::collections::BTreeMap<String, Vec<LogEntry>> = Default::default();
-    for e in entries {
+    for e in loaded.entries {
         by_node.entry(e.node_id.0.clone()).or_default().push(e);
     }
     for (node, ops) in by_node {
@@ -242,6 +252,8 @@ fn load_log(dir: &Path, st: &mut SyncState) {
         let c = st.log.contiguous(&node_id);
         st.log.set_cursor(&node_id, c);
     }
+    st.log.set_compaction(loaded.compaction);
+    Ok(store)
 }
 
 /// The stored voices are sealed records too, and their clips (up to 30 MiB) go chunked: the record cap is a
@@ -251,7 +263,7 @@ fn configure_voices(st: &mut SyncState) -> Result<()> {
     st.configure(VOICES_TYPE, RecordOptions { sealed: true, limits }).map_err(|e| anyhow!("voice records: {e}"))
 }
 
-fn ensure_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -375,13 +387,16 @@ impl Membership {
         st.configure(PLAN_TYPE, RecordOptions { sealed: true, ..Default::default() }).map_err(|e| anyhow!("plan records: {e}"))?;
         configure_voices(&mut st)?;
         configure_wake(&mut st)?;
+        // The log came with `st`; the segments here are only indexed, so a save adds what they lack.
+        let (store, _) = SegmentStore::open(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             node_key,
             state: Arc::new(Mutex::new(st)),
             context_sync: std::sync::atomic::AtomicBool::new(false),
             voices_sync: std::sync::atomic::AtomicBool::new(false),
-            saving: Mutex::new(()),
+            saving: Mutex::new(store),
+            applied_sent: Mutex::new(None),
             wake_pulled: Mutex::default(),
         })
     }
@@ -450,7 +465,7 @@ impl Membership {
         st.configure(PLAN_TYPE, RecordOptions { sealed: true, ..Default::default() }).map_err(|e| anyhow!("plan records: {e}"))?;
         configure_voices(&mut st)?;
         configure_wake(&mut st)?;
-        load_log(dir, &mut st);
+        let store = load_log(dir, &mut st)?;
         st.publish_device_key(now_ms()).map_err(|e| anyhow!("device key: {e}"))?;
         st.refresh_keys();
         Ok(Self {
@@ -459,7 +474,8 @@ impl Membership {
             state: Arc::new(Mutex::new(st)),
             context_sync: std::sync::atomic::AtomicBool::new(false),
             voices_sync: std::sync::atomic::AtomicBool::new(false),
-            saving: Mutex::new(()),
+            saving: Mutex::new(store),
+            applied_sent: Mutex::new(None),
             wake_pulled: Mutex::default(),
         })
     }
@@ -468,14 +484,21 @@ impl Membership {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes the roster and keys (and, the first time, the seed or credential and the node key).
+    /// Writes the roster and keys (and, the first time, the seed or credential and the node key),
+    /// and appends the op log entries no segment holds yet ([`crate::oplog_store`]).
     pub fn save(&self) -> Result<()> {
-        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         ensure_dir(&self.dir)?;
-        let (seed, user_key, roster, keys, log) = {
+        let (seed, user_key, roster, keys, fresh, compaction) = {
             let st = self.lock();
-            let entries: Vec<&LogEntry> = st.log.iter().collect();
-            (st.seed.clone(), st.user_key.encode_protobuf(), serde_json::to_vec_pretty(&st.roster)?, st.keys.export(), serde_json::to_vec(&entries)?)
+            (
+                st.seed.clone(),
+                st.user_key.encode_protobuf(),
+                serde_json::to_vec_pretty(&st.roster)?,
+                st.keys.export(),
+                store.pending(&st.log),
+                st.log.compaction().clone(),
+            )
         };
         match &seed {
             Some(seed) if !self.dir.join("seed").is_file() => write_private(&self.dir.join("seed"), seed)?,
@@ -491,8 +514,102 @@ impl Membership {
         }
         write_private(&self.dir.join("roster.json"), &roster)?;
         write_private(&self.dir.join("keys"), &keys)?;
-        write_private(&self.dir.join("log.json"), &log)?;
+        store.write_new(fresh)?;
+        store.save_compaction(&compaction)?;
+        if let Some((olds, ks)) = store.merge_plan() {
+            let entries = self.entries_of(&ks);
+            store.merge(&olds, entries)?;
+        }
         Ok(())
+    }
+
+    /// The log's current entries for `keys` (stubs where pruned), in order.
+    fn entries_of(&self, keys: &[(String, u64)]) -> Vec<LogEntry> {
+        let st = self.lock();
+        let want: std::collections::HashSet<&(String, u64)> = keys.iter().collect();
+        st.log.iter().filter(|e| want.contains(&(e.node_id.0.clone(), e.seq))).cloned().collect()
+    }
+
+    /// Bytes the op log takes on disk, and its segment count.
+    pub fn log_disk(&self) -> (u64, usize) {
+        let s = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        (s.bytes(), s.segments())
+    }
+
+    /// One pruning run on the live log ([`prune`]): superseded entries of the whole-record
+    /// types become stubs, and deleted voices go once every peer that holds them has applied
+    /// the delete and it is [`weirdnet_sync::TOMBSTONE_GC_MS`] old. The segments holding a new
+    /// stub are rewritten, then the watermark is saved.
+    pub fn prune(&self) -> Result<Pruned> {
+        self.prune_at(now_ms() as u64)
+    }
+
+    /// [`Membership::prune`] at `now_ms` (tests move the clock past the tombstone age).
+    pub fn prune_at(&self, now_ms: u64) -> Result<Pruned> {
+        let peers = self.voice_holders();
+        let mut store = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, rewrite, compaction) = {
+            let mut st = self.lock();
+            let out = prune::run(&mut st, &peers, now_ms);
+            let segs = store.holding(&out.stubbed);
+            let mut rewrite = Vec::new();
+            for (n, keys) in segs {
+                let want: std::collections::HashSet<(String, u64)> = keys.into_iter().collect();
+                rewrite.push((n, st.log.iter().filter(|e| want.contains(&(e.node_id.0.clone(), e.seq))).cloned().collect::<Vec<_>>()));
+            }
+            (out, rewrite, st.log.compaction().clone())
+        };
+        for (n, entries) in rewrite {
+            store.rewrite(&n, entries)?;
+        }
+        store.save_compaction(&compaction)?;
+        if !out.stubbed.is_empty() {
+            tracing::info!(stubs = out.stubbed.len(), bytes = out.bytes, tombstones = out.tombstones, "pruned the op log");
+        }
+        Ok(out)
+    }
+
+    /// The other active devices that hold the stored voices, each with what it last said it
+    /// applied of them (its `applied/<peer>` record, written by itself; `None` without one).
+    fn voice_holders(&self) -> Vec<(String, Option<prune::Applied>)> {
+        let me = self.peer_id().to_string();
+        let peers: Vec<String> = self.lock().roster.active().filter(|c| c.peer_id != me).map(|c| c.peer_id.clone()).collect();
+        let holders: Vec<String> = peers.into_iter().filter(|p| self.syncs_voices_with(p)).collect();
+        let st = self.lock();
+        holders
+            .into_iter()
+            .map(|p| {
+                let a = prune::applied_of(&st, &p);
+                (p, a)
+            })
+            .collect()
+    }
+
+    /// Publishes what this node has applied of the stored voices (`applied/<peer>` in
+    /// [`SYNC_TYPE`]) when it changed, at most every [`prune::APPLIED_EVERY`]: the evidence
+    /// another node needs before it drops a voice's tombstone. Only a node that holds voices
+    /// and has a peer to tell writes one.
+    fn publish_applied(&self) {
+        if !self.holds_voices() || self.voice_peers() == 0 {
+            return;
+        }
+        let me = self.peer_id().to_string();
+        let (body, ours) = {
+            let st = self.lock();
+            (prune::applied_now(&st), prune::applied_of(&st, &me))
+        };
+        let Ok(text) = serde_json::to_string(&body.types) else { return };
+        let mut sent = self.applied_sent.lock().unwrap_or_else(|e| e.into_inner());
+        let unchanged = ours.as_ref().is_some_and(|a| serde_json::to_string(&a.types).ok().as_deref() == Some(text.as_str()));
+        let recent = sent.as_ref().is_some_and(|(at, _)| at.elapsed() < prune::APPLIED_EVERY);
+        if unchanged || recent {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&body) else { return };
+        match self.write_record(SYNC_TYPE, &format!("{}{me}", prune::APPLIED_PREFIX), &bytes) {
+            Ok(()) => *sent = Some((std::time::Instant::now(), text)),
+            Err(e) => tracing::debug!("publishing what this node applied: {e:#}"),
+        }
     }
 
     /// Whether sync passes carry the stored voices (a node that holds a voice store).
@@ -875,6 +992,11 @@ impl Membership {
         }
         if let Err(e) = self.save() {
             tracing::warn!("saving the roster: {e}");
+        }
+        // After every pass (and so on the sync loop's schedule): tell peers what we applied, then prune.
+        self.publish_applied();
+        if let Err(e) = self.prune() {
+            tracing::warn!("pruning the op log: {e:#}");
         }
         reached
     }

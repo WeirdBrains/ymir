@@ -31,6 +31,16 @@ const CLIP: &str = "clip.";
 /// A deleted voice's clip record is overwritten with this (a record cannot be removed).
 const NO_CLIP: &[u8] = &[0];
 
+/// Whether `value` is the `meta.<id>` tombstone of voice `id` (op log pruning, `membership::prune`).
+pub(crate) fn is_tombstone(id: &str, value: &[u8]) -> bool {
+    serde_json::from_slice::<Envelope>(value).is_ok_and(|e| e.v == 1 && e.deleted && e.id == id)
+}
+
+/// Whether `value` is the marker a deleted voice's clip record is overwritten with.
+pub(crate) fn is_no_clip(value: &[u8]) -> bool {
+    value == NO_CLIP
+}
+
 /// The records of the `ymir.voices` type, by record id.
 pub trait Records: Send + Sync {
     fn ids(&self) -> Vec<String>;

@@ -45,6 +45,7 @@ semver.workspace = true
 sha2.workspace = true
 regex.workspace = true
 hex.workspace = true
+cbor4ii.workspace = true
 serde_bytes.workspace = true
 zeroize.workspace = true
 weirdnet-media.workspace = true

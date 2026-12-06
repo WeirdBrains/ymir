@@ -34,6 +34,7 @@ pub mod membership;
 pub mod mlx;
 pub mod model_node;
 pub mod models;
+pub mod oplog_store;
 pub mod paths;
 pub mod placement;
 pub mod pooled;

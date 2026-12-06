@@ -5932,9 +5932,9 @@ dependencies = [
 
 [[package]]
 name = "weirdnet-sync"
-version = "0.8.5"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6919d89ebe595683d01cb92b8e401ab402768aa08cbed4393bc33c27fd2bd55"
+checksum = "e8382721ccdbec2443e6ebeaf2e0caba031750db3201a61b7a0561ec3f0ea94f"
 dependencies = [
  "blake3",
  "cbor4ii",
@@ -6341,6 +6341,7 @@ dependencies = [
  "apple-native-keyring-store",
  "async-trait",
  "axum",
+ "cbor4ii",
  "chacha20poly1305",
  "chrono",
  "dirs",

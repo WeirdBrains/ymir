@@ -483,13 +483,14 @@ Decisions and deviations:
   client's failover try another inference node.
 - **`replicas`** is `sync.replicas`: the devices this node syncs voices with (inference nodes with the grant, and devices that
   hold the seed), not a count of nodes that answered the protocol; "stored on 2 of 3 nodes" is not built.
-- **A delete is a tombstone, not a removal from Weirdnet's log.** The local files are overwritten and unlinked as before and the
-  record is replaced by a tombstone and a one-byte clip, but weirdnet-sync keeps superseded entries (and the chunks of the old
-  clip) in each node's op log (`state/pool/log.json`), sealed under the roster's keys. Nodes that hold the type and the roster
-  seed can still read an old clip from a copy of that log. This is the same exposure as a deleted conversation, is listed under
-  Weirdnet requests, and is why `voice rm` is documented as not recalling a backup.
-- **Cost.** A clip is in the op log of every holder (and of any device that carries the type along), the log is written whole on
-  each sync pass, and a chunked record is read whole into memory when it is applied or published (at most 34 MiB at a time, one
+- **A delete is a tombstone, then pruned (W4, weirdnet-sync 0.8.7).** The local files are overwritten and unlinked as before and
+  the record is replaced by a tombstone and a one-byte clip. After the next sync pass each holder prunes its op log
+  (`membership::prune`): the old clip entry and the chunks only it used become stubs, and the segment files holding them are
+  rewritten, so the sealed clip leaves `state/pool/oplog/`. The tombstone itself goes once it is 90 days old and every other
+  device that holds voices has published (`applied/<peer>` in `ymir.pool`) that it applied it. A device that has not pruned yet,
+  or an older Ymir, still holds the old clip until it does, and a backup taken before is not recalled; `voice rm` says so.
+- **Cost.** A clip is in the op log of every holder (and of any device that carries the type along), written once to an
+  append-only segment (0.28.3; before, `log.json` was rewritten whole on each save, about 3.6 times the clip as JSON), and a chunked record is read whole into memory when it is applied or published (at most 34 MiB at a time, one
   at a time). With the defaults (32 voices, 256 MiB of clips) the log can reach a few hundred MiB; lower `max_total_mib` on a small
   node, or set `sync = false` there.
 - **`[voices] sync`** (default true) turns replication off on one node: it neither publishes nor takes records and does not serve
@@ -606,8 +607,8 @@ All additive and `#[non_exhaustive]`; nothing here blocks SV1 to SV3 (W1 and W2 
   between cert-only inference nodes over Weirdnet on 127.0.0.1. A full 30 MiB clip was not sent in a test.
 - **W4, `weirdnet-sync` (new, not blocking):** a way to drop superseded entries of a record (and the chunks of an overwritten
   chunked value) from the op log, so a deleted voice's clip does not stay in every holder's `state/pool/log.json`; and saving
-  the op log incrementally, so a sync pass does not rewrite every stored clip. Until then Ymir overwrites the clip record
-  with one byte and says so (SV3 as built).
+  the op log incrementally, so a sync pass does not rewrite every stored clip. **Done:** weirdnet-sync 0.8.7 stubs
+  (`prune_superseded`, `prune_tombstones`), adopted with Ymir's CBOR segments (`ymir_core::oplog_store`).
 
 ## Still open
 
