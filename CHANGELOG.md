@@ -12,14 +12,13 @@ All notable changes to Ymir are listed here. The format follows
   inference nodes. `ymirctl speak --voice-id NAME` finds a node that holds it (or `--node NODE`; also `ymirctl say
   --voice-stored NAME`); on the wire it is `/ymir/voices/1` `Op::Speak`, answered with the speech only. The node resolves
   the voice in memory into the inline clone, as for a local request; unknown, disabled and unfitting voices come back in the
-  store's words. One code path (`ymir_core::voices::speak`, over Ymir's `StoredVoice`) serves the control socket, the wire
-  and, once Weirdnet adds `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2), those too. New error codes
+  store's words. One code path (`ymir_core::voices::speak`, over Ymir's `StoredVoice`) serves the control socket, the wire,
+  infer/2 `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2). New error codes
   `guest-voice` and `voice-conflict`; the speech reply names the stored voice used.
 - Stored voices over infer/2 and the bridge (Weirdnet W1/W2): `/v1/audio/speech` takes `"voice": {"stored": "<id or
   name>"}`, and any pool client can send infer/2 `Voice::Stored`. The inference node resolves it from its own store, in
   memory, into the inline clone before a model node is asked, routes on the stored clip's needs, and notes the use in the
   voice's audit log; guests get `guest-voice`. An empty reference, or a stored voice with a clip of its own, is a 400.
-
 - The op log is pruned (weirdnet-sync 0.8.7): after every sync pass, superseded entries of the whole-record types
   (`ymir.voices`, `ymir.context`, `ymir.pool`) become stubs, with the chunks only they used, so a replaced or deleted
   voice's clip leaves the disk. A stored voice's tombstone goes after 90 days once every other device holding voices has
@@ -30,8 +29,10 @@ All notable changes to Ymir are listed here. The format follows
 - The op log is stored as append-only CBOR segments under `state/pool/oplog/` (crash-safe writes, the pruning watermark
   in `compaction.cbor`, small segments merged) instead of `log.json` rewritten whole on every save: a 32 MiB voice took
   120 MB of JSON, rewritten on each save, and now takes 34 MB once. An existing `log.json` is imported on first start and
-  then removed (not kept: it would hold every superseded value). An older Ymir started on that node afterwards finds no
-  `log.json` and pulls its op log back from your other devices.
+  then removed (not kept: it would hold every superseded value).
+- Rollback: a node rolled back to 0.28.1 or older finds no `log.json`, so it starts with an empty op log and re-pulls it
+  from your other devices (a lone node loses its synced records). Writes made before that pull may reuse sequence numbers
+  your other devices ignore.
 - weirdnet-sync 0.8.7.
 - weirdnet-agent 0.5.14, weirdnet-openai 0.2.6 and weirdnet-backends =0.4.16 (an unresolved stored voice is a 400,
   never the default voice).
