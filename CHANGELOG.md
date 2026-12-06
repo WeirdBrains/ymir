@@ -6,6 +6,8 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-06
+
 ### Added
 
 - Stored voices, SV4's Ymir side: a device that holds no voices (an app-only laptop, Bragi) speaks with one held by your
@@ -36,6 +38,7 @@ All notable changes to Ymir are listed here. The format follows
 - weirdnet-sync 0.8.7.
 - weirdnet-agent 0.5.14, weirdnet-openai 0.2.6 and weirdnet-backends =0.4.16 (an unresolved stored voice is a 400,
   never the default voice).
+- Upgrade note: on first start 0.29.0 moves the op log from log.json to segments (state/pool/oplog/) and prunes it; see Rollback above before going back to 0.28.1 or older
 
 ## [0.28.1] - 2026-12-02
 
