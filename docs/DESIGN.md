@@ -1014,6 +1014,22 @@ Gaps are listed in HANDOFF.md ("Gaps for the Weirdnet Lead"): launch settings fo
 (`-fa`, `--jinja`, `gpu_layers`, `idle_ttl`), MLX in `weirdnet-model`, `SearchHit` parameter counts,
 and a per-device owner role.
 
+#### From a model source (`[[model.source]]`, 2026-12-14)
+
+[docs/design/model-sources.md](design/model-sources.md). A model source serves models named
+`scheme:publisher/name@version`; Ymir knows no scheme itself. `[[model.source]]` in `node.toml` maps
+a scheme to a program that speaks a small JSON-lines protocol on stdio (`hello`, `resolve`, `fetch`
+with progress lines, errors with a code). `ymirctl models pull <reference>` runs it: the source
+resolves the reference to files and a provenance record it has verified (publisher, manifest id,
+version and an attestation opaque to Ymir), then fetches the files into a staging directory. Ymir
+checks the answer against the request, each file's name and size, and every SHA-256 (hashing files
+the source gave none for), places the model with `ModelStore::import_files` and keeps the
+provenance in its `provenance.json` (`origin = "source"`). `models pull` prints the source and
+`models list` shows `from <reference>`. The types (`ModelRef`, `ModelFile`, `Provenance`,
+`ResolvedModel`, the `ModelSource` trait, `ymir_core::model_source`) follow the model-source trait
+planned for `weirdnet-model`, so moving to it is a rename. With no source configured nothing routes
+there and every other pull is unchanged.
+
 #### Uploading a model trained elsewhere (`ymirctl models upload`, 2026-11-24)
 
 Slice U1 of [docs/design/model-upload.md](design/model-upload.md), local only. `ymirctl models upload FILE [--name ID]

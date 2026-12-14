@@ -343,7 +343,7 @@ pub fn provenance_for(artifact: &Artifact, spec: &ImportSpec) -> Provenance {
 
 /// Where a local import stages its copy: a directory next to the models directory (on the same
 /// disk, outside the store), else the system's temporary directory.
-fn staging_dir(models_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn staging_dir(models_dir: &Path) -> Result<PathBuf> {
     let name = models_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "models".into());
     let unique = format!(
         "local-{}-{}",

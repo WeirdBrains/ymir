@@ -6,6 +6,17 @@ All notable changes to Ymir are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Model sources: `ymirctl models pull scheme:publisher/name@version` pulls a model from a source named in `node.toml`
+  (`[[model.source]]`: a scheme, a command and its arguments). The source is a program speaking a small JSON-lines
+  protocol on stdio (handshake, resolve, fetch with progress, coded errors; docs/design/model-sources.md). It resolves
+  the reference to files and a provenance record it has verified; Ymir checks the files' names, sizes and SHA-256,
+  places the model in the store and records the provenance (publisher, manifest id, version, attestation) in its
+  `provenance.json`. `models pull` prints the source and `models list` shows `from <reference>`. The types and the
+  `ModelSource` trait (`ymir_core::model_source`) follow the model-source trait planned for `weirdnet-model`. With no
+  source configured, nothing changes.
+
 ## [0.29.0] - 2026-12-06
 
 ### Added

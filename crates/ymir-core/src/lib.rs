@@ -33,6 +33,7 @@ pub mod mcp_servers;
 pub mod membership;
 pub mod mlx;
 pub mod model_node;
+pub mod model_source;
 pub mod models;
 pub mod oplog_store;
 pub mod paths;

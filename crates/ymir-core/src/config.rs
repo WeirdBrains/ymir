@@ -291,6 +291,11 @@ pub struct ModelSection {
     /// Split models this node can lead (M7); each needs a group to be up before it answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split: Vec<crate::group::SplitModel>,
+    /// Model sources (`[[model.source]]`): programs that serve models named
+    /// `scheme:publisher/name@version` to `ymirctl models pull` (docs/design/model-sources.md).
+    /// None by default; with none, pulls work exactly as without this setting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<crate::model_source::SourceConfig>,
 }
 
 fn auto() -> String {
@@ -359,6 +364,7 @@ impl Default for ModelSection {
             models_dir: None,
             local: Vec::new(),
             split: Vec::new(),
+            source: Vec::new(),
         }
     }
 }
@@ -1012,6 +1018,7 @@ impl NodeConfig {
             }
         }
         crate::mcp_servers::validate(&self.inference.agent.mcp)?;
+        crate::model_source::validate(&self.model.source)?;
         self.validate_splits()?;
         crate::rollout::validate(&self.inference.rollout).context("[[inference.rollout]]")?;
         parse_duration(&self.inference.standin_after).context("inference.standin_after")?;
