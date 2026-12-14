@@ -69,6 +69,9 @@ pub const RUN_HOLDER: &str = "ymir-train ";
 /// The holder name for a reservation taken by hand (`ymirctl train reserve`).
 pub const OPERATOR: &str = "operator";
 
+/// [`TrainSection::auto_resume_after_secs`] when unset.
+pub const DEFAULT_AUTO_RESUME_AFTER_SECS: u64 = 300;
+
 /// `[train]` in node.toml.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrainSection {
@@ -99,6 +102,16 @@ pub struct TrainSection {
     /// last checkpoint. Off unless set: a node that serves the pool trains only when asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume: bool,
+    /// Carry on training jobs by itself (see [`crate::train_runner`]): `ymird` resumes a job
+    /// nobody is running, in-process, after every check `ymirctl train resume` makes. Off unless
+    /// set; other nodes' jobs also need `resume`. It never takes a job's last attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resume: bool,
+    /// With `auto_resume`: seconds a lapsed lease (past the job's takeover wait) or a new job
+    /// nobody claimed waits before this node takes it, and the first back-off after this node
+    /// failed a job (doubling each time, up to 6 hours). Default 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume_after_secs: Option<u64>,
 }
 
 impl TrainSection {
@@ -107,6 +120,10 @@ impl TrainSection {
     }
 
     /// Where runs keep their work.
+    pub fn auto_resume_after_secs(&self) -> u64 {
+        self.auto_resume_after_secs.unwrap_or(DEFAULT_AUTO_RESUME_AFTER_SECS)
+    }
+
     pub fn work_dir(&self, paths: &Paths) -> PathBuf {
         self.work_dir.clone().unwrap_or_else(|| paths.state().join("train"))
     }

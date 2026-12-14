@@ -59,6 +59,7 @@ pub enum TrainCmd {
     Jobs,
     /// Carry a job on from its last checkpoint on this node: one that failed with a retry left, was
     /// lost, or (after `job unpause`) was paused. Another node's job needs `[train] resume = true`.
+    /// A node with `[train] auto_resume = true` does this by itself for stalled jobs.
     /// Checked before the claim, so a refusal spends no attempt: this node's GPU free and its
     /// reservation possible, and the job's hardware needs (`train jobs` shows them) covered.
     Resume {

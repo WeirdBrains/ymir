@@ -281,8 +281,18 @@ build ([`packaging/engines/llama.cpp.toml`](../../packaging/engines/llama.cpp.to
   is the fallback when Weirdnet is off or this box's `ymird` isn't reachable. `LocalBlobs` keeps bundles on the node
   (hard links where possible); on Weirdnet `ymird` fetches a job's dataset and checkpoint from their holders over
   `/ymir/blobs/1` ([`crates/ymir-core/src/blobs_net.rs`](../../crates/ymir-core/src/blobs_net.rs)), checks them
-  against their manifests, and adds itself to the checkpoint's holders on resume. Not yet: a node taking over stalled
-  jobs by itself (`train resume JOB` is run by hand).
+  against their manifests, and adds itself to the checkpoint's holders on resume.
+- *Taking over by itself* ([`crates/ymir-core/src/train_runner.rs`](../../crates/ymir-core/src/train_runner.rs)). With
+  `[train] auto_resume = true` (off by default, set per node; other nodes' jobs also need `resume = true`), `ymird`
+  watches the board (`JobBoard::watch_every`) and resumes in-process a job nobody is running: queued past its
+  back-off, or running under a lease that lapsed past the job's takeover wait. `ymird` owns the claim, the
+  reservation and the trainer, so nothing depends on a `ymirctl` staying up, and every check of `train resume`
+  applies before the claim (base, trainer build, needs, GPU lock, sole server). To keep a node that flaps from burning
+  a job's attempts: a lapse, or a new job nobody claimed, waits `auto_resume_after_secs` (default 300) more before
+  this node takes it, a job this node failed waits that long again, doubled each time up to 6 hours, and the runner
+  never takes a job's last attempt (left for `train resume JOB` by hand). One job at a time; stopping `ymird` stops
+  the trainer and lets the claim go. A checkpoint is held by the node that wrote it until another resumes from it:
+  if that node is gone for good, the job can't be carried on from it (the fetch fails and the attempt is spent).
 - *Needs* ([`crates/ymir-core/src/train_needs.rs`](../../crates/ymir-core/src/train_needs.rs)). `train run --job`
   records the job's `needs`: `--needs-gpu-mb` and `--needs-disk-mb` when given, otherwise a deliberately high
   estimate from the trained file's size (llama-finetune trains the whole model in F32, then extracts the LoRA): GPU
@@ -312,6 +322,8 @@ build ([`packaging/engines/llama.cpp.toml`](../../packaging/engines/llama.cpp.to
   that fetches the dataset and checkpoint over `/ymir/blobs/1`),
   [`train_busy.rs`](../../crates/ymir-testkit/tests/train_busy.rs) (a busy GPU leaves the job queued with no attempt spent; a
   reservation refused after the claim fails with a retry; needs that don't fit are refused before the claim),
+  [`train_auto_resume.rs`](../../crates/ymir-testkit/tests/train_auto_resume.rs) (three model nodes, two opted in: when
+  the one running the job goes down, an opted-in one runs it again, and the node that didn't opt in never claims) and
   [`train_dead_driver.rs`](../../crates/ymir-testkit/tests/train_dead_driver.rs) (a killed driver loses its claim and its
   reservation, and `train resume` carries the job on) and
   [`train_isolation.rs`](../../crates/ymir-testkit/tests/train_isolation.rs) (a cert-only model node takes part in the

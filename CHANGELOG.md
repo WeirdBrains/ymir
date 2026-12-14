@@ -20,6 +20,10 @@ All notable changes to Ymir are listed here. The format follows
   them Ymir records a conservative estimate from the base file and dataset sizes. `train resume` and `ymird`'s claim
   vote refuse a node whose free GPU memory (counting what unloading its models frees) or disk under the train
   directory is too small, with the reason.
+- Training jobs: `[train] auto_resume = true` in node.toml (off by default; other nodes' jobs also need `resume = true`)
+  makes `ymird` resume a stalled job by itself, in-process, after every check `train resume` makes. A lapse or an
+  unclaimed new job waits `auto_resume_after_secs` (default 300) more, a job the node failed waits that long again,
+  doubled each time up to 6 hours, and a job's last attempt is left for `train resume JOB`.
 
 ### Fixed
 

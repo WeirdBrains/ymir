@@ -753,6 +753,24 @@ impl Daemon {
                 }
             }));
         }
+        // `[train] auto_resume`: carry on stalled jobs here, in-process (training plan P3b).
+        if cfg.train.auto_resume {
+            let net = network.as_ref();
+            match (model_node.is_some(), net.and_then(|n| n.jobs.clone()), net.and_then(|n| n.blobs.clone())) {
+                (true, Some(board), Some((blobs, fetch))) => {
+                    let ctx = crate::train_job::Ctx {
+                        store: board.clone(),
+                        blobs,
+                        me: net.map(|n| n.membership.peer_id().to_string()).unwrap_or_default(),
+                        fetch: Some(fetch),
+                    };
+                    tasks.push(tokio::spawn(crate::train_runner::run(paths.clone(), cfg.clone(), board, ctx, stop_rx.clone())));
+                }
+                _ => tracing::warn!(
+                    "[train] auto_resume needs the model role and the synced job board (Weirdnet on, a device identity); not carrying on jobs"
+                ),
+            }
+        }
         let handler = Arc::new(ControlHandler {
             voice_net,
             node: name.clone(),

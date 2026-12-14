@@ -1095,7 +1095,9 @@ resume = true`, on another with the same base revision and trainer build. On Wei
 `weirdnet-agent` 0.5.14's `jobs` board (`ymir_core::train_board`), the default whenever `ymird` is on Weirdnet; off it, a
 one-node file store keeps it. A job records its GPU memory and disk `needs` (given, or a conservative estimate from the
 base file) and a node refuses to claim one it can't fit; a busy node spends no attempt, and `ymird` drops the claim
-and the reservation of a `ymirctl` that died (2026-12-14). See [training.md](design/training.md).
+and the reservation of a `ymirctl` that died (2026-12-14). With `[train] auto_resume = true` (off by default) a node's
+`ymird` also resumes a stalled job by itself, in-process, after the same checks, with a back-off so a flapping node
+doesn't burn attempts and never on a job's last attempt (`ymir_core::train_runner`). See [training.md](design/training.md).
 
 ### LoRA adapters on a loaded base (training plan P4a, 2026-11-23)
 
@@ -1996,6 +1998,8 @@ port = 8484                          # always 127.0.0.1; there is no address set
 # trainer = "/path/to/scripts/trainer.py"  # speaks Ymir's trainer interface (docs/design/training.md)
 # build = "b12628"                   # the llama.cpp build it must report; any other is refused
 # resume = false                     # carry on other nodes' training jobs from their checkpoints (P3b)
+# auto_resume = false                # ymird takes over stalled jobs by itself (needs resume for others' jobs)
+# auto_resume_after_secs = 300       # extra wait after a lapse, and the first back-off after a failure
 # [train.env]
 # YMIR_TRAINER_PYTHON = "/opt/ymir-trainer/bin/python"  # a venv with scripts/trainer-requirements.txt
 # YMIR_LLAMA_FINETUNE = "/opt/ymir-trainer/llama-finetune"  # scripts/engine.py build --trainer

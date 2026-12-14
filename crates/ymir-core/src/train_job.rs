@@ -885,6 +885,15 @@ pub async fn start(
     cancel: &mut (dyn std::future::Future<Output = ()> + Send + Unpin),
     on: &mut (dyn FnMut(JobUpdate) + Send),
 ) -> Result<(String, RunRecord)> {
+    let id = post(paths, cfg, ctx, spec, policy).await?;
+    on(JobUpdate::Posted { job: id.clone() });
+    let record = resume(paths, cfg, ctx, &id, spec.force, spec.keep_full, cancel, on).await?;
+    Ok((id, record))
+}
+
+/// Posts `spec` as a resumable job owned by this device, queued for whichever node claims it
+/// (this one with [`resume`], or one that carries jobs on by itself: [`crate::train_runner`]).
+pub async fn post(paths: &Paths, cfg: &NodeConfig, ctx: &Ctx, spec: &RunSpec, policy: JobPolicy) -> Result<String> {
     let (_, version) = train::check_trainer(&cfg.train).await?;
     if !version.checkpoints() {
         bail!("the trainer speaks interface {}; a resumable job needs interface {}", version.interface, train::CHECKPOINT_INTERFACE);
@@ -945,9 +954,7 @@ pub async fn start(
         not_before_ms: 0,
     };
     ctx.store.post(job)?;
-    on(JobUpdate::Posted { job: id.clone() });
-    let record = resume(paths, cfg, ctx, &id, spec.force, spec.keep_full, cancel, on).await?;
-    Ok((id, record))
+    Ok(id)
 }
 
 /// Claims job `id` and runs it on this node from its last checkpoint (or from the start).
