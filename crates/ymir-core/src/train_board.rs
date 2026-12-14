@@ -65,7 +65,7 @@ impl BoardJobStore {
     }
 
     /// Lets go of every claim whose driver has gone silent: no renewal, checkpoint or other
-    /// call for a few renewal periods (at least [`MIN_IDLE`]). The board's claim renews itself
+    /// call for a few renewal periods (at least 3 s). The board's claim renews itself
     /// in this daemon whatever its driver does, so without this a `ymirctl train run --job`
     /// that was killed would hold its job until `ymird` stops. A dropped claim releases its
     /// lease; the job stays running in the log, stalled, until a node takes it over. Returns
