@@ -331,3 +331,19 @@ async fn bad_fetches_place_nothing() {
         assert!(left.iter().all(|n| n == "models"), "{left:?}");
     }
 }
+
+#[tokio::test]
+async fn a_gguf_version_with_other_files_places_only_the_gguf() {
+    let (_d, store) = store();
+    let mut fake = Fake::new(Fault::None);
+    fake.files.push(("config.json".into(), br#"{"architectures":["LlamaForCausalLM"]}"#.to_vec()));
+    fake.files.push(("README.md".into(), b"# tiny\n".to_vec()));
+    let p = pull(&store, &fake, &r("example:alice/tiny@3"), None, &quiet).await.unwrap();
+    assert!(p.path.is_file() && p.path.extension().is_some_and(|e| e == "gguf"), "{}", p.path.display());
+    let files = &p.model.provenance.as_ref().unwrap().files;
+    assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["tiny-Q8_0.gguf"]);
+    assert_eq!(placed_files(&p.resolved).len(), 1);
+    let again = pull(&store, &fake, &r("example:alice/tiny@3"), None, &quiet).await.unwrap();
+    assert!(again.already);
+    assert_eq!(*fake.fetches.lock().unwrap(), 1);
+}

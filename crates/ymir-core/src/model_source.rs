@@ -480,14 +480,22 @@ pub async fn pull(
     Ok(Pulled { id, resolved, record, model, path, already: false })
 }
 
+/// The files of m the store places: only the .gguf files when there are any (the store takes
+/// GGUF files alone), otherwise all of them.
+pub fn placed_files(m: &ResolvedModel) -> Vec<&ModelFile> {
+    let is_gguf = |f: &&ModelFile| f.path.to_ascii_lowercase().ends_with(".gguf");
+    if m.files.iter().any(|f| is_gguf(&f)) { m.files.iter().filter(is_gguf).collect() } else { m.files.iter().collect() }
+}
+
 /// Whether a stored model holds exactly the files of `m`, from the same reference.
 fn same_model(stored: &StoredModel, m: &ResolvedModel) -> bool {
     let Some(p) = &stored.provenance else { return false };
     let Some(rec) = source_of(p) else { return false };
-    if rec.reference != m.reference.to_string() || p.files.len() != m.files.len() {
+    let placed = placed_files(m);
+    if rec.reference != m.reference.to_string() || p.files.len() != placed.len() {
         return false;
     }
-    m.files.iter().all(|f| {
+    placed.iter().all(|f| {
         p.files.iter().any(|g| g.path == f.path && g.size == f.size && f.sha256.is_none_or(|s| g.sha256.eq_ignore_ascii_case(&hex::encode(s))))
     })
 }
@@ -504,7 +512,11 @@ async fn place(
     let total = m.total_size();
     progress(Stage::Fetching, 0, total);
     source.fetch(m, staging, &|done, all| progress(Stage::Fetching, done, all)).await.with_context(|| format!("fetching {want}"))?;
-    let files = check_fetched(staging, m, progress).await?;
+    let mut files = check_fetched(staging, m, progress).await?;
+    // The store takes GGUF files alone, so a GGUF version places only its .gguf files; the
+    // rest (config.json, README.md, ...) are checked like the others and then left out.
+    let placed: Vec<&str> = placed_files(m).iter().map(|f| f.path.as_str()).collect();
+    files.retain(|f| placed.contains(&f.path.as_str()));
     let provenance = provenance_for(want, m);
     let (store2, staging2, id2) = (store.clone(), staging.to_path_buf(), id.to_string());
     let imported = tokio::task::spawn_blocking(move || store2.import_files(&staging2, &files, &provenance, &id2, false, &mut |_| true))
