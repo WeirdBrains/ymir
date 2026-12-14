@@ -1075,8 +1075,9 @@ versions and canary shares.
 `ymirctl train run --job` (P3b, 2026-11-25) makes the run a resumable job: trainer interface 2 checkpoints after each
 epoch, and the job record (`ymir_core::train_job`: a lease with a fencing term, attempts, back-off, the last
 checkpoint's content root) lets `ymirctl train resume JOB` carry it on from there, on this node or, with `[train]
-resume = true`, on another with the same base revision and trainer build. The record is kept on the node until
-`weirdnet-agent` 0.6.0's synced job record replaces the stand-in; see [training.md](design/training.md).
+resume = true`, on another with the same base revision and trainer build. On Weirdnet the record is synced on
+`weirdnet-agent` 0.5.14's `jobs` board (`ymir_core::train_board`), the default whenever `ymird` is on Weirdnet; off it, a
+one-node file store keeps it. See [training.md](design/training.md).
 
 ### LoRA adapters on a loaded base (training plan P4a, 2026-11-23)
 

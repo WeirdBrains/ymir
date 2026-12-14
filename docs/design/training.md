@@ -1,11 +1,12 @@
 # Training and fine-tuning around Ymir: implementation plan
 
-Status: plan, updated 2026-11-24. P1 is built (`ymirctl batch --jsonl` and `ymirctl eval`, the teacher
+Status: plan, updated 2026-12-14. P1 is built (`ymirctl batch --jsonl` and `ymirctl eval`, the teacher
 license from the Hub or the pool catalog, and seed prompts from sources, 2026-11-25); only a synced job record is left. P4a (LoRA adapters on a loaded
 base) is built. P2 (consented conversation export) is built on the Ymir side. P3a (one run on one node) is built and
 tested against a mock trainer; no real run has been made. P4b (versioned rollout, canary and rollback) is built and
-tested against mock models. P3b's Ymir side is built (2026-11-25: checkpoints, trainer interface 2, resumable jobs on a
-local stand-in for the synced job record); the synced record itself waits for `weirdnet-agent` 0.6.0. This document turns the four training proposals in the
+tested against mock models. P3b is built (checkpoints, trainer interface 2, resumable jobs), and its job record is synced:
+`ymird` keeps it on `weirdnet-agent` 0.5.14's `jobs` board whenever it is on Weirdnet, and moves datasets and checkpoints between
+nodes over `/ymir/blobs/1`; like P3a it is tested against a mock trainer only. This document turns the four training proposals in the
 white paper's "Training and fine-tuning (proposal)" section
 ([`docs/whitepaper/sections/10-training.tex`](../whitepaper/sections/10-training.tex)) into work items, maps each onto the modules
 that exist today, and sets the order. The order below was confirmed by the project lead on 2026-11-22, and
@@ -90,7 +91,8 @@ infer/2 (`Request.seed`, `sampling`, `response_format`, `wait_for_model` exist i
 
 **Needed from Weirdnet.** Skipping the answer cache over infer/2: done (`Request::cache`, `weirdnet-agent`
 0.5.1; `weirdnet-semcache` 0.2.1 `get_rev`/`put_rev`; `weirdnet-openai` 0.2.1 `cache` / `x-weirdnet-cache`). Later: the synced job record
-for batch hand-off (`weirdnet-agent`, already planned), which replaces `--resume`.
+for batch hand-off, which replaces `--resume`: `weirdnet-agent`'s `jobs` board exists and training jobs use it (P3b), but batch
+doesn't yet.
 
 **Data and compute.** Seed prompts from the operator. Compute is the existing pool at `batch` priority; no new
 hardware. Thousands of prompts are an overnight job on a few nodes.
@@ -164,8 +166,8 @@ same `train::run` in process, so the run reserves the node through that `ymird` 
 run's lines back. Closing the stream (Ctrl-C) cancels the run and frees the GPU. node.toml is never edited over the
 network: `--add` is refused with `--node`, `--from` names a GGUF inside the node's models directory, and the
 adapter is served with `ymirctl models adapter serve ID --base BASE --node X`. One run per node at a time (the run's
-lock). The run lives as long as the caller's stream: a job record synced across devices, so a run outlives the
-caller and resumes on another node, is P3b and waits for `weirdnet-agent`'s synced job record (not published).
+lock). The run lives as long as the caller's stream; a run that outlives the caller and can be carried on by another
+node is a P3b job (`train run --job`, below), whose record is synced across devices.
 
 What a run does: checks the trainer's interface and its build against `[train] build`, and refuses any other. It
 takes only a dataset with its manifest (P1's `ymir-dataset/1`, whose teacher license must be known unless
@@ -237,9 +239,9 @@ build ([`packaging/engines/llama.cpp.toml`](../../packaging/engines/llama.cpp.to
   [`crates/ymir-testkit/tests/p3a_llamacpp.rs`](../../crates/ymir-testkit/tests/p3a_llamacpp.rs) (`ymirctl train run`
   through the real wrapper). Linux CI runs both. No model has been trained with it.
 
-**P3b, Ymir side (2026-11-25).** Built on a stand-in for the synced record, so it works on one node now and across
-nodes once `weirdnet-agent` 0.6.0's `jobs` (requested 2026-11-25; the lead's plan: `JobRecord<P>` over
-`weirdnet-sync` 0.8's job log and majority-vote leases) replaces it.
+**P3b (2026-11-25, synced 2026-11-26).** Built first on a one-node stand-in, then moved onto the synced record:
+`weirdnet-agent`'s `jobs` feature (asked for on 2026-11-25 as part of 0.6.0; Ymir now runs it from `weirdnet-agent`
+0.5.14, per Cargo.lock), a `JobBoard<P>` of `JobRecord<P>` over `weirdnet-sync`'s op log with majority-vote leases.
 - *llama.cpp at the pin has no checkpoints.* `examples/training/finetune.cpp` at b12628 loops `llama_opt_epoch` over
   the epochs and calls `llama_model_save_to_file` once at the end; nothing saves the optimizer's state, and
   `llama_opt_epoch` doesn't shuffle. The learning rate is constant unless `-lr-min` is given (Ymir doesn't). So
@@ -263,17 +265,34 @@ nodes once `weirdnet-agent` 0.6.0's `jobs` (requested 2026-11-25; the lead's pla
   file in the models directory, the adapter id free, and `[train] resume = true` for another node's job. A lapsed
   lease can be taken over after 5 minutes, so a network blip doesn't move a multi-GB job. `train jobs` and
   `train job pause|unpause|cancel` (owner only) manage them.
-- *Stand-ins.* `JobStore` is the API asked of `weirdnet-agent` 0.6.0; `FileJobStore` keeps it in
-  `state/train/jobs/` on one node with the same semantics, and `LocalBlobs` keeps bundles in `state/train/blobs/`
-  (hard links where possible). Swapping in the synced record and a blob fetch from the holders over Weirdnet is the
-  remaining step; nothing else changes. Not yet: a node taking over stalled jobs by itself (it will watch the synced
-  record), and hardware checks beyond the base and trainer (`needs` is recorded, not enforced).
+- *Job stores.* `JobStore` is Ymir's interface to the record. `BoardJobStore`
+  ([`crates/ymir-core/src/train_board.rs`](../../crates/ymir-core/src/train_board.rs)) implements it on the board's
+  `JobBoard<TrainJob>`: each job is signed events of record type `ymir.train` in the user's op log, synced like any
+  other record, and claims are majority-vote leases among devices with the job role (`ymir.model`). A model node votes on
+  claims once its grant includes `ymir.train`. It is the default store: `ymird` opens the board at start whenever it is
+  on Weirdnet (the device has an identity from `ymirctl pool init` or a link, and `[network] enabled`, on by
+  default, isn't turned off), and `ymirctl train run --job`, `jobs`, `resume`, `job` and `status` reach it through
+  `ymird`'s control socket (`ControlJobStore`, [`crates/ymir-core/src/train_jobs_ctl.rs`](../../crates/ymir-core/src/train_jobs_ctl.rs)),
+  claiming as the device's peer id. `FileJobStore` (files under the train work directory, same semantics, one node)
+  is the fallback when Weirdnet is off or this box's `ymird` isn't reachable. `LocalBlobs` keeps bundles on the node
+  (hard links where possible); on Weirdnet `ymird` fetches a job's dataset and checkpoint from their holders over
+  `/ymir/blobs/1` ([`crates/ymir-core/src/blobs_net.rs`](../../crates/ymir-core/src/blobs_net.rs)), checks them
+  against their manifests, and adds itself to the checkpoint's holders on resume. Not yet: a node taking over stalled
+  jobs by itself (`train resume JOB` is run by hand), and hardware checks beyond the base and trainer (`needs` is
+  recorded, not enforced).
 - Tests: [`crates/ymir-testkit/tests/p3b.rs`](../../crates/ymir-testkit/tests/p3b.rs) (two node homes sharing the
   stand-in stores: a job lost after epoch 1 is refused by a node with another base revision or without `resume`,
   then carried on from epoch 1's checkpoint by one with them; Ctrl-C pauses; a run that loses its lease stops and
   writes nothing over the new holder; an interface 1 trainer can't run a job; the `ymirctl` commands), the store's
   unit tests (fencing, takeover wait, back-off, attempts, owner operations, candidates, blob hashes) and
-  `scripts/test_trainer.py` (per-epoch checkpoints, resume and its refusals).
+  `scripts/test_trainer.py` (per-epoch checkpoints, resume and its refusals). On the synced board:
+  [`train_board.rs`](../../crates/ymir-testkit/tests/train_board.rs) (three linked devices carry a job through
+  `BoardJobStore`, with the same scenario on `FileJobStore`), p3b.rs's synced-board scenario,
+  [`train_daemon.rs`](../../crates/ymir-testkit/tests/train_daemon.rs) (two `ymird`s; `train run --job` over the
+  control socket), [`train_blobs.rs`](../../crates/ymir-testkit/tests/train_blobs.rs) (a resume on another machine
+  that fetches the dataset and checkpoint over `/ymir/blobs/1`) and
+  [`train_isolation.rs`](../../crates/ymir-testkit/tests/train_isolation.rs) (a cert-only model node takes part in the
+  board but can't open sealed conversations).
 
 **Work, in two parts.**
 - **P3a, one node, no hand-off.** `ymirctl train reserve --node X` drains the node, unloads its models, and
@@ -291,7 +310,7 @@ nodes once `weirdnet-agent` 0.6.0's `jobs` (requested 2026-11-25; the lead's pla
 
 **Needed from Weirdnet.** A node reservation in the `weirdnet-backends` node protocol and supervisor: done in 0.4.3
 (approved by Michael 2026-11-24; `Supervisor::reserve`/`release`, node/1 `Reserve`/`Release`, `Capability::reserved`).
-The synced job record and hand-off (`weirdnet-agent`). Checkpoint transfer as content roots (`weirdnet-net`, exists).
+The synced job record: done (`weirdnet-agent`'s `jobs`, used from 0.5.14). Checkpoint transfer as content roots (`weirdnet-net`, exists).
 
 **Data and compute.** QLoRA of a 7B to 8B model fits in roughly 10 to 16 GB of GPU memory; LoRA in 16-bit needs
 about 20 to 24 GB; hours per run for tens of thousands of rows. Disk: the base model plus a few hundred MB of
@@ -417,8 +436,8 @@ serve it as an adapter, and score it against the base through the pool.
 4. **P3a: reserve a node and run the external trainer on it, one node, no hand-off.** Built (2026-11-24) on the
    `weirdnet-backends` 0.4.3 reservation, tested with a mock trainer; each run on a serving node needs the lead's OK.
 5. **P4b: versions, canary weights and rollback**, gated by P1's eval. Built (2026-11-24) against mock models.
-6. **P3b: synced training job record and checkpoint resume.** Ymir side built (2026-11-25) on a local stand-in; the
-   synced record waits for `weirdnet-agent` 0.6.0's `jobs`.
+6. **P3b: synced training job record and checkpoint resume.** Built (2026-11-25, synced 2026-11-26) on
+   `weirdnet-agent` 0.5.14's `jobs` board, tested with a mock trainer.
 7. Optional, later: two-node data-parallel LoRA over a private link (10 Gb/s or faster), never over Weirdnet. Designed
    (2026-11-25, above); waits on a second trainer and a node pair.
 
