@@ -23,6 +23,7 @@ mod local;
 mod plan;
 mod remote;
 pub mod rollout;
+mod source;
 mod upload;
 mod upload_rollout;
 
@@ -45,7 +46,8 @@ pub enum ModelsCmd {
     /// Search the Hugging Face Hub for GGUF, MLX and (where vLLM can run) safetensors models, with a fit verdict for this node.
     Search(SearchArgs),
     /// Download a model into this node's model directory and print its `[[model.local]]` entry:
-    /// a Hub repo (`owner/name`) or a catalog id (`ymirctl models catalog`).
+    /// a Hub repo (`owner/name`) or a catalog id (`ymirctl models catalog`), or
+    /// `scheme:publisher/name@version` from a model source in node.toml (`[[model.source]]`).
     Pull(PullArgs),
     /// The models weirdnet-model ships pinned entries for (chat, embedding, transcription and
     /// text-to-speech), with engine, size, license and what each speaker does.
@@ -144,7 +146,8 @@ pub struct SearchArgs {
 
 #[derive(Args, Debug)]
 pub struct PullArgs {
-    /// The Hub repo, `owner/name`, or a catalog id such as `kokoro-82m` (`ymirctl models catalog`).
+    /// The Hub repo, `owner/name`, or a catalog id such as `kokoro-82m` (`ymirctl models catalog`),
+    /// or `scheme:publisher/name@version` when node.toml has a `[[model.source]]` for the scheme.
     pub repo: String,
     /// Accept a restricted model's license by name, after reading it: `fish-audio-community` for
     /// Fish Audio Drama 3. Without it such a model is refused before anything is downloaded.
@@ -246,6 +249,12 @@ pub async fn run(paths: &Paths, out: &mut dyn Write, input: &mut dyn BufRead, cm
             Some(node) => rollout::run_remote(paths, out, &node, cmd, !no_persist).await,
             None => rollout::run(paths, out, cmd).await,
         };
+    }
+    // A model source in node.toml takes references with its scheme; nothing else comes here.
+    if let ModelsCmd::Pull(a) = &cmd
+        && let Some((source, want)) = source::route(paths, &a.repo)?
+    {
+        return source::pull(paths, out, a, source, want).await;
     }
     let node = match &cmd {
         ModelsCmd::Search(a) => a.node.node.clone(),
@@ -866,7 +875,16 @@ fn list(ctx: &Ctx, out: &mut dyn Write) -> Result<()> {
         };
         let kind = if e.kind == local::Kind::Mlx { "mlx" } else { "gguf" };
         let shards = if e.paths.len() > 1 { format!(" ({} files)", e.paths.len()) } else { String::new() };
-        writeln!(out, "  {:<40} {kind:<5} {:>10}{shards}  {state}", e.id, gib(e.size))?;
+        let from = e.stored.as_ref().and_then(source::shown).map(|r| format!("  from {r}")).unwrap_or_default();
+        writeln!(out, "  {:<40} {kind:<5} {:>10}{shards}  {state}{from}", e.id, gib(e.size))?;
+    }
+    // Directories from a model source (safetensors or MLX), which the list above leaves out.
+    let dirs: Vec<_> = ctx.store.dir_models().into_iter().filter_map(|m| source::shown(&m).map(|r| (m, r))).collect();
+    if !dirs.is_empty() {
+        writeln!(out, "From model sources:")?;
+        for (m, r) in dirs {
+            writeln!(out, "  {:<40} {:<5} {:>10}  from {r}", m.id, format!("{:?}", m.layout).to_ascii_lowercase(), gib(m.size))?;
+        }
     }
     Ok(())
 }

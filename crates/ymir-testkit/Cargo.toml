@@ -1,6 +1,6 @@
 [package]
 name = "ymir-testkit"
-description = "Test support for Ymir: a mock llama-server, a mock trainer and the end-to-end tests. Never shipped."
+description = "Test support for Ymir: a mock llama-server, a mock trainer, a mock model source and the end-to-end tests. Never shipped."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,6 +27,11 @@ test = false
 [[bin]]
 name = "ymir-mock-trainer"
 path = "src/bin/ymir-mock-trainer.rs"
+test = false
+
+[[bin]]
+name = "ymir-mock-source"
+path = "src/bin/ymir-mock-source.rs"
 test = false
 
 [dependencies]
