@@ -1,8 +1,8 @@
 # Audio through Ymir: speech out, and audio processing
 
-Status: design, 2026-11-27 (Michael, t75u: "support for transcripts to audio and for audio processing"). Milestones
+Status: design, 2026-11-27 (the project lead, t75u: "support for transcripts to audio and for audio processing"). Milestones
 1 to 10 were built on 2026-11-27, against mocks only (see "What was built" under "Milestones"), speech out included, on
-`weirdnet-backends` 0.4.10. Milestone 11 (real runs on m1/m2) and 12 (later) remain.
+`weirdnet-backends` 0.4.10. Milestone 11 (real runs on spark-1/spark-2) and 12 (later) remain.
 "What exists" below is the state before them. It builds on the transcription route of video milestone 2 (`5b77934`, in v0.23.0) and needs new Weirdnet crate
 versions for speech out; what Ymir can build before them is listed under "Milestones". Read
 [video.md](video.md) first (limits are reported, never defaulted; the hardened ffmpeg rules) and [DESIGN.md](../DESIGN.md),
@@ -10,7 +10,7 @@ versions for speech out; what Ymir can build before them is listed under "Milest
 
 ## Decisions (2026-11-27)
 
-- **Four target speech models**, chosen by Michael: Qwen3-TTS, Kokoro-82M, VoxCPM2 and Fish Audio Drama 3. Others that
+- **Four target speech models**, chosen by the project lead: Qwen3-TTS, Kokoro-82M, VoxCPM2 and Fish Audio Drama 3. Others that
   the same engines serve (ZONOS3-Mini, CosyVoice3, Voxtral TTS) need no new design, only a catalog entry and a
   compatibility row.
 - **The role is `speak`**, beside `transcribe`: `role = "speak"` in `[[model.local]]`, `Purpose::Speak` (`speak` on the
@@ -589,6 +589,6 @@ sampling of [video.md](video.md) joins it.
 
 - Live speech-to-speech and realtime sessions (vLLM-Omni's WebSocket API): after batch and streaming are solid.
 - Speaker diarization: no target model does it; a transcriber that reports speakers would add a `Segment` field.
-- Voice libraries stored on nodes: absent from this design on purpose (privacy decision above). Michael asked for stored
+- Voice libraries stored on nodes: absent from this design on purpose (privacy decision above). The project lead asked for stored
   cloned voices on 2026-12-01; the explicit, consent-gated, owner-only design is [stored-voices.md](stored-voices.md) (built
   on one node in SV1/SV2; replication is not).

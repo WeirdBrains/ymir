@@ -28,7 +28,7 @@ async fn nodes_shows_names_and_the_nodes_that_refuse_this_one() -> Result<()> {
     prelink(&first, &closed_h, "spark-2");
     let other_peer = prelink(&first, &other_h, "other").peer_id().to_string();
     drop(first);
-    // spark-2 takes callers from another device only, as m1/m2 did with `[model] callers = [m1]`.
+    // spark-2 takes callers from another device only, as spark-1/spark-2 did with `[model] callers = [spark-1]`.
     let toml = std::fs::read_to_string(closed_h.paths.config())?;
     std::fs::write(closed_h.paths.config(), toml.replace("[model]\n", &format!("[model]\ncallers = [\"{other_peer}\"]\n")))?;
 

@@ -1769,16 +1769,16 @@ mod tests {
         let mut p = policy(None);
         p.backend = RAY_BACKEND.into();
         // 25 Gb/s passes llama.cpp RPC's 10 but not vllm-ray's 100.
-        let c = [cand("m1", 96, "10.100.40.1", None), cand("m2", 96, "10.100.40.2", Some(25.0))];
+        let c = [cand("spark-1", 96, "10.0.40.1", None), cand("spark-2", 96, "10.0.40.2", Some(25.0))];
         let e = plan_group(&p, 150 * GIB, &c).unwrap_err();
-        assert_eq!(e, PlanError::SlowLink("m2".into(), 25.0, RAY_MIN_GBPS));
+        assert_eq!(e, PlanError::SlowLink("spark-2".into(), 25.0, RAY_MIN_GBPS));
         assert!(e.to_string().contains("force = true"), "{e}");
         p.force = true;
         let g = plan_group(&p, 150 * GIB, &c).unwrap();
         assert_eq!(plan_for(&p, &g, &g[1]).extra.get("force").map(String::as_str), Some("true"));
         // An unrated link is planned; the member reads its interface's speed (link.min_gbps).
         p.force = false;
-        let c = [cand("m1", 96, "10.100.40.1", None), cand("m2", 96, "10.100.40.2", None)];
+        let c = [cand("spark-1", 96, "10.0.40.1", None), cand("spark-2", 96, "10.0.40.2", None)];
         let g = plan_group(&p, 150 * GIB, &c).unwrap();
         let mut c2 = g[1].clone();
         c2.interface = Some("enp1s0f1np1".into());
@@ -1787,11 +1787,11 @@ mod tests {
         let g = vec![g[0].clone(), c2];
         let plan = plan_for(&p, &g, &g[1]);
         assert_eq!(plan.extra["link.min_gbps"], "100");
-        assert_eq!(plan.extra["iface.m2"], "enp1s0f1np1");
-        assert!(!plan.extra.contains_key("iface.m1"), "m1 uses the interface that holds its link");
-        assert_eq!(plan.extra["hca.m1"], "rocep1s0f1,roceP2p1s0f1");
+        assert_eq!(plan.extra["iface.spark-2"], "enp1s0f1np1");
+        assert!(!plan.extra.contains_key("iface.spark-1"), "spark-1 uses the interface that holds its link");
+        assert_eq!(plan.extra["hca.spark-1"], "rocep1s0f1,roceP2p1s0f1");
         assert_eq!(plan.extra["env.NCCL_DEBUG"], "INFO");
-        assert_eq!((plan.extra["gpus.m2"].as_str(), plan.extra["memory.m2"].as_str()), ("1", (96 * GIB).to_string().as_str()));
+        assert_eq!((plan.extra["gpus.spark-2"].as_str(), plan.extra["memory.spark-2"].as_str()), ("1", (96 * GIB).to_string().as_str()));
         // keep_warm: 10 minutes unless set; `off` keeps it up.
         assert_eq!(p.keep_warm(), Some(Duration::from_secs(600)));
         p.keep_warm = Some("off".into());

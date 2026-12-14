@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(r.runtime, RUNTIME_BASE + 17_500_000_000 / 100 * 5 + CUDA_GRAPHS);
         assert_eq!(r.vision, VISION_ENCODER);
         assert_eq!(r.total, r.weights + r.kv + r.runtime + r.vision);
-        // 26.6 GiB: 0.21 of 128 GiB, where vLLM's default took 0.9 (111 GB on m2).
+        // 26.6 GiB: 0.21 of 128 GiB, where vLLM's default took 0.9 (111 GB on spark-2).
         assert_eq!(r.utilization, 0.21, "{}", r.line());
         assert!(
             r.line().contains("weights 16.3 GiB + KV 4.5 GiB (32768 tokens x 1 seq)") && r.line().contains("vision encoder 3.0 GiB"),

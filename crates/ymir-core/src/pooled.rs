@@ -245,7 +245,7 @@ pub struct PooledStatus {
 }
 
 impl PooledStatus {
-    /// How to show a head or member: its device name when known (`Ymir on m2` is `m2`), else as is.
+    /// How to show a head or member: its device name when known (`Ymir on spark-2` is `spark-2`), else as is.
     pub fn display<'a>(&'a self, node: &'a str) -> &'a str {
         self.names.get(node).map(|l| l.strip_prefix("Ymir on ").unwrap_or(l)).filter(|l| !l.is_empty()).unwrap_or(node)
     }
@@ -290,15 +290,15 @@ mod tests {
     #[test]
     fn pooled_nodes_show_by_device_name() {
         let mut p: PooledStatus = serde_json::from_value(serde_json::json!({
-            "model": "big", "backend": "vllm-ray", "state": "stopped", "head": "m1",
-            "members": ["m1", "12D3KooWpeer"], "on_demand": true
+            "model": "big", "backend": "vllm-ray", "state": "stopped", "head": "spark-1",
+            "members": ["spark-1", "12D3KooWpeer"], "on_demand": true
         }))
         .unwrap();
         assert!(p.names.is_empty(), "older daemons send none");
-        let labels = std::collections::HashMap::from([("12D3KooWpeer".to_string(), "Ymir on m2".to_string()), ("x".into(), "y".into())]);
+        let labels = std::collections::HashMap::from([("12D3KooWpeer".to_string(), "Ymir on spark-2".to_string()), ("x".into(), "y".into())]);
         p.name_nodes(&labels);
         assert_eq!(p.names.len(), 1);
-        assert_eq!((p.display("m1"), p.display("12D3KooWpeer")), ("m1", "m2"));
+        assert_eq!((p.display("spark-1"), p.display("12D3KooWpeer")), ("spark-1", "spark-2"));
         let back: serde_json::Value = serde_json::to_value(&p).unwrap();
         assert_eq!(back["members"][1], "12D3KooWpeer", "ids stay ids");
     }
@@ -313,16 +313,16 @@ mod tests {
     fn two_sparks_split_a_big_model_evenly() {
         let need = GroupNeed { weights: 116 * GIB, kv: 24 * GIB, context: 32768, sequences: 4, vision: false, eager: false };
         let gpu = 119 * GIB + GIB * 7 / 10;
-        let s = size_group(&need, 2, 1, &[room("m1", 1, 115), room("m2", 1, 115)], gpu).unwrap();
+        let s = size_group(&need, 2, 1, &[room("spark-1", 1, 115), room("spark-2", 1, 115)], gpu).unwrap();
         assert_eq!(s.weights, 58 * GIB);
         assert_eq!(s.kv, 12 * GIB);
         // 1 GiB base + 5% of the rank's weights + 1 GiB of CUDA graphs.
         assert_eq!(s.runtime, GIB + s.weights / 100 * 5 + GIB);
         assert_eq!(s.per_rank, s.weights + s.kv + s.runtime);
-        assert_eq!(s.members.iter().map(|m| (m.name.as_str(), m.ranks)).collect::<Vec<_>>(), [("m1", 1), ("m2", 1)]);
+        assert_eq!(s.members.iter().map(|m| (m.name.as_str(), m.ranks)).collect::<Vec<_>>(), [("spark-1", 1), ("spark-2", 1)]);
         assert_eq!(s.utilization, 0.63, "74.9 GiB of 119.7");
         // tp 1 x pp 2 splits the same way.
-        let p = size_group(&need, 1, 2, &[room("m1", 1, 115), room("m2", 1, 115)], gpu).unwrap();
+        let p = size_group(&need, 1, 2, &[room("spark-1", 1, 115), room("spark-2", 1, 115)], gpu).unwrap();
         assert_eq!(p.per_rank, s.per_rank);
         assert!(s.line().contains("tp 2 x pp 1"), "{}", s.line());
     }
@@ -331,11 +331,11 @@ mod tests {
     fn the_same_model_does_not_fit_one_spark_or_a_short_member() {
         let need = GroupNeed { weights: 116 * GIB, kv: 24 * GIB, context: 32768, sequences: 4, vision: false, eager: false };
         let gpu = 119 * GIB;
-        let e = size_group(&need, 1, 1, &[room("m1", 1, 115), room("m2", 1, 115)], gpu).unwrap_err();
+        let e = size_group(&need, 1, 1, &[room("spark-1", 1, 115), room("spark-2", 1, 115)], gpu).unwrap_err();
         assert!(e.contains("each of the 1 ranks needs"), "{e}");
-        let e = size_group(&need, 2, 1, &[room("m1", 1, 115), room("m2", 1, 60)], gpu).unwrap_err();
-        assert!(e.starts_with("m2 would hold 1 rank"), "{e}");
-        let e = size_group(&need, 2, 2, &[room("m1", 1, 115), room("m2", 1, 115)], gpu).unwrap_err();
+        let e = size_group(&need, 2, 1, &[room("spark-1", 1, 115), room("spark-2", 1, 60)], gpu).unwrap_err();
+        assert!(e.starts_with("spark-2 would hold 1 rank"), "{e}");
+        let e = size_group(&need, 2, 2, &[room("spark-1", 1, 115), room("spark-2", 1, 115)], gpu).unwrap_err();
         assert!(e.contains("needs 4 GPUs; the group has 2"), "{e}");
         assert!(size_group(&GroupNeed { weights: 0, ..need }, 2, 1, &[room("a", 1, 115), room("b", 1, 115)], gpu).is_err());
     }

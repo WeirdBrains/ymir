@@ -537,9 +537,9 @@ mod tests {
     #[test]
     fn the_table_lines_up() {
         let rows = vec![
-            Row { node: "m1".into(), before: "0.24.0".into(), after: "0.25.0".into(), result: PoolResult::Updated },
+            Row { node: "spark-1".into(), before: "0.24.0".into(), after: "0.25.0".into(), result: PoolResult::Updated },
             Row {
-                node: "starbase".into(),
+                node: "gpu-box".into(),
                 before: "0.24.0".into(),
                 after: "0.24.0".into(),
                 result: PoolResult::RolledBack("it did not serve".into()),
@@ -548,8 +548,8 @@ mod tests {
         let mut out = Vec::new();
         write_table(&mut out, &rows).unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("NODE      BEFORE  AFTER   RESULT"), "{s}");
-        assert!(s.contains("m1        0.24.0  0.25.0  updated"), "{s}");
+        assert!(s.contains("NODE     BEFORE  AFTER   RESULT"), "{s}");
+        assert!(s.contains("spark-1  0.24.0  0.25.0  updated"), "{s}");
         assert!(s.contains("rolled back: it did not serve"), "{s}");
     }
 }

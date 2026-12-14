@@ -2,7 +2,7 @@
 #
 # vLLM's Ray executor (RayExecutorV2, vLLM 0.34) starts rank 0's torch.distributed TCPStore on
 # port 0: a random port on all interfaces, outside the firewalled Ray ranges, so Ymir's listener
-# check refuses the group (found on the m1/m2 run, 2026-11-29). This takes that port from
+# check refuses the group (found on the spark-1/spark-2 run, 2026-11-29). This takes that port from
 # VLLM_PORT like vLLM's other internal ports (Ymir sets it inside the firewalled range).
 # Inert without VLLM_PORT, and when vLLM no longer has the method it replaces.
 import importlib.abc

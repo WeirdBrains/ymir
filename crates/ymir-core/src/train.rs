@@ -2,7 +2,7 @@
 //!
 //! Ymir doesn't train. It runs a separate trainer, pinned to one build, through the interface
 //! below, and keeps everything around it: the dataset and its license, the node's GPU, the run
-//! record and the adapter it produces. The trainer Michael chose (2026-11-24) is upstream
+//! record and the adapter it produces. The trainer the project lead chose (2026-11-24) is upstream
 //! llama.cpp: a full fine-tune of a GGUF base with its pinned `llama-finetune`, then a
 //! conversion step that extracts a LoRA adapter from the difference, which P4a serves on the
 //! base. A wrapper program puts both behind the interface (`scripts/trainer.py`); Ymir checks

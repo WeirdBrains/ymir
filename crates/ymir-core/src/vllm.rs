@@ -77,7 +77,7 @@ pub fn inkling_args() -> Vec<String> {
 
 /// vLLM's reasoning and tool-call parsers for a model architecture (the first of `architectures`
 /// in its config.json), for the ones Ymir knows. Without the reasoning parser a thinking model's
-/// thinking comes back as answer text (MiniMax-M2.5 on m1/m2, 2026-11-29). Since 0.26.1.
+/// thinking comes back as answer text (MiniMax-M2.5 on spark-1/spark-2, 2026-11-29). Since 0.26.1.
 pub fn parsers_for(architecture: &str) -> Option<(&'static str, &'static str)> {
     match architecture {
         // MiniMax-M2, M2.1 and M2.5.
@@ -129,7 +129,7 @@ pub fn is_sm121(hw: &Hardware) -> bool {
 }
 
 /// The attention backends a speech-to-text model needs on a GB10: `TORCH_SDPA` for the audio
-/// encoder and `TRITON_ATTN` for the decoder (Qwen3-ASR-1.7B on m1 and m2, 2026-12-01).
+/// encoder and `TRITON_ATTN` for the decoder (Qwen3-ASR-1.7B on spark-1 and spark-2, 2026-12-01).
 pub const SM121_ATTENTION_ARGS: &[&str] = &["--mm-encoder-attn-backend", "TORCH_SDPA", "--attention-backend", "TRITON_ATTN"];
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -181,7 +181,7 @@ pub fn write_frontend_wrapper(engines_dir: &Path, program: &Path) -> Result<Path
 /// What is wrong with vLLM's frontend for `launches` (the vLLM models this node starts), as log
 /// lines: a transcriber while the Rust frontend is in use (it 404s on `/v1/audio/transcriptions`),
 /// and, on the Rust frontend, a model folder without `tokenizer.json` (vllm-rs reads only that
-/// file: Qwen3-ASR on m2 failed to start with no hint why). `python`: the Python frontend is in
+/// file: Qwen3-ASR on spark-2 failed to start with no hint why). `python`: the Python frontend is in
 /// effect, which has neither problem.
 pub fn frontend_problems(python: bool, launches: &[weirdnet_backends::ModelLaunch], models_dir: &Path) -> Vec<String> {
     use weirdnet_backends::EngineKind;

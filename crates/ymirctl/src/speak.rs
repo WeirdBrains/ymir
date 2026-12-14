@@ -309,8 +309,8 @@ impl Options {
     }
 }
 
-/// The node that served a request: the model node (`m1`) with the inference node that routed it
-/// (`m1 via alien-blue`), or just the inference node when the model node isn't known.
+/// The node that served a request: the model node (`spark-1`) with the inference node that routed it
+/// (`spark-1 via dev-box`), or just the inference node when the model node isn't known.
 pub fn served_name(inference: &str, model_node: Option<&str>) -> String {
     match model_node {
         Some(m) if m != inference => format!("{m} via {inference}"),
@@ -665,9 +665,9 @@ mod tests {
 
     #[test]
     fn the_serving_node_is_named_with_the_one_that_routed() {
-        assert_eq!(served_name("alien-blue", Some("m1")), "m1 via alien-blue");
-        assert_eq!(served_name("alien-blue", Some("alien-blue")), "alien-blue");
-        assert_eq!(served_name("alien-blue", None), "alien-blue");
+        assert_eq!(served_name("dev-box", Some("spark-1")), "spark-1 via dev-box");
+        assert_eq!(served_name("dev-box", Some("dev-box")), "dev-box");
+        assert_eq!(served_name("dev-box", None), "dev-box");
     }
 
     #[test]

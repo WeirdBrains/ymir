@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(id_version("com.weirdbrains.ymir-stable-x"), None);
     }
 
-    /// alien-blue's stuck state: a good 0.17.0 and a staged 0.19.0 from the bundle updater, then
+    /// dev-box's stuck state: a good 0.17.0 and a staged 0.19.0 from the bundle updater, then
     /// pacman installed 0.24.0 and the service ran that binary directly, so neither was ever
     /// booted or dropped, and every later check stopped at the staged one.
     #[test]

@@ -1,7 +1,7 @@
 # Stored cloned voices
 
 Status: **decided, SV1 and SV2 built (2026-12-01), SV3 (replication, `/ymir/voices/1`, `--node`) built (2026-12-02); SV4 built (2026-12-06): a device without voices speaks with one over `/ymir/voices/1`, and infer/2 `Voice::Stored` (W1, weirdnet-agent 0.5.14) and the bridge's `"voice": {"stored": ...}` (W2, weirdnet-openai 0.2.6) resolve on the inference node; SV5 (Bragi's clone-voice screen) built against `/ymir/voices/1` (2026-12-06).** Asked for by
-Michael through llm fu: "store cloned voices in Ymir so a reference clip isn't sent on every call." Michael approved the design
+The project lead through the lead maintainer: "store cloned voices in Ymir so a reference clip isn't sent on every call." the project lead approved the design
 on 2026-12-01 with the decisions in [Decisions](#decisions-approved-2026-12-01). Read [audio.md](audio.md) first (speech out,
 the speech profile, the cloning rules this document changes) and [pool-sharing.md](pool-sharing.md) (guests).
 
@@ -45,7 +45,7 @@ Inline cloning (`Voice::Clone` with a clip, `ymirctl speak --ref-audio`) keeps w
 
 ## Decisions (approved 2026-12-01)
 
-Michael's answers to the open questions of the first draft, and what each became:
+The project lead's answers to the open questions of the first draft, and what each became:
 
 1. **Encryption: the OS keychain's node key plus a random key per voice.** A node whose keychain is unavailable holds no
    voices and never writes plaintext. Replication between nodes is sealed under the roster's key (SV3).
@@ -55,7 +55,7 @@ Michael's answers to the open questions of the first draft, and what each became
    and the tests. A request with another basis is refused (`voice-needs-consent`).
 5. **Caps are defaults, and configurable.** 32 voices, 256 MiB in all, 30 s and 30 MiB a clip, 2000 characters of
    transcript, 90 days of audit log are the defaults; each is a `[voices]` key with a hard upper bound (see
-   [Configuration](#configuration)). Michael may expand them later: raising a key is a config change, no code.
+   [Configuration](#configuration)). The project lead may expand them later: raising a key is a config change, no code.
 6. **Transcribe: nothing.** Dropped from the design: no transcriber refers to a stored voice; only speak (text to voice) does;
    new voices need an explicit clone entry (`voice add`); nothing is cloned implicitly. If "transcribe where relevant" was meant
    as speaker identification or diarization, that needs a clarified, separate design.
@@ -79,7 +79,7 @@ Michael's answers to the open questions of the first draft, and what each became
   it binds each file to its voice id (a file moved onto another voice does not open) and gives SV3 something to ship to a
   replica without handing over the node key. Copies of the folder taken before a delete (a backup, an old sync page) stay
   readable by anyone holding the node key, as with any encrypted store; `voice rm` is not a way to recall a backup.
-- **Checked against a real keychain (2026-12-02, alien-blue, GNOME Keyring over the Secret Service).** The ignored test
+- **Checked against a real keychain (2026-12-02, dev-box, GNOME Keyring over the Secret Service).** The ignored test
   `crates/ymir-core/tests/real_keyring.rs` (run by hand, `YMIR_KEYCHAIN_CHECK=live`) uses a throwaway keychain entry and a
   temporary folder: key creation and read-back, seal and unseal of a synthetic clip, a restarted store reading it, a
   keychain without the key refusing (and making no new key), and delete overwriting the clip and record with zeros before the
@@ -127,7 +127,7 @@ record as stored today.
   "name": "Dad",                         // 1-64 chars, unique ignoring case within the pool
   "description": "reading, living room", // optional, 0-200 chars
   "created_at": 1764620000000,           // Unix ms
-  "created_by": {"device": "Michael's iPhone"},   // the node that added it (SV3 adds peer and user)
+  "created_by": {"device": "My phone"},   // the node that added it (SV3 adds peer and user)
   "updated_at": 1764620000000,
   "audio": {"format": "wav", "duration_ms": 18400, "bytes": 882044, "sample_rate": 24000, "channels": 1},
   "ref_text": "optional transcript of the clip",     // 0-2000 chars; content, never logged
@@ -265,7 +265,7 @@ Errors are JSON `{"error": {"code": "voice-name-taken", "message": "..."}}` with
     "state": "ready",
     "created_at": 1764620000000,
     "updated_at": 1764620000000,
-    "created_by": { "device": "Michael's iPhone" },
+    "created_by": { "device": "My phone" },
     "audio": { "format": "wav", "duration_ms": 18400, "bytes": 882044, "sample_rate": 24000, "channels": 1 },
     "has_ref_text": true,
     "consent": { "confirmed": true, "basis": "self", "statement_version": 1, "at": 1764620000000, "withdrawn_at": null },
@@ -507,7 +507,7 @@ document; DESIGN.md gains the voices section.
 ## Milestones
 
 Each is built and tested on mocks and in-process transports only. Nothing runs against a real engine or on a Ymir node
-(Michael, 2026-12-01: don't test on our machines); live checks are for a machine Michael names.
+(the project lead, 2026-12-01: don't test on our machines); live checks are for a machine the project lead names.
 
 1. **SV1: store and rules (`ymir-core::voices`). Built 2026-12-01.** Types, name/consent/cap validation, the WAV probe, the
    encrypted store with per-voice keys, secure delete, the audit log, the `[voices]` config with its hard bounds. No network.
@@ -558,7 +558,7 @@ Each is built and tested on mocks and in-process transports only. Nothing runs a
 6. **SV6: hardening and docs.** Partly: the log-capture test (every SV1/SV2 path) and key-loss behavior are in. Left: a
    backup/restore note (the store is not usable from a backup without the keychain key), the operator page, the compatibility
    rows, the DESIGN.md/audio.md pointers (done with SV2), and a real-model run (VoxCPM2 and Qwen3-TTS Base cloning from a
-   stored voice) only on a machine Michael names.
+   stored voice) only on a machine the project lead names.
 
 ## Tests
 

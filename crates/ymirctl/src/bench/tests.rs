@@ -225,12 +225,12 @@ fn samples_compute_speeds_from_the_stream() {
 #[test]
 fn nodes_are_picked_by_name_word_or_peer_id() {
     let nodes = vec![
-        ("12D3KooWAAAAAAAAAA1".to_string(), "m1".to_string()),
-        ("12D3KooWBBBBBBBBBB2".to_string(), "m2".to_string()),
-        ("12D3KooWCCCCCCCCCC3".to_string(), "star base".to_string()),
+        ("12D3KooWAAAAAAAAAA1".to_string(), "spark-1".to_string()),
+        ("12D3KooWBBBBBBBBBB2".to_string(), "spark-2".to_string()),
+        ("12D3KooWCCCCCCCCCC3".to_string(), "gpu box".to_string()),
     ];
-    assert_eq!(resolve_node("M2", &nodes).unwrap(), vec!["12D3KooWBBBBBBBBBB2".to_string()]);
-    assert_eq!(resolve_node("base", &nodes).unwrap(), vec!["12D3KooWCCCCCCCCCC3".to_string()]);
+    assert_eq!(resolve_node("SPARK-2", &nodes).unwrap(), vec!["12D3KooWBBBBBBBBBB2".to_string()]);
+    assert_eq!(resolve_node("box", &nodes).unwrap(), vec!["12D3KooWCCCCCCCCCC3".to_string()]);
     assert_eq!(resolve_node("12D3KooWAAAA", &nodes).unwrap(), vec!["12D3KooWAAAAAAAAAA1".to_string()]);
     assert!(resolve_node("nope", &nodes).is_err());
     assert!(resolve_node("12D3Koo", &nodes).is_err(), "a prefix shared by every node is ambiguous");

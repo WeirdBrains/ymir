@@ -649,7 +649,7 @@ ymirctl service status --system</code></pre>
 commands that only talk to the running node (<code>status</code>, <code>nodes</code>, <code>models</code>,
 <code>load</code>, <code>unload</code>, <code>drain</code>, <code>chat</code>, <code>transcribe</code>, <code>speak</code>,
 <code>group</code>) use the installed system service's node folder (the <code>--home</code> in its unit) when your
-account can, and otherwise print the command to run, such as <code>sudo -u llm ymirctl --home /var/lib/llm/ymir status</code>.
+account can, and otherwise print the command to run, such as <code>sudo -u ymir ymirctl --home /var/lib/ymir status</code>.
 Everything else, <code>setup</code> and <code>pool</code> included, stays on your own folder.</p>
 <p>A system service (<code>--system</code>, or your own system unit) runs <code>ymird</code> under a dedicated account,
 for example <code>ymir</code>, with its folder at <code>/var/lib/ymir</code>.

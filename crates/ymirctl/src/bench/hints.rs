@@ -6,7 +6,7 @@
 //! the addresses that node can be reached at), so nobody types a multiaddr:
 //!
 //! ```text
-//! ssh m2 ymirctl pool addresses | ymirctl bench hints add
+//! ssh spark-2 ymirctl pool addresses | ymirctl bench hints add
 //! ```
 //!
 //! Only dialable, stable-looking addresses are kept (no loopback, link-local or relay circuits).

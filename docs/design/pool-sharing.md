@@ -1,7 +1,7 @@
 # Sharing a pool with another Weirdnet identity
 
 Status: built 2026-11-27 on `weirdnet-agent` 0.5.9 (mocks and in-process transport only; not yet over real networks or
-relays). Michael (11-27, t66u) asked for it after Morph's m3talsmith profile (identity `5e452f1b…`) could not reach the Ymir
+relays). The project lead (11-27, t66u) asked for it after another app's profile (identity `5e452f1b…`) could not reach the Ymir
 pool (identity `08e2b657…`): until now Ymir admitted only devices on its own identity. Read DESIGN.md, "Security and auth",
 first; this document only adds guests.
 

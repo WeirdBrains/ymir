@@ -111,7 +111,7 @@ All notable changes to Ymir are listed here. The format follows
   MiniMax-M2 (`minimax_m2`) and GLM-4.5+ (`glm45`), so reasoning streams separately from the answer.
   `reasoning_parser` and `tool_parser` on `[[model.split]]` set them for any model (`"none"` turns one off); a parser
   flag in `args` still wins. The head logs `pooled vLLM parsers: ...`.
-- `ymirctl status`, `nodes` and `group status` show pooled members by device name (`m2`) instead of peer id
+- `ymirctl status`, `nodes` and `group status` show pooled members by device name (`spark-2`) instead of peer id
   (`PooledStatus::names` in the JSON; `head` and `members` are unchanged).
 - `[model] vllm_frontend` (`auto`, `python`, `rust`): a node with a non-wrapped vLLM transcriber starts vLLM with the
   Python frontend (`VLLM_USE_RUST_FRONTEND=0`, through `engines/vllm-python-frontend`), because vLLM 0.34's Rust frontend has
@@ -121,9 +121,9 @@ All notable changes to Ymir are listed here. The format follows
   (unless `args` set them), and a transcriber with no `context` gets 8192 (or its trained length; none for Whisper) with a
   larger reservation (4 GiB KV and a 3 GiB audio encoder on top of the weights, was 1 GiB): Qwen3-ASR-1.7B needs about 0.12
   of a GB10.
-- `ymirctl load`, `move`, `drain`, `reserve` and `release` take a node's device name (`--node m1`, case aside, or a part of
-  one name) as well as its peer id; `load` and `move` say `m1`, not the peer id. `ymirctl speak` and `transcribe` name the
-  model node that served (`m1 via alien-blue`), where they named only the inference node (`served_by` on the control reply).
+- `ymirctl load`, `move`, `drain`, `reserve` and `release` take a node's device name (`--node spark-1`, case aside, or a part of
+  one name) as well as its peer id; `load` and `move` say `spark-1`, not the peer id. `ymirctl speak` and `transcribe` name the
+  model node that served (`spark-1 via dev-box`), where they named only the inference node (`served_by` on the control reply).
 - `ymirctl transcribe --format json` (and the MCP tool) on a model whose engine refuses `verbose_json` (Qwen3-ASR on vLLM)
   asks again without timestamps instead of failing with a 400.
 - `ymirctl engines install vllm` installs `vllm[audio]` (and Ray): Whisper and Qwen3-ASR need the audio extra to read
@@ -148,7 +148,7 @@ All notable changes to Ymir are listed here. The format follows
 
 - The systemd unit (`ymirctl service install`, the packaged `ymird.service` and the Arch packages) allows ten starts in ten
   minutes (`StartLimitBurst=10`, was 5): an operator's manual restarts count toward the limit, and five in ten minutes left
-  m1 down for six minutes. `ymirctl server restart` runs `systemctl reset-failed` first. Units already installed keep the
+  spark-1 down for six minutes. `ymirctl server restart` runs `systemctl reset-failed` first. Units already installed keep the
   old limit until `ymirctl service install` is run again.
 - `ymirctl status`, `models`, `nodes` and `group status` no longer hang while a pooled model starts (a member held
   its group table locked for the whole start). The starting model shows `starting`; a member's part shows
@@ -196,7 +196,7 @@ All notable changes to Ymir are listed here. The format follows
 
 ### Fixed
 
-- Found on the first real pooled run (m1 and m2, two DGX Sparks): Ray's head ran its autoscaler monitor's metrics on
+- Found on the first real pooled run (spark-1 and spark-2, two DGX Sparks): Ray's head ran its autoscaler monitor's metrics on
   `0.0.0.0:44217`, outside the firewalled ports, so the group was refused; Ray processes now get
   `AUTOSCALER_METRIC_PORT=10009`. Ray's memory monitor killed a vLLM worker mid-start because on unified memory the
   GPU reservation counts as host memory; Ray processes now get `RAY_memory_monitor_refresh_ms=0` (vLLM sizes its own
@@ -252,7 +252,7 @@ All notable changes to Ymir are listed here. The format follows
   `nodes`, `models`, `load`, `unload`, `drain`, `chat`, `transcribe`, `speak` and `group` use the installed system
   service's node directory (the `--home` or `YMIR_HOME` in its unit, plist or rc.d script, else the OS default)
   when this account can use it, and say so on stderr; otherwise they name the directory and the account to run as
-  (`sudo -u llm ymirctl --home /var/lib/llm/ymir ...`). `setup`, `pool`, `service`, `update` and the rest never
+  (`sudo -u ymir ymirctl --home /var/lib/ymir ...`). `setup`, `pool`, `service`, `update` and the rest never
   switch directories.
 - `ymirctl status` JSON (`StatusReport`) carries `started` (Unix seconds), and the control socket takes `Restart`
   (drain, then exit 75 for the service manager).
@@ -260,7 +260,7 @@ All notable changes to Ymir are listed here. The format follows
   `2h`, `off` to stay loaded), and never while a request is in flight; a model's own `keep_warm` (the same setting as
   `idle_ttl`, which it now also accepts) wins. `ymirctl status` shows the countdown ("warm for 7m 3s more (keep_warm
   10m 0s)") and `NodeModel` carries `keep_warm_secs` and `unload_in_secs` (`weirdnet-backends` 0.4.13). It is the
-  same idle reaper that unloaded qwen3-vl-8b on m2 after its `idle_ttl = "1800s"`: one setting now, not two.
+  same idle reaper that unloaded qwen3-vl-8b on spark-2 after its `idle_ttl = "1800s"`: one setting now, not two.
 - Hands-off updates (auto restart, update check/now/pool with rollback, the taur source), server commands, node names, and vLLM reserving only what its model needs, started on demand and stopped after keep_warm
 
 ### Changed
@@ -277,7 +277,7 @@ All notable changes to Ymir are listed here. The format follows
   CUDA graphs unless `--enforce-eager`), plus 3 GiB for the vision encoder of a model that reads images or video,
   over the node's GPU memory (unified memory on a Spark), rounded up to a hundredth (at most 0.95). A transcriber or
   embedding model counts its weights, 1 GiB of KV and the runtime. vLLM's own default (0.9 of the machine: about
-  111 GB for qwen3-vl-8b on m2) is never used: a vLLM model whose size can't be read (not in its folder, not pulled
+  111 GB for qwen3-vl-8b on spark-2) is never used: a vLLM model whose size can't be read (not in its folder, not pulled
   with `ymirctl models pull`, not in the Hugging Face cache) is not served, and ymird logs why and how to fix it
   (`ymirctl models pull REPO` saves its `config.json` and weight size). `gpu_memory_utilization
   = 0.3` on the model (or `--gpu-memory-utilization` in its `args`) overrides the sizing. The reservation and its
@@ -295,7 +295,7 @@ All notable changes to Ymir are listed here. The format follows
 ### Fixed
 
 - A node whose package was upgraded under it kept an older staged or "good" update release and kept booting or
-  reporting it (alien-blue stuck on an old staged update): the updater now drops staged and good releases that are
+  reporting it (dev-box stuck on an old staged update): the updater now drops staged and good releases that are
   not newer than the installed version, and boots the installed one.
 - The bridge's `/v1/audio/speech` with a named voice on a speaker that isn't loaded yet (no speech profile in the
   catalog) answered that the model has no preset voices; `weirdnet-agent` 0.5.12 leaves such a speaker to its node,
@@ -484,7 +484,7 @@ All notable changes to Ymir are listed here. The format follows
   PyTorch's version and CUDA.
 - The installer's Inkling 2 Mini check also accepts `Inkling2LoopForConditionalGeneration`.
 - The installer runs `uv` and pip from the engines dir, so a `uv.toml` the service user cannot read in the caller's working
-  directory (`sudo -u llm` from a home) no longer stops it.
+  directory (`sudo -u ymir` from a home) no longer stops it.
 - Vllm-ray fixes from the first real GPU run: the listener check follows Ray's whole process tree, Ray and vLLM workers are pinned to the private link, and ymirctl engines install vllm picks a PyTorch CUDA build the driver can run.
 
 ## [0.22.0] - 2026-11-26
@@ -831,7 +831,7 @@ All notable changes to Ymir are listed here. The format follows
 ### Added
 
 - M10, cert-only server links: a server can join with a node certificate and a user-signed service grant, never the identity seed. `ymirctl pool add CODE --service inference|model` sends one (an inference node gets the pool's and conversations' keys, a model node none), `pool link --cert-only` accepts only that, and `pool cert-only` moves a node linked with the seed (same peer id; the `seed` file is overwritten and deleted). A cert-only node keeps `credential.json` (the user's public key) instead of `seed` and cannot link, approve or revoke devices; revoking it from a seed holder leaves the identity unchanged. `pool devices` shows cert-only nodes and their roles. Moves to `weirdnet-sync` 0.7.1 and `weirdnet-device-link` 0.4.2.
-- Training plan P3a, fine-tuning on one node: `ymirctl train run --base ID --dataset FILE` trains a LoRA adapter with the trainer in `[train]`. Michael's choice is upstream llama.cpp's full fine-tuning plus a LoRA extraction step, pinned to one build, and a trainer reporting another build is refused. Only datasets with a manifest are taken (a generated dataset's teacher license must be known). The node's GPU is held for the run: a running ymird unloads its models and loads none until the run ends, refused when the node is the only one serving a loaded model unless `--force`, and a ymird started meanwhile loads nothing. The adapter goes to `adapters/` in the models directory with a `run.json` record, and `--add` puts it in node.toml. `train reserve`/`release` hold and free a node by hand, `train check` tests the trainer, `train list` shows runs. `ymirctl nodes` shows reserved nodes. Moves to `weirdnet-backends` 0.4.3 (node reservations).
+- Training plan P3a, fine-tuning on one node: `ymirctl train run --base ID --dataset FILE` trains a LoRA adapter with the trainer in `[train]`. The project lead's choice is upstream llama.cpp's full fine-tuning plus a LoRA extraction step, pinned to one build, and a trainer reporting another build is refused. Only datasets with a manifest are taken (a generated dataset's teacher license must be known). The node's GPU is held for the run: a running ymird unloads its models and loads none until the run ends, refused when the node is the only one serving a loaded model unless `--force`, and a ymird started meanwhile loads nothing. The adapter goes to `adapters/` in the models directory with a `run.json` record, and `--add` puts it in node.toml. `train reserve`/`release` hold and free a node by hand, `train check` tests the trainer, `train list` shows runs. `ymirctl nodes` shows reserved nodes. Moves to `weirdnet-backends` 0.4.3 (node reservations).
 - Training plan P4b, versioned rollouts: `[[inference.rollout]]` gives a model name versions with traffic weights. Each conversation stays on one version, `NAME@N` pins one, and the catalog lists both. `ymirctl models rollout list|add|weight|rollback|retire` changes them in node.toml and in the running ymird at once. A version gets up to 10% of new conversations freely; more needs `--eval FILE` (a `ymirctl eval --out` file in which it does at least as well as the version with the most traffic) or `--force`. Answers are cached per version, and apps are told the name they asked for.
 - `crates/ymir-testkit/tests/release_requires.rs`: CI fails when `release.toml` `[[requires]]` no longer matches Cargo.toml and Cargo.lock.
 - Cert-only server links, ymirctl train with node GPU reservations (mock trainer only), weighted model rollouts with canary, eval gate and rollback, and a green Windows CI.

@@ -92,6 +92,6 @@ async fn benchmarks_each_model_and_hides_node_names() {
 
     // Over the bridge the pool picks the node, so asking for one is refused.
     let mut pinned = args.clone();
-    pinned.node = vec!["m1".into()];
+    pinned.node = vec!["spark-1".into()];
     assert!(run(&backend, &pinned, &mut Vec::new(), &mut Vec::new()).await.is_err());
 }

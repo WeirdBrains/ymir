@@ -343,7 +343,7 @@ build ([`packaging/engines/llama.cpp.toml`](../../packaging/engines/llama.cpp.to
 **Dependencies.** P1 or P2 for data (or a dataset supplied by hand). P4a, to serve what it produces.
 
 **Needed from Weirdnet.** A node reservation in the `weirdnet-backends` node protocol and supervisor: done in 0.4.3
-(approved by Michael 2026-11-24; `Supervisor::reserve`/`release`, node/1 `Reserve`/`Release`, `Capability::reserved`).
+(approved by the project lead 2026-11-24; `Supervisor::reserve`/`release`, node/1 `Reserve`/`Release`, `Capability::reserved`).
 The synced job record: done (`weirdnet-agent`'s `jobs`, used from 0.5.14). Checkpoint transfer as content roots (`weirdnet-net`, exists).
 
 **Data and compute.** QLoRA of a 7B to 8B model fits in roughly 10 to 16 GB of GPU memory; LoRA in 16-bit needs

@@ -1322,7 +1322,7 @@ fn keep_warm_note(m: &ymir_core::control::NodeModel) -> String {
     }
 }
 
-/// One pooled model: `big  up  vllm-ray  head m1, members m1, m2  tp 2 x pp 1  stops in 7m (keep_warm 10m)`.
+/// One pooled model: `big  up  vllm-ray  head spark-1, members spark-1, spark-2  tp 2 x pp 1  stops in 7m (keep_warm 10m)`.
 pub fn pooled_line(p: &ymir_core::pooled::PooledStatus) -> String {
     let mut l = format!("{}  {}  {}", p.model, p.state, p.backend);
     if let Some(h) = &p.head {

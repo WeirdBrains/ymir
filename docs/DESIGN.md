@@ -438,7 +438,7 @@ devices, link speeds; used for splitting) and what each backend can do here.
 There is no llama-swap backend. `weirdnet-backends` holds the per-engine adapters (launch arguments,
 readiness and health probes, request abort, slot save and restore, and pinned checksummed engine
 builds per platform, fetched with `weirdnet-model`'s download and `Consent` rather than a second
-downloader; vLLM in its own uv venv as `/opt/llm/vllm` today). Hardware detection in `weirdnet-model`
+downloader; vLLM in its own uv venv as `/opt/legacy/vllm` today). Hardware detection in `weirdnet-model`
 `hw` doesn't depend on `llama-cpp-2`, so it works without the `llama` feature. Ymir's process
 manager decides what runs when.
 
@@ -715,7 +715,7 @@ args = ["--trust-remote-code"]           # its model code ships in the repo
 
 They need the vLLM venv with the `audio` extra (`ymirctl engines install vllm`).
 
-**What ymird does for a vLLM transcriber (live runs on m1 and m2, 2026-12-01).** Three things went wrong on a GB10
+**What ymird does for a vLLM transcriber (live runs on spark-1 and spark-2, 2026-12-01).** Three things went wrong on a GB10
 (Qwen3-ASR-1.7B) and ymird now handles them:
 
 - *Frontend.* vLLM 0.34's default HTTP frontend is the Rust one (`vllm-rs`), which has no `/v1/audio/transcriptions`
@@ -1720,9 +1720,9 @@ hardware, not hard-coded per host).
 | server-a/server-b piece | New home |
 |---|---|
 | llama-swap + `config.normal.yaml` (model processes, swap groups, TTL) | model-node supervisor in `weirdnet-backends` (local swap) + inference-node scheduler in `ymir-core` (cloud-wide swap); importer `ymirctl import llama-swap` |
-| llama.cpp builds in `/opt/llm/llama.cpp` | `weirdnet-backends` pinned builds (CUDA 13 for sm_121) |
+| llama.cpp builds in `/opt/legacy/llama.cpp` | `weirdnet-backends` pinned builds (CUDA 13 for sm_121) |
 | vLLM 0.34 + Rust frontend, qwen3 reasoning parser, FlashInfer prebuilt, 1800 s startup timeout | `weirdnet-backends` vLLM adapter (options in the pool policy) |
-| `config.big.yaml`, `config.big.<host>.yaml`, `/opt/llm/bin/big-mode` | group jobs: decided in `ymir-core` (inference), run via `GroupUp`/`GroupDown` on `/weirdnet-backends/node/1` (model); importer in `ymir-core` |
+| `config.big.yaml`, `config.big.<host>.yaml`, `/opt/legacy/bin/big-mode` | group jobs: decided in `ymir-core` (inference), run via `GroupUp`/`GroupDown` on `/weirdnet-backends/node/1` (model); importer in `ymir-core` |
 | `ray-head`/`ray-worker` units, Ray ports 23001/23100-23999, memory monitor off | `weirdnet-backends` Ray adapter, started by the model-node supervisor |
 | `nccl.env` (NCCL over RoCE, NET/IB) | `weirdnet-backends` RoCE defaults from detected hardware |
 | `rvl-cache.service` / `rvl-app.py` semantic cache, threshold 0.12 | `weirdnet-semcache` on the inference node (embedded default, Redis optional) |
@@ -2121,7 +2121,7 @@ are stopped, not removed, until the final step.
    (CI isn't part of the pool, decided 2026-11-19); if CI still needs a model, it runs one itself.
 5. **Cache:** switch to `weirdnet-semcache` on server-a's inference node (start cold; RedisVL entries aren't
    migrated). Redis can stay as its backend if wanted.
-6. **Big mode:** replace `/opt/llm/bin/big-mode` with the group job over the same ConnectX-7 link
+6. **Big mode:** replace `/opt/legacy/bin/big-mode` with the group job over the same ConnectX-7 link
    and NCCL settings, decided by server-a's inference node. Verify with the existing `e2e-big.sh` prompts.
 7. **Alerts:** move the Wi-Fi fallback and other alerts to `weirdnet-alerts` on server-a's inference node,
    keep the host-ops watchdog, retire the old monitor timer once peer watching proves itself for a week.
@@ -3028,7 +3028,7 @@ the node. So:
 - **Ymir pins Ray's workers to the link.** The Ray head, each member's `ray start` and `vllm serve`
   get `VLLM_HOST_IP` (the node's link address), `NCCL_SOCKET_IFNAME` (`=` and the link's interface,
   an exact match) and `GLOO_SOCKET_IFNAME` (the interface), so vLLM, NCCL and torch.distributed use
-  the link and not whatever interface they would pick (on m1 and m2 that was the LAN and Tailscale).
+  the link and not whatever interface they would pick (on spark-1 and spark-2 that was the LAN and Tailscale).
 - **Ray's GCS listens on all interfaces** whatever `--node-ip-address` says (a known Ray limitation).
   So by default a real Ray cluster is refused. `[model] ray_trust_firewall = true` lets all-interface
   listeners through, but only on the firewalled ports: `[model] ray_trusted_ports`, by default
@@ -3067,8 +3067,8 @@ the cluster for its node count and exits when there are fewer than `--pipeline-p
   is stopped with the group. The head gets `VLLM_HOST_IP`, `NCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME`
   for the link (`lo` in the test).
 
-**Real GPU run (2026-11-27, m1 and m2: two DGX Spark GB10 nodes, ymird 0.22.0, 200 Gb/s link
-10.100.40.0/24).** `ymirctl engines install vllm` (uv) installed vLLM `0.34.1rc1.dev273+gef706a1b8` and
+**Real GPU run (2026-11-27, spark-1 and spark-2: two DGX Spark GB10 nodes, ymird 0.22.0, 200 Gb/s link
+10.0.40.0/24).** `ymirctl engines install vllm` (uv) installed vLLM `0.34.1rc1.dev273+gef706a1b8` and
 Ray 2.60.1 on both and recorded Inkling 2 Mini (the registry also has the checkpoint's own
 `Inkling2LoopForConditionalGeneration`). Inkling 2 Mini (NVFP4, 18.2 GiB) came up as a `vllm-ray` group in
 about 3 minutes and answered through the pool: about 52 tokens/s generation for one request, 145,715
@@ -3078,7 +3078,7 @@ took 21 s and left no Ray or vLLM process on either node. What it took:
 - **`tensor_parallel = 2`, `pipeline_parallel = 1`.** Inkling has no pipeline parallelism in vLLM
   (no `SupportsPP`), and the default sizing (one GPU each: tp 1, pp 2) is refused by vLLM.
 - **The planner refuses a group that fits on one node**, so `size` has to be above one node's `memory`.
-- **The Python frontend.** With `VLLM_USE_RUST_FRONTEND=1` (m1's unit sets it) the Rust frontend
+- **The Python frontend.** With `VLLM_USE_RUST_FRONTEND=1` (spark-1's unit sets it) the Rust frontend
   fails on Inkling ("failed to create chat/text backends"); a wrapper with `VLLM_USE_RUST_FRONTEND=0`
   as `[model] vllm` works.
 - **Text only on driver 580 (CUDA 13.0).** `--torch-backend=auto` picked torch `2.14.0+cu132`; the
@@ -3086,7 +3086,7 @@ took 21 s and left no Ray or vLLM process on either node. What it took:
   toolchain". `--limit-mm-per-prompt '{"image": 0}'` serves text. vLLM pins torchvision 0.29.2, which
   has no build on PyTorch's cu130 index; PyPI's torch 2.14.0 is a CUDA 13.0 build, so the installer
   now leaves PyTorch to PyPI on a CUDA 13.0 driver (see "Installing vLLM and Ray").
-- **`ray_port` 6390** on m1, where Redis has 6379 on loopback. The Ray ports were pinned with
+- **`ray_port` 6390** on spark-1, where Redis has 6379 on loopback. The Ray ports were pinned with
   `ray_args` (6391 to 6396, workers 10002 to 10999) and an nftables table dropped 6390 to 6399 and
   10000 to 10999 on every interface but loopback and the private links.
 
@@ -3094,7 +3094,7 @@ took 21 s and left no Ray or vLLM process on either node. What it took:
 process group: gcs_server and raylet (which listen on all interfaces, as expected). Ray's worker
 processes, where vLLM's workers, NCCL and torch.distributed run, are in other process groups and were
 not checked. They listened on all interfaces on ports outside the pinned ranges (such as 43953), on
-m1's LAN address and on m2's Tailscale address, and the group was not refused. So a port-range
+spark-1's LAN address and on spark-2's Tailscale address, and the group was not refused. So a port-range
 firewall does not cover Ray. Fixed: the check follows the whole process tree, Ymir pins the workers
 to the link (`NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, `VLLM_HOST_IP`), the leader's vLLM process
 tree is checked too, and the all-interfaces listeners `ray_trust_firewall` lets through are logged at
@@ -3102,7 +3102,7 @@ info (they were at debug). The installer now picks PyTorch's CUDA build from the
 `Inkling2LoopForConditionalGeneration`. The test config was taken off both nodes afterwards (their
 `node.toml` restored). UDP listeners are not checked.
 
-**Re-run with 0.22.1 (2026-11-27, m1 and m2, ymird 0.22.1 via self-update).** `ymirctl engines
+**Re-run with 0.22.1 (2026-11-27, spark-1 and spark-2, ymird 0.22.1 via self-update).** `ymirctl engines
 install vllm --reinstall` saw driver CUDA 13.0 and installed vLLM `0.34.1rc1.dev290+g20da5d198`, Ray
 2.60.1 and PyTorch `2.14.0+cu130` (torchvision `0.29.2+cu132`); the registry has both Inkling
 architectures. With the image limit off, `group up` failed in vLLM's startup profiling: Inkling's
@@ -3117,8 +3117,8 @@ checked, `--vllm-cuda cuNNN` picks a nightly variant). Text only (`--limit-mm-pe
 0}'`): up in 2 min 15 s; "pong" in 5.8 s, about 350 words in 19.0 s, 44.4 tokens/s; `group down` in
 22 s with no Ray or vLLM process left on either node; both `node.toml` restored. **Listeners:** none on
 a LAN (192.168.x) or Tailscale (100.x) address on either node; Ray's workers and vLLM's engine bound
-10.100.40.1 / 10.100.40.2, and the tree check listed every worker. Two all-interface listeners were
-outside the firewalled ranges on m1, `*:42477` (a RayWorkerProc, vLLM's) and `0.0.0.0:44217` (a Ray
+10.0.40.1 / 10.0.40.2, and the tree check listed every worker. Two all-interface listeners were
+outside the firewalled ranges on spark-1, `*:42477` (a RayWorkerProc, vLLM's) and `0.0.0.0:44217` (a Ray
 Python agent), and `ray_trust_firewall` let them through; that is why the check now allows
 all-interface listeners only on `ray_trusted_ports` and Ymir pins Ray's and vLLM's ports there.
 
@@ -3135,12 +3135,12 @@ catalog, `status` and `nodes` ([`pooled.rs`](../crates/ymir-core/src/pooled.rs),
 for `leader`.
 
 ```toml
-# Inference node: the pool policy (m1 and m2, two DGX Sparks on their 200 Gb/s ConnectX link).
+# Inference node: the pool policy (spark-1 and spark-2, two DGX Sparks on their 200 Gb/s ConnectX link).
 [[inference.pooled]]
 id = "big"
 backend = "vllm-ray"
 size = "200GiB"              # more than one member's memory, or the planner keeps it on one node
-head = "m1"
+head = "spark-1"
 tensor_parallel = 2
 pipeline_parallel = 1
 interface = "enp1s0f1np1"    # NCCL/Gloo interface; default: the one holding the member's link
@@ -3151,21 +3151,21 @@ nccl_ib_hca = "rocep1s0f1,roceP2p1s0f1"   # optional: NCCL_IB_HCA for RoCE
 # keep_warm = "10m"          # stop after this long idle; "off" keeps it up
 # env = { NCCL_DEBUG = "INFO" }   # NCCL_, GLOO_, UCX_, TORCH_, CUDA_ only
 [[inference.pooled.node]]
-node = "m1"
-link = "10.100.40.1"
+node = "spark-1"
+link = "10.0.40.1"
 memory = "110GiB"
 gpus = 1
 gbps = 200
 [[inference.pooled.node]]
-node = "m2"
-link = "10.100.40.2"
+node = "spark-2"
+link = "10.0.40.2"
 memory = "110GiB"
 gpus = 1
 gbps = 200
 # interface = "enp1s0f1np1"  # per member, when the names differ
 # nccl_ib_hca = "rocep1s0f1"
 
-# m1 (the head) only: what `vllm serve` runs. The same folder must be at the same path on every member.
+# spark-1 (the head) only: what `vllm serve` runs. The same folder must be at the same path on every member.
 [[model.split]]
 id = "big"
 engine = "vllm"
@@ -3242,7 +3242,7 @@ members (`pooled: big (head)`).
 again on the next request. A member whose Ray worker dies (`--mock-die-after`) takes the whole group
 down. A member short of room is refused before vLLM starts. Unit tests cover the sizing math, link
 speed and name checks, planning with and without `force`, and the plan's per-member fields. Not yet
-run on GPUs with a model too big for one Spark: the model is Michael's pick.
+run on GPUs with a model too big for one Spark: the model is the project lead's pick.
 
 ## B1 status (built 2026-11-19)
 

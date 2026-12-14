@@ -49,7 +49,7 @@ pub const VLLM_BASE_PORT: u16 = 10900;
 /// A `sitecustomize.py` for the group's Ray and vLLM (on their `PYTHONPATH`): vLLM's Ray executor
 /// starts rank 0's torch.distributed store on port 0, a random all-interface port that
 /// [`VLLM_BASE_PORT`] doesn't reach and the listener check refuses (found on the 2026-11-29 run on
-/// m1 and m2); the shim takes it from `VLLM_PORT`. Inert without `VLLM_PORT`.
+/// spark-1 and spark-2); the shim takes it from `VLLM_PORT`. Inert without `VLLM_PORT`.
 pub const VLLM_SHIM: &str = include_str!("ray_vllm_shim.py");
 
 /// Writes [`VLLM_SHIM`] as `dir/sitecustomize.py` (when it differs) and returns the `PYTHONPATH`
@@ -68,7 +68,7 @@ pub fn vllm_shim(dir: &std::path::Path, existing: Option<std::ffi::OsString>) ->
 
 /// `AUTOSCALER_METRIC_PORT`: the Ray head's autoscaler monitor serves its metrics on all
 /// interfaces, by default on 44217, outside [`TRUSTED_PORTS`]; this puts it inside (found on the
-/// 2026-11-29 run on m1 and m2).
+/// 2026-11-29 run on spark-1 and spark-2).
 pub const AUTOSCALER_METRIC_PORT: u16 = 10009;
 
 /// Parses `[model] ray_trusted_ports` (`"6390-6399"`, `"10001"`); empty means [`TRUSTED_PORTS`].
@@ -387,7 +387,7 @@ pub fn link_env(ip: IpAddr, iface: Option<&str>) -> Vec<(String, String)> {
         ("AUTOSCALER_METRIC_PORT".to_string(), AUTOSCALER_METRIC_PORT.to_string()),
         // Ray's memory monitor kills workers when the node's memory use passes 95%. On unified
         // memory (DGX Spark, GB10) the GPU memory vLLM reserves counts as host memory, so it
-        // killed a vLLM worker mid-start on m1 (2026-11-29). vLLM sizes its own memory; the
+        // killed a vLLM worker mid-start on spark-1 (2026-11-29). vLLM sizes its own memory; the
         // kernel's OOM killer still applies.
         ("RAY_memory_monitor_refresh_ms".to_string(), "0".to_string()),
     ];
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn trust_firewall_allows_all_interfaces_only_on_the_firewalled_ports() {
-        let own: IpAddr = "10.100.40.1".parse().unwrap();
+        let own: IpAddr = "10.0.40.1".parse().unwrap();
         let l = |ip: &str, port| Listener { ip: ip.parse().unwrap(), port, inode: port as u64 };
         let fw = Some(TRUSTED_PORTS);
         // Inside 6390-6399 and 10000-10999 (the edges too): allowed and returned for the log.
@@ -598,9 +598,9 @@ mod tests {
 
     #[test]
     fn link_env_pins_nccl_and_gloo_to_the_link() {
-        let ip: IpAddr = "10.100.40.1".parse().unwrap();
+        let ip: IpAddr = "10.0.40.1".parse().unwrap();
         let env = link_env(ip, Some("enp1s0f1np1"));
-        assert!(env.contains(&("VLLM_HOST_IP".into(), "10.100.40.1".into())));
+        assert!(env.contains(&("VLLM_HOST_IP".into(), "10.0.40.1".into())));
         assert!(env.contains(&("NCCL_SOCKET_IFNAME".into(), "=enp1s0f1np1".into())));
         assert!(env.contains(&("GLOO_SOCKET_IFNAME".into(), "enp1s0f1np1".into())));
         assert!(!link_env(ip, None).iter().any(|(k, _)| k.ends_with("_SOCKET_IFNAME")), "no interface, no pin");

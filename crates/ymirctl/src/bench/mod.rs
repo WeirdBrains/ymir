@@ -318,7 +318,7 @@ impl Backend for DirectBackend {
     }
 }
 
-/// `Ymir on m2` is `m2`.
+/// `Ymir on spark-2` is `spark-2`.
 fn short_label(label: &str) -> String {
     label.strip_prefix("Ymir on ").unwrap_or(label).to_string()
 }

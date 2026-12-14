@@ -2,14 +2,14 @@
 
 A running log of finished work, newest first. Each entry says what changed, the commits, the checks run and what was not tested, what is left, and what is next.
 
-## 2026-12-06 16:15 EST: v0.29.0 released (stored voices SV4 with Weirdnet W1/W2, the op log in CBOR segments with pruning); alien-blue updated
+## 2026-12-06 16:15 EST: v0.29.0 released (stored voices SV4 with Weirdnet W1/W2, the op log in CBOR segments with pruning); dev-box updated
 
 **Release:** [v0.29.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.29.0). Release commit `f3bd406` on `2aea238`, tag `v0.29.0`, Release run 47693785326 green. CI 47693785097 (its Windows job hit the known `kvfit` `StorageFull` runner-disk flake once, green on rerun), macOS 47693784971 and Pages 47693785065 are green on the tag commit.
 - **Contents:** SV4 (`ymirctl speak --voice-id NAME [--node NODE]`, `/ymir/voices/1` `Op::Speak`), the Weirdnet W1/W2 adoption (infer/2 `Voice::Stored`, `/v1/audio/speech` `{"stored": ...}`; weirdnet-agent 0.5.14, openai 0.2.6, backends =0.4.16), and the op log cleanup (weirdnet-sync 0.8.7): append-only CBOR segments in `state/pool/oplog/`, stubs for superseded entries, and `applied/<peer>` records so a delete of a voice is dropped only once every holder applied it. See [docs/design/stored-voices.md](docs/design/stored-voices.md) and the CHANGELOG.
 - **Rollback note:** a node rolled back to 0.28.1 or older finds no `log.json`, starts with an empty op log and re-pulls it from the other devices.
 - **Publishing:** 31 files (sums ok 30, leak scan 0 hits), 4 Arch `.sig`s and 6 signed update bundles (`sign-release.sh 0.29.0`, EXIT 0); `weirdnet_release.py assets 0.29.0` ok incl. both FreeBSD files; 41 assets in all. Arch recipes `71fb6aa`; TAUR ymir-bin and ymir-cuda-bin 0.29.0-1 (dry run first). Homebrew not published.
-- **alien-blue only** (`ymirctl update now`, TAUR source): 0.28.1 to 0.29.0, committed after a healthy start. `log.json` (545112 B, 68 entries) was imported and removed on first start; `oplog/` is now 157 KB, and the first pruning pass stubbed 7 entries. Replication stays on (8 devices). starbase, m1 and m2 are still on 0.28.1; vkng1 untouched.
-- **Live check (alien-blue):** a throwaway voice was added (self consent), renamed, disabled (speech refused with `voice-consent-withdrawn`, by `ymirctl speak` and through the bridge), enabled and deleted; its `.clip` and `.meta` files are gone, and the 335 KB op log segment holding its clip shrank to 2 KB at the next prune. The bridge's 400s are as designed for an empty `stored`, an unknown voice, and `stored` with `design`. **Speech with a stored voice was not tried:** the only clone-capable model is `voxcpm2` on starbase and it is unloaded; speaking would have loaded it there, which was out of scope. Still to try once `voxcpm2` is loaded.
+- **dev-box only** (`ymirctl update now`, TAUR source): 0.28.1 to 0.29.0, committed after a healthy start. `log.json` (545112 B, 68 entries) was imported and removed on first start; `oplog/` is now 157 KB, and the first pruning pass stubbed 7 entries. Replication stays on (8 devices). gpu-box, spark-1 and spark-2 are still on 0.28.1; the off-limits host untouched.
+- **Live check (dev-box):** a throwaway voice was added (self consent), renamed, disabled (speech refused with `voice-consent-withdrawn`, by `ymirctl speak` and through the bridge), enabled and deleted; its `.clip` and `.meta` files are gone, and the 335 KB op log segment holding its clip shrank to 2 KB at the next prune. The bridge's 400s are as designed for an empty `stored`, an unknown voice, and `stored` with `design`. **Speech with a stored voice was not tried:** the only clone-capable model is `voxcpm2` on gpu-box and it is unloaded; speaking would have loaded it there, which was out of scope. Still to try once `voxcpm2` is loaded.
 - **Open risk:** a node on 0.28.1 or older in the pool never publishes `applied/<peer>`, so deletes of voices are kept (not dropped) while it is there.
 
 ## 2026-12-06 EST: Weirdnet W1/W2 adopted: `Voice::Stored` over infer/2 and the bridge
@@ -22,7 +22,7 @@ The Weirdnet Lead published W1/W2 the same morning: weirdnet-agent 0.5.14 (`Voic
 
 ## 2026-12-06 EST: stored voices SV4, the Ymir side (a device without voices speaks with one)
 
-Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2) were asked of the Weirdnet Lead the same day; nothing in a `weirdnet-*` crate changed here.
+The project lead (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) and the bridge's `{"stored"}` (W2) were asked of the Weirdnet Lead the same day; nothing in a `weirdnet-*` crate changed here.
 
 - **What:** `ymir_core::voices::speak` (`StoredVoice { reference }`, the small type W1/W2 map onto; `Asker::{Owner, Guest}`; `apply` resolves the voice in memory into the inline clone for the request; `speak`; `try_next`). `/ymir/voices/1` gains `Op::Speak { request, stored }` answered by `Reply::Spoken` (speech only, `voice: {id, name}`), served by an inference node through its own pool. `ymirctl speak --voice-id NAME` on a device without a store finds a node that holds the voice (or `--node NODE`); `ymirctl say` and `--voice-stored` are aliases. New codes `guest-voice` and `voice-conflict`; `SpeechReply.voice`. The mock engine takes request bodies up to 64 MB (a 20 s 48 kHz stereo clip inline was a 413 at axum's 2 MB default; real engines have no such limit).
 - **Tests:** `voices::tests::speak_by_reference` (6), `voices_speak_wire.rs` (4, in-memory dialer), and `voices_pool.rs` now ends with the app node speaking with a stored voice through `inf1`/`inf2` and the model node's mock cloner, by name and with `say --voice-stored --node`, plus not-found and disabled refusals. Its shred check waits (the record goes before the clip since 0.28.1). Also run: `voices_cli`, `speak_cli`, `voices_e2e`, `speak_e2e`, `speak_pool`, the ymirctl `speak` unit tests, clippy `-D warnings` on the workspace.
@@ -53,7 +53,7 @@ Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) 
 
 **Release:** [v0.27.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.27.0). Release commit `db5d8f5` on `1a06a8a`, tag `v0.27.0`, Release run 46855578951 green (windows x86_64/aarch64/cuda, macOS aarch64 only, linux x86_64/aarch64 default and cuda, FreeBSD, MSI/setup, Arch packages).
 - **Contents:** stored cloned voices (SV1 encrypted store + SV2 `ymirctl voice`, `speak --voice-id`, MCP tools; consent `self` only; `[voices]` caps; [docs/design/stored-voices.md](docs/design/stored-voices.md)); live-run fixes (vLLM Python frontend for transcribers, sm_121 attention args and KV, `--node` by device name, `served_by`, `verbose_json` fallback, systemd `StartLimitBurst=10`); the 0.26.1 pooled fixes that had been left unreleased (parsers, status/group down during a start, device names).
-- **Real keychain check** (alien-blue, GNOME Keyring over the Secret Service, throwaway entry and temp folder, run before the cut): key create/read-back, seal/unseal of a synthetic clip, restarted store, keychain without the key refuses, delete overwrites with zeros then unlinks, and with the session bus pointed at nothing the store is `unavailable` and writes nothing. Test: `crates/ymir-core/tests/real_keyring.rs` (ignored; `YMIR_KEYCHAIN_CHECK=live|none`). Throwaway entries deleted.
+- **Real keychain check** (dev-box, GNOME Keyring over the Secret Service, throwaway entry and temp folder, run before the cut): key create/read-back, seal/unseal of a synthetic clip, restarted store, keychain without the key refuses, delete overwrites with zeros then unlinks, and with the session bus pointed at nothing the store is `unavailable` and writes nothing. Test: `crates/ymir-core/tests/real_keyring.rs` (ignored; `YMIR_KEYCHAIN_CHECK=live|none`). Throwaway entries deleted.
 - **Checks:** the cut ran fmt, clippy `-D warnings` and `cargo test --workspace --locked`. CI on `1a06a8a` green (46849736604). CI on `db5d8f5` failed once on `pooled_models` (`a_pooled_model_starts_on_its_first_request...`, "node busy", timing) and passed on rerun (46855578193); macOS 46855578306 and Pages 46855578292 green.
 - **Publishing:** 41 files on GitHub. `pub.sh` uploaded 31 files (sums ok 30, leak scan 0 hits); `sign-release.sh 0.27.0` added 4 Arch `.sig`s and 6 signed update bundles (`com.weirdbrains.ymir-stable-27000`) plus sums (EXIT 0); `weirdnet_release.py assets 0.27.0` ok incl. both FreeBSD files. Arch recipes `ce3225d`; TAUR ymir-bin and ymir-cuda-bin 0.27.0-1 (dry run first).
 - **Not done:** SV3+ (replication between inference nodes, `/ymir/voices/1`, guests, Bragi), the `ymirctl status` voices line. Homebrew not published. No node was deployed to.
@@ -66,8 +66,8 @@ Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) 
 **Release:** [v0.26.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.26.0). Branch `pooled-models` merged `--no-ff` as `bf2aca8`, then branch `pooled-fixes` (fixes from the live run) merged `--no-ff` as `dc181b7`. Release commit `5388fbc`, tag `v0.26.0`, Release run 46348260136 green.
 - **Branch CI:** green on `312f855` (CI 46306051280, macOS 46306053712, FreeBSD 46306055947) and on `c89829b` (CI 46329354480 linux/macOS/windows, macOS 46330698277, FreeBSD 46330700916).
 - **Main CI:** green on `bf2aca8`, `dc181b7` and `5388fbc` (CI 46348260523, macOS 46348260528, Pages 46348260551).
-- **The cut's own checks** on alien-blue: fmt, clippy `-D warnings`, and `cargo test --workspace --locked` with 552 passed. The first cut attempt from `bf2aca8` failed on two timing tests in testkit `m2` under heavy disk load (no commit was made).
-- **Publishing:** 41 files on GitHub. `pub.sh` uploaded 31 files (sums ok 30, leak scan 0 hits). Then `sign-release.sh 0.26.0` on alien-blue added 4 Arch `.sig`s and the signed update bundles `com.weirdbrains.ymir-stable-26000` plus their sums (EXIT 0). `weirdnet_release.py assets 0.26.0` ok.
+- **The cut's own checks** on dev-box: fmt, clippy `-D warnings`, and `cargo test --workspace --locked` with 552 passed. The first cut attempt from `bf2aca8` failed on two timing tests in testkit `m2` under heavy disk load (no commit was made).
+- **Publishing:** 41 files on GitHub. `pub.sh` uploaded 31 files (sums ok 30, leak scan 0 hits). Then `sign-release.sh 0.26.0` on dev-box added 4 Arch `.sig`s and the signed update bundles `com.weirdbrains.ymir-stable-26000` plus their sums (EXIT 0). `weirdnet_release.py assets 0.26.0` ok.
 - **Arch:** recipes merged `--no-ff` as `6153ee6`. TAUR has ymir-bin and ymir-cuda-bin 0.26.0-1 (dry run first).
 - **Weirdnet crates:** weirdnet-agent 0.5.13 (`CatalogModel::pooled`) and weirdnet-backends 0.4.14 (`NodeService::group_lost`). Ymir pins `=0.4.14`.
 
@@ -77,7 +77,7 @@ Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) 
   - It stops after `keep_warm`, and all members are torn down together when any member fails (remote death through `group_lost`).
   - It is listed once in the catalog by its head.
   - A link slower than 100 Gb/s is refused unless `force`.
-- **Fixes from the live run on m1 + m2** (two DGX Sparks, TP 2 over 200 Gb RoCE):
+- **Fixes from the live run on spark-1 + spark-2** (two DGX Sparks, TP 2 over 200 Gb RoCE):
   - Ray's autoscaler metrics port is now `AUTOSCALER_METRIC_PORT=10009`. It was on `0.0.0.0:44217`, so the group was refused.
   - Ray's memory monitor is off (`RAY_memory_monitor_refresh_ms=0`). It killed a vLLM worker because unified memory counts as host RAM.
   - A `sitecustomize.py` shim in `state/vllm-shim` (on the group's `PYTHONPATH`) puts vLLM's rank-0 TCPStore on `VLLM_PORT`. vLLM 0.34 `RayExecutorV2` uses port 0, a random all-interface port.
@@ -90,23 +90,23 @@ Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) 
 - **Not done or known issues:**
   - `ymirctl status` / `ymirctl models` hang while a pooled group is starting.
   - `group down` refuses a group that is still starting.
-  - Pooled status names m2 by its peer id.
+  - Pooled status names spark-2 by its peer id.
   - MiniMax needs `--reasoning-parser minimax_m2`.
-- **Michael:** m1/m2 node.toml carry the live-test `[model]` Ray settings and a `minimax-m2.5` pooled entry. Backups are in `/var/backups/ymir-pre-pooled-20261129`. Keep or restore them.
+- **The project lead:** spark-1/spark-2 node.toml carry the live-test `[model]` Ray settings and a `minimax-m2.5` pooled entry. Backups are in `/var/backups/ymir-pre-pooled-20261129`. Keep or restore them.
 
 **Next:** the status hang during a pooled start; `group down` while starting; device names in pooled status.
 
 ## 2026-11-29 12:41 EST: v0.25.0 released (hands-off updates, server commands, node names, vLLM sized per model and on demand)
 
-**Release:** [v0.25.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.25.0) (branch `update-auto-restart` merged `--no-ff` as `e5e6422`; release commit `266d253`, tag `v0.25.0`; Release run 46285988945 green). Branch CI green (CI 46282121399 linux/macOS/windows on `67c9994`, macOS 46282069691, FreeBSD 46282071768); main CI 46284034097, macOS 46284034100, FreeBSD 46284034087 and Pages 46284034115 green on `e5e6422`. The cut's own checks: fmt, clippy `-D warnings`, `cargo test --workspace --locked` 542 passed. 41 files on GitHub: `pub.sh` (31 files, sums ok 30, leak scan 0 hits), then `sign-release.sh 0.25.0` on alien-blue (4 Arch `.sig`s, 5 signed update bundles `com.weirdbrains.ymir-stable-25000` plus sums, EXIT 0); `weirdnet_release.py assets 0.25.0` ok. Arch recipes merged `--no-ff` as `f28ea7e`; TAUR ymir-bin and ymir-cuda-bin 0.25.0-1 (dry run first). No pool model loaded, unloaded or moved.
+**Release:** [v0.25.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.25.0) (branch `update-auto-restart` merged `--no-ff` as `e5e6422`; release commit `266d253`, tag `v0.25.0`; Release run 46285988945 green). Branch CI green (CI 46282121399 linux/macOS/windows on `67c9994`, macOS 46282069691, FreeBSD 46282071768); main CI 46284034097, macOS 46284034100, FreeBSD 46284034087 and Pages 46284034115 green on `e5e6422`. The cut's own checks: fmt, clippy `-D warnings`, `cargo test --workspace --locked` 542 passed. 41 files on GitHub: `pub.sh` (31 files, sums ok 30, leak scan 0 hits), then `sign-release.sh 0.25.0` on dev-box (4 Arch `.sig`s, 5 signed update bundles `com.weirdbrains.ymir-stable-25000` plus sums, EXIT 0); `weirdnet_release.py assets 0.25.0` ok. Arch recipes merged `--no-ff` as `f28ea7e`; TAUR ymir-bin and ymir-cuda-bin 0.25.0-1 (dry run first). No pool model loaded, unloaded or moved.
 
 - **Updates:** `[update] restart = "auto"` drains and exits 75 into a trial (rollback after two failed starts), `window`/`jitter`/`grace`; `update check` (read-only, exit 10), `update now`, `update pool` (`/ymir/update/1`, parallel, per-node rollback, `--pin/--root`, `--check`, exit 2); the `taur` source with the root helper (`update setup-taur`); the stuck-staged-update fix; managed service by default (`update boot --exec`, `RestartForceExitStatus=75`).
 - **Server:** `ymirctl server status|start|stop|restart|enable|disable` (under ymirctl; there is no `ymir` binary).
 - **Fixes from the speech/video runs:** cold speaker voice through the bridge (`weirdnet-agent` 0.5.12); vLLM video models take images with the Qwen-VL image cost (`weirdnet-backends` 0.4.12; qwen3-vl-8b 32 px patches, <=16384 tokens/image).
-- **Nodes:** `ymirctl nodes` by device name, unjoined model nodes with why. m1/m2 are missing from alien-blue's view because their `[model] callers` lists only m1's peer; alien-blue's coordinator got `not-an-allowed-caller` (was debug-only). ymirctl follows the system service's node home.
+- **Nodes:** `ymirctl nodes` by device name, unjoined model nodes with why. spark-1/spark-2 are missing from dev-box's view because their `[model] callers` lists only spark-1's peer; dev-box's coordinator got `not-an-allowed-caller` (was debug-only). ymirctl follows the system service's node home.
 - **vLLM:** `--gpu-memory-utilization` sized per model (`vllm_reserve`: weights + KV ctx x seqs + runtime/CUDA graphs + 3 GiB vision encoder; override `gpu_memory_utilization`; unsizable models not served); engines only on demand; `[model] keep_warm` default 10m (same reaper as `idle_ttl`); status shows reservation and countdown (`weirdnet-backends` 0.4.13). Testkit `vllm_keep_warm`. qwen3-vl-8b at 32768 tokens on 128 GiB: 0.21 (26.6 GiB) instead of 0.9.
 - **Not tested:** live pool (no models loaded); a real vLLM on a Spark with the sized flag; `update pool` and setup-taur on real machines.
-- **Michael:** reinstall services (`ymirctl service install`, `--system` where used) to get managed updates; `update pool --pin HEX --root FILE` once; `sudo ymirctl update setup-taur` on Arch nodes and `[update] source = "taur"`; add alien-blue's peer `12D3KooWCcXnLbNzWvMyMLMNgUCrp8uDhUkeis2fFzrUo6dPYrhv` to `[model] callers` on m1/m2 (or keep routing through m1); upgrade the 0.20.0 deb ymirctl on m1/m2; after upgrading m2, check qwen3-vl-8b is sizable (folder, `ymirctl models pull`, or HF cache of the service user) or it won't be served, and remove `idle_ttl = "1800s"` if a 10 m keep-warm is wanted.
+- **The project lead:** reinstall services (`ymirctl service install`, `--system` where used) to get managed updates; `update pool --pin HEX --root FILE` once; `sudo ymirctl update setup-taur` on Arch nodes and `[update] source = "taur"`; add dev-box's peer `12D3KooW…` to `[model] callers` on spark-1/spark-2 (or keep routing through spark-1); upgrade the 0.20.0 deb ymirctl on spark-1/spark-2; after upgrading spark-2, check qwen3-vl-8b is sizable (folder, `ymirctl models pull`, or HF cache of the service user) or it won't be served, and remove `idle_ttl = "1800s"` if a 10 m keep-warm is wanted.
 
 **Next:** none for this release.
 
@@ -114,7 +114,7 @@ Michael (12-06, "Please") approved SV4 and SV5. Weirdnet's `Voice::Stored` (W1) 
 
 **Release:** [v0.24.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.24.0) (release commit 052cb79; Release run 46150877441 green). 41 files on GitHub: leak scan 31 files, 0 hits (sums ok 30), then 4 Arch `.sig`s and 5 signed update bundles plus their sums (`com.weirdbrains.ymir-stable-24000`); `weirdnet_release.py assets 0.24.0` ok for linux, macos, windows and both FreeBSD files. Arch recipes d6d91b1, merged `--no-ff` as [c87eb8f](https://github.com/WeirdBrains/ymir/commit/c87eb8f) on main; TAUR ymir-bin and ymir-cuda-bin 0.24.0-1 (dry-run first). No live nodes touched.
 
-- alien-blue's ymir clone was clean and behind origin/main; fast-forwarded to 79939df after backing up the previous main tip as `backup/main-before-v0.24.0-publish` (ac8aa63). The 2026-11-24 stash and other local branches were left in place.
+- dev-box's ymir clone was clean and behind origin/main; fast-forwarded to 79939df after backing up the previous main tip as `backup/main-before-v0.24.0-publish` (ac8aa63). The 2026-11-24 stash and other local branches were left in place.
 - CI on 79939df (run 46150911480): the first linux attempt failed on the known p3b flake `on_the_synced_board_a_run_that_loses_its_lease_stops_and_writes_nothing_more` ("the takeover: no quorum among the voters (1 of 2 grants)" at `p3b.rs:455`); the rerun (attempt 2) was green on linux, macos and windows. Pages 46150911458 green.
 - `gh release create` with every asset at once hit a GitHub 504; the release was created with the changelog notes first, then `weirdnet_release.py github 0.24.0` uploaded the 31 files.
 
@@ -141,7 +141,7 @@ m3talsmith (11-28): "Release backends 0.4.11 and wire Ymir fencing". Closes Weir
 - **Next:** release (v0.24.0).
 ## 2026-11-28 08:07 EST: rollout list on a node without the inference role (on main)
 
-Merged `fix/rollout-list-no-inference` with `--no-ff` (Michael, 11-24/11-28). `ymirctl models rollout list` on a running node without the inference role said "ymird is not running here"; it now says the node has no inference role (a ControlResponse refusal is told apart from a dead socket), lists any rollouts in node.toml without suggesting `add`, and still shows provenance when models list answers. Also fixed two Windows CI failures already on main (`af893ee`): `vllm_omni_install` Fake helpers gated to unix tests, and the speak-role test's mmproj path parsed as a TOML literal string so `C:\Users\...` is not a `\U` escape.
+Merged `fix/rollout-list-no-inference` with `--no-ff` (the project lead, 11-24/11-28). `ymirctl models rollout list` on a running node without the inference role said "ymird is not running here"; it now says the node has no inference role (a ControlResponse refusal is told apart from a dead socket), lists any rollouts in node.toml without suggesting `add`, and still shows provenance when models list answers. Also fixed two Windows CI failures already on main (`af893ee`): `vllm_omni_install` Fake helpers gated to unix tests, and the speak-role test's mmproj path parsed as a TOML literal string so `C:\Users\...` is not a `\U` escape.
 
 - **Commits:** `274b10a` (the fix), `11b453c` (branch tip), `16b192a` (this merge).
 - **Tests:** `list_says_why_it_shows_node_toml`, `provenance_lines_name_origin_license_base_and_dataset`, `p4b::rollout_list_on_a_node_without_inference_says_so`. CI [46146421530](https://github.com/WeirdBrains/ymir/actions/runs/46146421530) green on Linux, macOS and Windows.
@@ -167,7 +167,7 @@ Follows the Weirdnet lead's `weirdnet-semcache` 0.2.3 (`pool` feature). Built on
 
 ## 2026-11-27 16:10 EST: M6 published placement plan with fencing, cloud-wide swap (on main)
 
-Michael (11-27, t71u): "Then keep moving". Built on the dev box with mocks on branch `m6-placement-swap-cache` off v0.23.0, rebased onto `3291afd` and committed straight to main with the pool-mode cache above; no live node touched. Details in [DESIGN](docs/DESIGN.md#m6-status-built-2026-11-19-partly) and "Cloud-wide swap and placement".
+The project lead (11-27, t71u): "Then keep moving". Built on the dev box with mocks on branch `m6-placement-swap-cache` off v0.23.0, rebased onto `3291afd` and committed straight to main with the pool-mode cache above; no live node touched. Details in [DESIGN](docs/DESIGN.md#m6-status-built-2026-11-19-partly) and "Cloud-wide swap and placement".
 
 - **Plan and fencing** ([placement.rs](crates/ymir-core/src/placement.rs) `PlanBook`, `Lead`, `Fence`, `PlacementPlan`, `Coordinator::place_round`; [daemon.rs](crates/ymir-core/src/daemon.rs) `placement_book`; [membership.rs](crates/ymir-core/src/membership.rs) `PLAN_TYPE = "ymir.plan"` (sealed), `publish_plan`, `current_plan`): the lease holder publishes `{models: {id: {want, nodes}}, swapped_out}` under `placement` when the round changed it; before the round and each step it checks `still_holds(term)` and a `FenceGuard` over plan terms seen. `ServiceRole::Inference` grants list `ymir.plan`; sync passes with context also pull it. Older cert-only inference links: publishing fails (warned) until relinked.
 - **Cloud-wide swap** (`cold_rank` used by `Coordinator::pick`'s cold fallback; `Demand` touched in `pick`; `idle_unloads`; `[inference.placement] idle_unload_secs`, at least 60, and `is_empty` now counts it, so the placement task also starts for swap alone).
@@ -178,7 +178,7 @@ Michael (11-27, t71u): "Then keep moving". Built on the dev box with mocks on br
 
 ## 2026-11-27 15:30 EST: M7 Pass 2 findings and fixes (on main)
 
-Michael (11-27): "Then keep moving". The 0.22.1 re-run on m1 + m2 (results in [DESIGN](docs/DESIGN.md#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only), "Re-run with 0.22.1"): text works and no LAN or Tailscale listener was left, but the vision encoder still hit the PTX error (vLLM's own CUDA 13.2 kernels on a CUDA 13.0 driver), and two all-interface listeners (42477, 44217) were outside the firewalled ranges. Built on the dev box; no live node touched for this change.
+The project lead (11-27): "Then keep moving". The 0.22.1 re-run on spark-1 + spark-2 (results in [DESIGN](docs/DESIGN.md#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only), "Re-run with 0.22.1"): text works and no LAN or Tailscale listener was left, but the vision encoder still hit the PTX error (vLLM's own CUDA 13.2 kernels on a CUDA 13.0 driver), and two all-interface listeners (42477, 44217) were outside the firewalled ranges. Built on the dev box; no live node touched for this change.
 
 - **Listener check** ([ray.rs](crates/ymir-core/src/ray.rs) `check_listeners`, `trusted_ranges`; [group.rs](crates/ymir-core/src/group.rs)): with `ray_trust_firewall`, all-interface listeners pass only on `[model] ray_trusted_ports` (default 6390-6399, 10000-10999); a bad range refuses the group.
 - **Port pinning** (`PINNED_PORTS`, `VLLM_BASE_PORT`): Ray's agent, manager and worker ports in 10001-10899 unless `ray_args` sets them; `VLLM_PORT=10900`; default `ray_port` 6390.
@@ -187,11 +187,11 @@ Michael (11-27): "Then keep moving". The 0.22.1 re-run on m1 + m2 (results in [D
 
 **Not tested:** the pinned ports and `VLLM_PORT` on real GPUs (a process that still takes a random all-interface port now gets the group refused, and the log names it).
 
-**Next:** a GPU re-run of the pinned ports; vision needs a CUDA 13.2 driver on m1 + m2 or a CUDA 13.0 vLLM build with Inkling.
+**Next:** a GPU re-run of the pinned ports; vision needs a CUDA 13.2 driver on spark-1 + spark-2 or a CUDA 13.0 vLLM build with Inkling.
 
 ## 2026-11-27 15:10 EST: drop Intel (x86_64) macOS (on main)
 
-Michael (11-27, t82u): "We should drop support for Mac OS x86_64. Make that adjustment in the shared release and [AGENTS.md](AGENTS.md)". Branch `drop-macos-x86_64` off `291af7b` (v0.23.0, the last release with an Intel Mac build); rebased onto `6ca27f3` after v0.23.0 published and committed straight to main. The shared side (`weirdnet-project-helpers`, collective [AGENTS.md](https://github.com/WeirdBrains/weirdnet-agents/blob/main/AGENTS.md)) is the Weirdnet lead's.
+The project lead (11-27, t82u): "We should drop support for Mac OS x86_64. Make that adjustment in the shared release and [AGENTS.md](AGENTS.md)". Branch `drop-macos-x86_64` off `291af7b` (v0.23.0, the last release with an Intel Mac build); rebased onto `6ca27f3` after v0.23.0 published and committed straight to main. The shared side (`weirdnet-project-helpers`, collective [AGENTS.md](https://github.com/WeirdBrains/weirdnet-agents/blob/main/AGENTS.md)) is the Weirdnet lead's.
 
 - **Release:** `release.yml` macOS matrix is `aarch64-apple-darwin` only; `release.toml` macOS `arch = ["aarch64"]` with an `arch_note`, assets without the x86_64 tarball or `macos-x86_64.update.tar.gz`, and that update bundle removed (5 bundles now).
 - **Packaging:** Homebrew formula arm64-only (`depends_on arch: :arm64`); llama.cpp `macos-x64` pin and `engine.py` layout entry removed.
@@ -199,7 +199,7 @@ Michael (11-27, t82u): "We should drop support for Mac OS x86_64. Make that adju
 - **Docs:** [AGENTS.md](AGENTS.md) (supported targets), [DESIGN.md](docs/DESIGN.md), [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` Removed, site guide/hardware pages, whitepaper table, `mlx.rs` doc comment.
 - **Checks:** `cargo fmt --check`, `weirdnet_release.py validate`, `test_engine.py` 6/6, `engine.py list`, `check_links.py`. No Rust logic changed (doc comment only), so no clippy/test run.
 - **Helpers:** vendored `release.py` 0.4.2 (`bb93629`, which refuses x86_64/universal macOS in `[[platforms]]` and `[[updates.bundles]]`); `release.toml` pins `helpers = "0.4.2"`.
-- **Signing:** alien-blue's `sign-release.sh` no longer downloads `ymir-$V-x86_64-apple-darwin.tar.gz`; its update-bundle step has no per-target list (it builds what the tag's `release.toml` `[[updates.bundles]]` lists, now 5).
+- **Signing:** dev-box's `sign-release.sh` no longer downloads `ymir-$V-x86_64-apple-darwin.tar.gz`; its update-bundle step has no per-target list (it builds what the tag's `release.toml` `[[updates.bundles]]` lists, now 5).
 
 **Next:** v0.24.0 is the first release without an Intel Mac build.
 
@@ -207,12 +207,12 @@ Michael (11-27, t82u): "We should drop support for Mac OS x86_64. Make that adju
 
 **Release:** [v0.23.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.23.0) (release commit 291af7b on 5b77934; Release run 46042359473 green, CI 46042359823, macOS 46042359574 and Pages 46042359576 green on 291af7b, FreeBSD 46036160780 green on 5b77934): M11 cross-identity pool sharing (`ymirctl pool share` / `unshare` / `guests`, `weirdnet-agent` 0.5.9 guests limited to catalog/1 and infer/2) and video milestone 2 (`role = "transcribe"` models routed over infer/2 `Transcribe` with failover, limits measured at load with `weirdnet-backends` 0.4.9 and `weirdnet-model` 0.5.4). 44 files on GitHub: leak scan 33 files, 0 hits (sums ok 32), then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.23.0` EXIT 0); `weirdnet_release.py assets 0.23.0` ok for linux, macos, windows and both FreeBSD files. Arch recipes 10ddf97 on main; TAUR ymir-bin and ymir-cuda-bin 0.23.0-1 (dry-run first). Committed straight to main (no PRs). No live nodes touched.
 
-- On the way: alien-blue's `/mnt/ext1` disk was at about 95% IO pressure from another agent's cargo test, so the artifact download crawled; the publish was rerun with the download on the NVMe root (`pub-nvme-0230.sh`, the same steps and `leak-scan.sh` as `pub.sh`). The `/v1/audio/transcriptions` bridge still waits on `weirdnet-openai`, and transcription has not been run against a live Voxtral or Whisper server.
+- On the way: dev-box's scratch disk was at about 95% IO pressure from another agent's cargo test, so the artifact download crawled; the publish was rerun with the download on the NVMe root (`pub-nvme-0230.sh`, the same steps and `leak-scan.sh` as `pub.sh`). The `/v1/audio/transcriptions` bridge still waits on `weirdnet-openai`, and transcription has not been run against a live Voxtral or Whisper server.
 
-**Next:** the M7 Pass 2 follow-ups: `ray_trust_firewall` should enforce the trusted port ranges (two Ray ports on m1 fell outside them), and `engines install vllm` should check the vLLM wheel's CUDA build as well as PyTorch's (vision on driver 580 needs a cu130 vLLM build or a newer driver).
+**Next:** the M7 Pass 2 follow-ups: `ray_trust_firewall` should enforce the trusted port ranges (two Ray ports on spark-1 fell outside them), and `engines install vllm` should check the vLLM wheel's CUDA build as well as PyTorch's (vision on driver 580 needs a cu130 vLLM build or a newer driver).
 ## 2026-11-27 11:17 EST: video milestone 2, transcription role and route, measured limits (on main)
 
-Michael (11-27, t68u): "Keep going on Ymir roadmap". Built on the dev box with mocks (branch `video-m2` off `fac5d21`), rebased onto M11 pool sharing (`790a734`) and committed straight to main; no live node touched. Details in [video.md](docs/design/video.md#milestone-2-what-was-built-2026-11-27-mocks-only).
+The project lead (11-27, t68u): "Keep going on Ymir roadmap". Built on the dev box with mocks (branch `video-m2` off `fac5d21`), rebased onto M11 pool sharing (`790a734`) and committed straight to main; no live node touched. Details in [video.md](docs/design/video.md#milestone-2-what-was-built-2026-11-27-mocks-only).
 
 - **Crates:** `weirdnet-agent` 0.5.9 (also what `pool-sharing` needs), `weirdnet-backends` 0.4.9, `weirdnet-model` 0.5.4.
 - **Config** ([config.rs](crates/ymir-core/src/config.rs)): `role = "transcribe"` → `ModelLaunch::with_transcribe`; MLX refused; never the main model.
@@ -226,7 +226,7 @@ Michael (11-27, t68u): "Keep going on Ymir roadmap". Built on the dev box with m
 
 ## 2026-11-27 10:37 EST: M11 sharing a pool with other identities (on main)
 
-Michael (11-27, t65u/t66u): share pools with other Weirdnet identities (Morph's m3talsmith profile `5e452f1b…` vs the Ymir pool `08e2b657…`), and have the Weirdnet lead implement the crate side. Built on `weirdnet-agent` 0.5.9 (`fa038ee`). Built on the dev box with mocks; no live node touched. Design: [docs/design/pool-sharing.md](docs/design/pool-sharing.md).
+The project lead (11-27, t65u/t66u): share pools with other Weirdnet identities (another app's profile `5e452f1b…` vs the Ymir pool `08e2b657…`), and have the Weirdnet lead implement the crate side. Built on `weirdnet-agent` 0.5.9 (`fa038ee`). Built on the dev box with mocks; no live node touched. Design: [docs/design/pool-sharing.md](docs/design/pool-sharing.md).
 
 - **Grants** ([guests.rs](crates/ymir-core/src/guests.rs)): `GuestGrant` JSON in `ymir.pool` as `guest/<user_id>` (label, pinned `peers`, `models` allowlist, `scopes`, `expires_at`, `revoked_at`); `share`/`unshare`/`all_grants`, `policy` (a `GuestPolicy` that reads grants live), `pool_share` (a `PoolShare`).
 - **Host** ([host.rs](crates/ymir-core/src/host.rs), [remote.rs](crates/ymir-core/src/remote.rs)): `remote::guests(m)` = `SharedPoolAuth(RosterAuth).with_guests(GuestAuth(policy))`; `InferenceHost::with_guests` uses `authorize_for(Infer)`, refuses guests `Input::Context` (`guest-context`) and models outside the allowlist (`guest-model`); the catalog feed uses `scoped(Catalog)` and `CatalogFeed::rechecking()` (`LiveCatalog::recheck`). `roster_auth`/`role_auth` (models, train, tasks, wake, admin) unchanged.
@@ -239,13 +239,13 @@ Michael (11-27, t65u/t66u): share pools with other Weirdnet identities (Morph's 
 
 **Release:** [v0.22.1](https://github.com/WeirdBrains/ymir/releases/tag/v0.22.1) (release commit fac5d21 on 49f61fd; Release run 46009619619 green, CI 46009618777, macOS 46009618590 and Pages 46009619015 green on fac5d21, FreeBSD 46002234634 green on 49f61fd): the M7 fixes from the first real GPU run. The `vllm-ray` listener check follows Ray's whole process tree, Ray and vLLM workers are pinned to the private link (`VLLM_HOST_IP`, `NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`), trusted all-interface listeners are logged at info, and `ymirctl engines install vllm` picks a PyTorch CUDA build the driver can run (`--torch-backend` overrides), checks it after installing, and accepts `Inkling2LoopForConditionalGeneration`. 44 files on GitHub: leak scan 33 files, 0 hits (sums ok 32), then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.22.1` EXIT 0); `weirdnet_release.py assets 0.22.1` ok for linux, macos, windows and both FreeBSD files. Arch recipes on main; TAUR ymir-bin and ymir-cuda-bin 0.22.1-1 (dry-run first). Committed straight to main (no PRs). No live nodes touched.
 
-- On the way: Windows CI failed twice on test-only code (a loopback-name assertion, then `std::os::unix` in `ymir-mock-ray`), fixed in c5b5bf3 and 49f61fd; the first cut attempt stopped on a flaky `m3` network-timing test (passes alone) before committing; alien-blue's artifact download ran at about 0.57 MB/s, so `pub.sh` took about an hour.
+- On the way: Windows CI failed twice on test-only code (a loopback-name assertion, then `std::os::unix` in `ymir-mock-ray`), fixed in c5b5bf3 and 49f61fd; the first cut attempt stopped on a flaky `m3` network-timing test (passes alone) before committing; dev-box's artifact download ran at about 0.57 MB/s, so `pub.sh` took about an hour.
 
-**Next:** re-verify on m1 + m2 with 0.22.1: the driver-matched install (PyPI's CUDA 13.0 PyTorch on driver 580), `vllm-ray` with Inkling 2 Mini, text and vision with the Python frontend, no LAN or Tailscale listeners under the new check, clean teardown, `node.toml` restored.
+**Next:** re-verify on spark-1 + spark-2 with 0.22.1: the driver-matched install (PyPI's CUDA 13.0 PyTorch on driver 580), `vllm-ray` with Inkling 2 Mini, text and vision with the Python frontend, no LAN or Tailscale listeners under the new check, clean teardown, `node.toml` restored.
 
 ## 2026-11-27 07:00 EST: v0.22.1 fixes from the M7 real run (on main)
 
-Michael (11-27, t64u): "Let's fix the bugs you found." Built on the dev box with mocks; no live node touched for this commit. Details in [DESIGN](docs/DESIGN.md#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only) ("Security boundary", "Installing vLLM and Ray").
+The project lead (11-27, t64u): "Let's fix the bugs you found." Built on the dev box with mocks; no live node touched for this commit. Details in [DESIGN](docs/DESIGN.md#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only) ("Security boundary", "Installing vLLM and Ray").
 
 - **Listener check follows the process tree** ([ray.rs](crates/ymir-core/src/ray.rs) `tree_in`/`tree_of`/`listeners_of_tree`, [group.rs](crates/ymir-core/src/group.rs)): every member of the started process's group plus, transitively, every child in any process group or session (Ray's workers, vLLM's workers, NCCL, torch.distributed). The leader's `vllm serve` tree is checked after ready and on watch ticks. `stop` kills what is left of the tree, checking each pid's start time.
 - **Link pinning:** Ray head, member `ray start` and `vllm serve` get `VLLM_HOST_IP`, `NCCL_SOCKET_IFNAME==IFACE` and `GLOO_SOCKET_IFNAME=IFACE` (interface from the link address via `if-addrs`).
@@ -253,30 +253,30 @@ Michael (11-27, t64u): "Let's fix the bugs you found." Built on the dev box with
 - **Installer** ([vllm_install.rs](crates/ymir-core/src/vllm_install.rs), [engines.rs](crates/ymirctl/src/engines.rs)): driver CUDA from `nvidia-smi`; CUDA 13+ → PyPI PyTorch (cu130 build, no `--torch-backend`); 12.6–12.9 → `cu126`/`cu128`/`cu129` with `--version` (nightly refused); older refused; `--torch-backend` overrides. Post-install `torch.version.cuda` ≤ driver CUDA or the install fails. Record gains `driver_cuda`, `torch_backend`, `torch`, `torch_cuda`. Inkling check accepts `Inkling2LoopForConditionalGeneration`.
 - **Tests:** [m7_ray.rs](crates/ymir-testkit/tests/m7_ray.rs) 3/3 (new: a mock worker in its own process group listening on 0.0.0.0 is refused and stopped with the group; the head gets the link env), ray/vllm_install unit tests (tree following, link env, driver parsing, backend choice, CUDA mismatch), [engines.rs tests](crates/ymirctl/tests/engines.rs) 2/2 (dry run shows driver/PyTorch, record, mismatch failure, override). fmt, clippy `-D warnings`, workspace tests, link check.
 
-**Next:** cut v0.22.1, then re-verify on m1 + m2 (driver-matched install, text and vision with the Python frontend, no stray listeners).
+**Next:** cut v0.22.1, then re-verify on spark-1 + spark-2 (driver-matched install, text and vision with the Python frontend, no stray listeners).
 
-## 2026-11-27 06:29 EST: M7 `vllm-ray` with Inkling 2 Mini on real GPUs (m1 + m2)
+## 2026-11-27 06:29 EST: M7 `vllm-ray` with Inkling 2 Mini on real GPUs (spark-1 + spark-2)
 
-Michael (11-27) approved a live GPU run. It worked, and it found a security gap in the listener check (open; see below). Results and settings are in [DESIGN](docs/DESIGN.md#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only) ("Real GPU run").
+The project lead (11-27) approved a live GPU run. It worked, and it found a security gap in the listener check (open; see below). Results and settings are in [DESIGN](docs/DESIGN.md#m7-vllm-with-ray-groups-built-2026-11-26-mocks-only) ("Real GPU run").
 
-- **Nodes:** m1 and m2 (DGX Spark GB10, 128 GB unified, driver 580 / CUDA 13.0, ymird 0.22.0 via self-update), link 10.100.40.0/24 on `enp1s0f1np1`. starbase was left out (NVML driver/library mismatch, 60 GB).
+- **Nodes:** spark-1 and spark-2 (DGX Spark GB10, 128 GB unified, driver 580 / CUDA 13.0, ymird 0.22.0 via self-update), link 10.0.40.0/24 on `enp1s0f1np1`. gpu-box was left out (NVML driver/library mismatch, 60 GB).
 - **Backups first:** `node.toml.bak-20261127-0606-pre-m7` on both, `/root/nft-ruleset-20261127-0606-pre-m7.nft` and `/root/iptables-20261127-0606-pre-m7.rules`. Firewall: `table inet ymir_ray` (copy in `/root/ymir-ray.nft`) drops TCP/UDP 6390-6399 and 10000-10999 except on `lo` and the two private links. It was applied with a 5-minute automatic rollback, which was cancelled once SSH, Tailscale, the link and Weirdnet were checked. It is **not persistent** (gone at reboot).
-- **Installer, for real:** `ymirctl engines install vllm --uv ~llm/.local/bin/uv` installed vLLM `0.34.1rc1.dev273+gef706a1b8` and Ray 2.60.1 into `/var/lib/llm/ymir/engines/vllm` on both; the record says nightly and Inkling. Inkling 2 Mini weights: `hf download thinkingmachines/Inkling-2-Mini` into `/srv/models/huggingface` on both (19 GB each, about 2.5 min).
-- **Run:** `group up` at 06:20:51, up at 06:23:51. `ray status`: 2 active nodes, 2/2 GPU in the placement group. Chats through the pool (`ymirctl chat --model inkling-2-mini-ray`): "pong" in 7.0 s, a 3-sentence answer in 11.0 s, about 400 words in 20.5 s; vLLM reported 52.5 tokens/s generation. `group down`: 20.6 s, then no Ray or vLLM process on either node; only m1's stand-in `llama-server` was still on the GPU.
-- **What it took (all in DESIGN):** tp 2 / pp 1 (no PP for Inkling), `size` above one node's `memory`, a Python-frontend wrapper (the Rust frontend fails on Inkling), text only (torch cu132 PTX vs driver 580), `ray_port` 6390 (Redis has 6379 on m1).
-- **Security gap (open):** the listener check sees only the `ray start` process group. Ray's workers (vLLM, NCCL, torch.distributed) listened on all interfaces outside the pinned ports, on m1's LAN address (192.168.1.218) and on m2's Tailscale address (100.92.9.99). The group was not refused. The run was kept short and torn down. Fix next: check Ray's workers by session or process tree, pin them to the link (`NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, `VLLM_HOST_IP`), log trusted listeners at info. Until then don't use `ray_trust_firewall`.
+- **Installer, for real:** `ymirctl engines install vllm --uv ~svc/.local/bin/uv` installed vLLM `0.34.1rc1.dev273+gef706a1b8` and Ray 2.60.1 into `/var/lib/ymir/engines/vllm` on both; the record says nightly and Inkling. Inkling 2 Mini weights: `hf download thinkingmachines/Inkling-2-Mini` into `/srv/models/huggingface` on both (19 GB each, about 2.5 min).
+- **Run:** `group up` at 06:20:51, up at 06:23:51. `ray status`: 2 active nodes, 2/2 GPU in the placement group. Chats through the pool (`ymirctl chat --model inkling-2-mini-ray`): "pong" in 7.0 s, a 3-sentence answer in 11.0 s, about 400 words in 20.5 s; vLLM reported 52.5 tokens/s generation. `group down`: 20.6 s, then no Ray or vLLM process on either node; only spark-1's stand-in `llama-server` was still on the GPU.
+- **What it took (all in DESIGN):** tp 2 / pp 1 (no PP for Inkling), `size` above one node's `memory`, a Python-frontend wrapper (the Rust frontend fails on Inkling), text only (torch cu132 PTX vs driver 580), `ray_port` 6390 (Redis has 6379 on spark-1).
+- **Security gap (open):** the listener check sees only the `ray start` process group. Ray's workers (vLLM, NCCL, torch.distributed) listened on all interfaces outside the pinned ports, on spark-1's LAN address and on spark-2's Tailscale address. The group was not refused. The run was kept short and torn down. Fix next: check Ray's workers by session or process tree, pin them to the link (`NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, `VLLM_HOST_IP`), log trusted listeners at info. Until then don't use `ray_trust_firewall`.
 - **Installer follow-ups:** choose a torch CUDA build the driver can run (580 → cu130), not the newest; check the checkpoint's own architecture (`Inkling2LoopForConditionalGeneration`) as well.
-- **Left on the nodes:** both `node.toml` files restored from the backups (the test config is in `node.toml.m7-test-20261127`); the managed venv, uv in `~llm/.local/bin`, the Inkling weights, the `vllm-pyfrontend` wrapper and the runtime nft table stay. m2's `ymird.service` reports its unit file changed on disk; that was there before this run.
+- **Left on the nodes:** both `node.toml` files restored from the backups (the test config is in `node.toml.m7-test-20261127`); the managed venv, uv in `~svc/.local/bin`, the Inkling weights, the `vllm-pyfrontend` wrapper and the runtime nft table stay. spark-2's `ymird.service` reports its unit file changed on disk; that was there before this run.
 
 ## 2026-11-26 18:38 EST: v0.22.0 released
 
-**Release:** [v0.22.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.22.0) (release commit 70ff1e9 on e704ad8; Release run 45905897897 green, CI, macOS, Pages and FreeBSD green on e704ad8): M7 vLLM with Ray groups (`backend = "vllm-ray"`, private link only, mocks only), `ymirctl engines install vllm` (a managed vLLM nightly that runs Inkling 2 Mini, plus Ray), and video limits in catalog/1 (LF-43). 44 files on GitHub: leak scan 33 files, 0 hits, then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.22.0` EXIT 0); `weirdnet_release.py assets 0.22.0` ok for linux, macos, windows and both FreeBSD files. Arch recipes 1847744 on main; TAUR ymir-bin and ymir-cuda-bin 0.22.0-1 (dry-run first). Committed straight to main (Michael: no PRs). No live nodes touched. The dev box was replaced mid-release (about 17:20 EST) and its alien-blue key had to be re-authorized; nothing was lost.
+**Release:** [v0.22.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.22.0) (release commit 70ff1e9 on e704ad8; Release run 45905897897 green, CI, macOS, Pages and FreeBSD green on e704ad8): M7 vLLM with Ray groups (`backend = "vllm-ray"`, private link only, mocks only), `ymirctl engines install vllm` (a managed vLLM nightly that runs Inkling 2 Mini, plus Ray), and video limits in catalog/1 (LF-43). 44 files on GitHub: leak scan 33 files, 0 hits, then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.22.0` EXIT 0); `weirdnet_release.py assets 0.22.0` ok for linux, macos, windows and both FreeBSD files. Arch recipes 1847744 on main; TAUR ymir-bin and ymir-cuda-bin 0.22.0-1 (dry-run first). Committed straight to main (the project lead: no PRs). No live nodes touched. The dev box was replaced mid-release (about 17:20 EST) and its dev-box key had to be re-authorized; nothing was lost.
 
-**Next:** a real GPU test of `vllm-ray` and of the vLLM nightly with Inkling 2 Mini waits on Michael picking hardware. When vLLM 0.35.0 is on PyPI, the installer can drop the nightly default.
+**Next:** a real GPU test of `vllm-ray` and of the vLLM nightly with Inkling 2 Mini waits on the project lead picking hardware. When vLLM 0.35.0 is on PyPI, the installer can drop the nightly default.
 
 ## 2026-11-26 16:59 EST: vLLM installer defaults to a nightly that runs Inkling 2 Mini (on main)
 
-Michael (11-26): "Make sure it is a version of vLLM that can run Inkling 2 mini". No live node touched.
+The project lead (11-26): "Make sure it is a version of vLLM that can run Inkling 2 mini". No live node touched.
 
 - Requirement, verified 2026-11-26: Inkling 2 Mini needs vLLM with [vllm#69028](https://github.com/vllm-project/vllm/pull/69028) (merged 2026-11-21, `ab18334`). No release has it: PyPI's newest is 0.34.0 (2026-11-16), which lacks it, and the [recipe](https://recipes.vllm.ai/thinkingmachines/Inkling-2-Mini) says "vLLM 0.35.0+ nightly" (nightly wheel or `vllm/vllm-openai:nightly`). The nightly index then served `0.34.1rc1.dev231+g43108ffcc`, 341 commits past `ab18334`, whose registry has `InklingForCausalLM` and `InklingForConditionalGeneration`. The recipe pins no `transformers` or Ray version.
 - [vllm_install.rs](crates/ymir-core/src/vllm_install.rs): the default install adds `--extra-index-url https://wheels.vllm.ai/nightly` (uv `--prerelease=allow`, pip `--pre`); `--version V` installs a PyPI release and `--index-url` replaces the nightly. After installing it runs the venv's Python against vLLM's `ModelRegistry` and records `inkling` and `nightly` in `ymir-install.json`; a nightly install without Inkling fails, a pinned release without it says so.
@@ -289,7 +289,7 @@ Michael (11-26): "Make sure it is a version of vLLM that can run Inkling 2 mini"
 
 ## 2026-11-26 16:30 EST: `ymirctl engines install vllm` (on main)
 
-Michael (11-26): "Also, make installing vLLM easy with Ymir". Built on the dev box; no live node touched.
+The project lead (11-26): "Also, make installing vLLM easy with Ymir". Built on the dev box; no live node touched.
 
 - [vllm_install.rs](crates/ymir-core/src/vllm_install.rs) and [engines.rs](crates/ymirctl/src/engines.rs): `ymirctl engines install|upgrade|status|uninstall vllm`. It makes a venv at `<home>/engines/vllm` (uv `venv --python 3.12` plus `pip install --torch-backend=auto|cpu`, else `python3 -m venv` plus pip, refusing Python outside 3.10 to 3.13) and installs `vllm[==V] ray`. The accelerator is detected (nvidia-smi, rocminfo or /opt/rocm, else CPU) or set with `--accel`; ROCm and CPU need `--index-url`, since PyPI's vLLM wheels are CUDA builds. Flags: `--version`, `--uv`, `--python`, `--reinstall`, `--force` (non-Linux), `--dry-run`. After installing it checks `vllm --version` and `ray --version` and writes `ymir-install.json`. Uninstall removes the venv only when that record is there.
 - Discovery was wired in 04ef62d: `vllm = "auto"` and `ray = "auto"` use `engines/vllm/bin/` before `PATH`. `ymirctl setup` now points at the installer when vLLM is missing.
@@ -301,10 +301,10 @@ Michael (11-26): "Also, make installing vLLM easy with Ymir". Built on the dev b
 
 ## 2026-11-26 16:14 EST: M7 vLLM with Ray groups (on main, mocks only)
 
-Michael (11-26): "Let's start on the Ray groups then!" Built on the dev box only; m1, m2 and starbase not touched.
+The project lead (11-26): "Let's start on the Ray groups then!" Built on the dev box only; spark-1, spark-2 and gpu-box not touched.
 
 - [ray.rs](crates/ymir-core/src/ray.rs) and `RpcWorkers::up_ray` in [group.rs](crates/ymir-core/src/group.rs): `[[inference.split]] backend = "vllm-ray"` plans worker kind `ray`, with `ray.port`, `vllm.tp` and `vllm.pp` in the plan. All members get `GroupUp` at once. The leader runs `ray start --head --block` on its `private_link`, waits for every member's `ray start --block --address` (`ray status`), then runs `vllm serve --distributed-executor-backend ray` on loopback (key in `VLLM_API_KEY`). Sizing: tensor parallel is the fewest GPUs of any member (`gpus` per node, default 1), pipeline parallel is the member count; both can be overridden, and the planner refuses a `TP x PP` that does not fit.
-- Security: Ray binds the link only, `ray_args` may not touch the bind flags, and Ymir lists each Ray process group's TCP listeners (`/proc`) after start, join and vLLM ready, and on every watch tick. Anything off the link or loopback refuses the group and tears it down. Real Ray's GCS listens on all interfaces anyway, so a real cluster needs a host firewall plus `[model] ray_trust_firewall = true` (off by default). **Michael decides** on that flag and the firewall when he picks hardware. Linux only.
+- Security: Ray binds the link only, `ray_args` may not touch the bind flags, and Ymir lists each Ray process group's TCP listeners (`/proc`) after start, join and vLLM ready, and on every watch tick. Anything off the link or loopback refuses the group and tears it down. Real Ray's GCS listens on all interfaces anyway, so a real cluster needs a host firewall plus `[model] ray_trust_firewall = true` (off by default). **The project lead decides** on that flag and the firewall when he picks hardware. Linux only.
 - Teardown: every group process leads its own process group; stop = SIGTERM to the group, 10 s, SIGKILL; dropping a handle kills the group; `ymird` shutdown stops all groups (and a start still waiting gives up). If the leader fails, the coordinator stops waiting on members and takes down any that come up later.
 - `[model] vllm = "auto"` and new `ray = "auto"` prefer the managed venv `engines/vllm/bin/` before `PATH`. The `ymirctl` installer for that venv comes next.
 - Mocks: [ymir-mock-ray](crates/ymir-testkit/src/bin/ymir-mock-ray.rs) (head with a child in its process group; `--mock-bind-any` listens on 0.0.0.0 like the GCS); the mock engine now also acts as `vllm serve` (Ray executor: refuses when the cluster has fewer nodes than `--pipeline-parallel-size`).
@@ -315,7 +315,7 @@ Michael (11-26): "Let's start on the Ray groups then!" Built on the dev box only
 
 ## 2026-11-26 15:10 EST: video milestone 1, context and media limits in catalog/1 (merged `feature/video-upload`, LF-43)
 
-Michael (11-26): "Let's do the video uploads". Bragi samples clips into frames sized from the limits Ymir reports and refuses when they are missing (Bragi merged the same day), so Ymir's part is milestone 1 of [docs/design/video.md](docs/design/video.md): report limits, never invent them. Weirdnet Lead published weirdnet-agent 0.5.7 (`MediaLimits`, `CatalogModel::limits`), weirdnet-backends 0.4.8 (`Capabilities::limits`, `ModelLaunch::limits`, `ModelStatus::limits`) and weirdnet-openai 0.2.4 (`Bridge::with_max_request_bytes`, 413 with `x-weirdnet-max-request-bytes`, `/v1/models` `weirdnet.limits`) for this; Cargo.toml and release.toml `[[requires]]` bumped.
+The project lead (11-26): "Let's do the video uploads". Bragi samples clips into frames sized from the limits Ymir reports and refuses when they are missing (Bragi merged the same day), so Ymir's part is milestone 1 of [docs/design/video.md](docs/design/video.md): report limits, never invent them. Weirdnet Lead published weirdnet-agent 0.5.7 (`MediaLimits`, `CatalogModel::limits`), weirdnet-backends 0.4.8 (`Capabilities::limits`, `ModelLaunch::limits`, `ModelStatus::limits`) and weirdnet-openai 0.2.4 (`Bridge::with_max_request_bytes`, 413 with `x-weirdnet-max-request-bytes`, `/v1/models` `weirdnet.limits`) for this; Cargo.toml and release.toml `[[requires]]` bumped.
 
 - [model_node.rs](crates/ymir-core/src/model_node.rs): `request_context(engine, context, slots)`, the context one request can count on (llama.cpp's `--ctx-size` split over its slots), `None` when none is set; `limits_line` for status text.
 - [coordinator.rs](crates/ymir-core/src/coordinator.rs): `CatalogRow::context` is the smallest across the nodes that have the model, `None` when any of them doesn't say; `CatalogRow::limits` folds every node's `ModelStatus::limits()` with `MediaLimits::tightest` from `UNKNOWN`, so a field nobody reports stays absent. catalog/1 entries carry both (`with_context`, `with_limits`).
@@ -323,15 +323,15 @@ Michael (11-26): "Let's do the video uploads". Bragi samples clips into frames s
 - [ymirctl status](crates/ymirctl/src/lib.rs): `context N per request` / `context not reported`, `limits: ...` / `media limits not reported` for chat models.
 - Tests in [tests/nodes.rs](crates/ymir-core/tests/nodes.rs): `the_catalog_reports_the_context_a_request_can_count_on_and_never_invents_one`, `the_catalog_reports_the_strictest_media_limits_and_leaves_unknown_ones_out`. Docs: DESIGN "Limits for media", [video.md](docs/design/video.md) status, CHANGELOG.
 
-**Checks:** on alien-blue, after merging main v0.21.0: `cargo fmt --all --check`; clippy `--workspace --all-targets -D warnings`; `cargo test --workspace --no-fail-fast` 61 suites, 410 passed, 1 failed, 7 ignored. The failure was `m5` `an_inference_node_dying_mid_answer_is_resumed_with_the_full_context` (`refused: no-epoch-key` while warming up) with the box at load 60 to 97 from other work; `m5` alone then passed 4/4. The run before had `conversations_sync_and_any_inference_node_answers_from_them` fail the same way once and pass alone; the same m5 load flake as on 10:45. The new catalog tests pass. `release_requires` caught release.toml still asking for agent 0.5.6 and backends 0.4.7; both are bumped.
+**Checks:** on dev-box, after merging main v0.21.0: `cargo fmt --all --check`; clippy `--workspace --all-targets -D warnings`; `cargo test --workspace --no-fail-fast` 61 suites, 410 passed, 1 failed, 7 ignored. The failure was `m5` `an_inference_node_dying_mid_answer_is_resumed_with_the_full_context` (`refused: no-epoch-key` while warming up) with the box at load 60 to 97 from other work; `m5` alone then passed 4/4. The run before had `conversations_sync_and_any_inference_node_answers_from_them` fail the same way once and pass alone; the same m5 load flake as on 10:45. The new catalog tests pass. `release_requires` caught release.toml still asking for agent 0.5.6 and backends 0.4.7; both are bumped.
 
 **Next:** transcription route (milestone 2); the remaining Weirdnet asks (`weirdnet-media`, a video part and modality, a transcription call, `weirdnet-mcp` content blocks, an ffmpeg recipe).
 
 ## 2026-11-26 15:05 EST: v0.21.0 released
 
-**Release:** [v0.21.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.21.0) (release commit 6f087b3 on 5e2b602; Release run 45870102685, green, the first with the FreeBSD job): M6 semantic answer cache (`weirdnet-semcache` 0.2.2), one sync session per device (`weirdnet-sync` 0.8.5 `pull_types_shared`), M9 FreeBSD rc.d service and `x86_64-unknown-freebsd` `.tar.gz` and `.pkg` (helpers 0.4.1 FreeBSD `[[platforms]]`). 44 files on GitHub: leak scan 33 files, 0 hits, then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.21.0` EXIT 0; no FreeBSD update bundle, FreeBSD is GitHub-only); `weirdnet_release.py assets 0.21.0` ok for linux, macos, windows and both FreeBSD files. Arch recipes 614d11b on main; TAUR ymir-bin and ymir-cuda-bin 0.21.0-1 (dry-run first). Committed straight to main (Michael: no PRs). No live nodes touched. `pub.sh`'s download ran at ~0.5 MB/s on alien-blue for most of the afternoon, so the publish took about 2 h.
+**Release:** [v0.21.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.21.0) (release commit 6f087b3 on 5e2b602; Release run 45870102685, green, the first with the FreeBSD job): M6 semantic answer cache (`weirdnet-semcache` 0.2.2), one sync session per device (`weirdnet-sync` 0.8.5 `pull_types_shared`), M9 FreeBSD rc.d service and `x86_64-unknown-freebsd` `.tar.gz` and `.pkg` (helpers 0.4.1 FreeBSD `[[platforms]]`). 44 files on GitHub: leak scan 33 files, 0 hits, then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.21.0` EXIT 0; no FreeBSD update bundle, FreeBSD is GitHub-only); `weirdnet_release.py assets 0.21.0` ok for linux, macos, windows and both FreeBSD files. Arch recipes 614d11b on main; TAUR ymir-bin and ymir-cuda-bin 0.21.0-1 (dry-run first). Committed straight to main (the project lead: no PRs). No live nodes touched. `pub.sh`'s download ran at ~0.5 MB/s on dev-box for most of the afternoon, so the publish took about 2 h.
 
-**Next:** M7 vLLM with Ray groups waits on Michael (GPU hardware; Ray has no auth). M9: OpenBSD (opted out in `release.toml`), GhostBSD and DragonFly not started; a FreeBSD self-update bundle and aarch64 FreeBSD are not built. M6: pool-mode semantic cache, Redis backend, persisting entries.
+**Next:** M7 vLLM with Ray groups waits on the project lead (GPU hardware; Ray has no auth). M9: OpenBSD (opted out in `release.toml`), GhostBSD and DragonFly not started; a FreeBSD self-update bundle and aarch64 FreeBSD are not built. M6: pool-mode semantic cache, Redis backend, persisting entries.
 
 ## 2026-11-26 10:45 EST: M6 semantic answer cache; one sync session per device (merged `feature/semcache`)
 
@@ -355,7 +355,7 @@ Michael (11-26): "Let's do the video uploads". Bragi samples clips into frames s
 
 ## 2026-11-26 10:25 EST: v0.20.0 released
 
-**Release:** [v0.20.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.20.0) (release commit 7cec694 on 1a934ac, the `--no-ff` merges of `docs/bragi-status-0.15` ddb2210, `feature/push-wake` 77d35dc and `feature/m6-placement` 1a934ac; Release run 45838670704, green): M6 `ymirctl move` (also the `ymir_move_model` MCP tool), placement with replica counts under the `ymir.scheduler` lease (`[inference.placement]`), and push wake-ups of Bragi devices from seed holders. 42 files on GitHub: leak scan 31 files, 0 hits, then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.20.0` EXIT 0); `weirdnet_release.py assets 0.20.0` ok. Arch recipes f9bf1cd on main; TAUR ymir-bin and ymir-cuda-bin 0.20.0-1 (dry-run first). Committed straight to main (Michael: no PRs). No live nodes touched.
+**Release:** [v0.20.0](https://github.com/WeirdBrains/ymir/releases/tag/v0.20.0) (release commit 7cec694 on 1a934ac, the `--no-ff` merges of `docs/bragi-status-0.15` ddb2210, `feature/push-wake` 77d35dc and `feature/m6-placement` 1a934ac; Release run 45838670704, green): M6 `ymirctl move` (also the `ymir_move_model` MCP tool), placement with replica counts under the `ymir.scheduler` lease (`[inference.placement]`), and push wake-ups of Bragi devices from seed holders. 42 files on GitHub: leak scan 31 files, 0 hits, then 4 Arch `.sig`s and 6 signed update bundles plus their sums (`sign-release.sh 0.20.0` EXIT 0); `weirdnet_release.py assets 0.20.0` ok. Arch recipes f9bf1cd on main; TAUR ymir-bin and ymir-cuda-bin 0.20.0-1 (dry-run first). Committed straight to main (the project lead: no PRs). No live nodes touched.
 
 **Next:** M9 FreeBSD (rc.d service, `package.py` tar.gz/pkg, FreeBSD VM CI job) and the M6 semantic cache (`weirdnet-semcache` 0.2.2) with one sync session per device (`weirdnet-sync` 0.8.5 `pull_types_shared`), merging to main next.
 
@@ -365,7 +365,7 @@ Michael (11-26): "Let's do the video uploads". Bragi samples clips into frames s
 
 **Known flake:** `train_board.rs` `a_lapsed_board_claim_is_taken_over_after_the_wait` failed once on CI (45795286711, add1902, Linux): the cut-off device kept renewing its lease. Likely cause: a paused weirdnet-net node still dials out to addresses it remembers, and a resumed `/tcp/0` listener can get its old port back, so the test's `isolate()` did not cut it off. Fix on `fix/board-isolate` (875955a): `isolate()` brings the other devices back on addresses the cut-off one never saw; train_board 3/3 locally, going through CI after this release. Separately, main's push CI 45815845665 (79b55b6) failed once on Windows only with the runner's disk full in kvfit's sparse test files (NTFS does not keep `set_len` files sparse); the rerun passed.
 
-**Next:** merge `fix/board-isolate` once green. Two-node training on real nodes waits for Michael.
+**Next:** merge `fix/board-isolate` once green. Two-node training on real nodes waits for the project lead.
 
 ## 2026-11-26 08:50 EST: M6 placement and replication, `ymir_move_model`, a daemon test for `ymirctl move` (branch `feature/m6-placement`, LD-3)
 
@@ -374,7 +374,7 @@ Michael (11-26): "Let's do the video uploads". Bragi samples clips into frames s
 - [mcp.rs](crates/ymirctl/src/mcp.rs): `ymir_move_model` (MUTATES THE POOL, `confirm: true`, `grace` capped at 600 s), hidden by `--read-only`.
 - **Tests:** `placement::tests` (5); [m6_move.rs](crates/ymir-testkit/tests/m6_move.rs) (daemons: the move waits about 2.9 s for a slow answer on the source, which finishes whole; refusals change nothing; the MCP tool refuses without confirm and moves it back); [m6_placement.rs](crates/ymir-testkit/tests/m6_placement.rs) (three model nodes: two replicas come up, stay at two for 8 s, a drain brings up the third, a resume settles back to two; 3 of 3 runs); [m6_scheduler_lease.rs](crates/ymir-testkit/tests/m6_scheduler_lease.rs) (two cert-only inference nodes: one holder, the other takes over with a higher term). The daemon helpers from `m6.rs` moved to [tests/common/pool.rs](crates/ymir-testkit/tests/common/pool.rs). Checks: fmt, clippy `-D warnings`, `cargo test --workspace` (59 suites green), links.
 - **Not done (M6):** publishing the plan (`publish_plan` under a sealed `ymir.plan` type; cert-only inference grants would need to list it), fencing loads/unloads on model nodes (`FenceGuard`), lease participation for seed-holding inference nodes (they need an `ymir.inference` grant), cloud-wide swap, prefix warming, the semantic cache (needs `weirdnet-semcache`; asked of the Weirdnet lead).
-- **M7 audit (vLLM with Ray groups):** the protocol is ready (`GroupUp`/`GroupDown` in weirdnet-backends 0.4.7 carry a worker kind string; `RpcWorkers::up` answers `Unsupported` for `ray`), so no crate change is needed for the plumbing. To build: a Ray worker kind (`ray start --head` on the leader, `ray start --address` on members, bound to the private link), a vLLM leader (`vllm serve --distributed-executor-backend ray` with tensor/pipeline sizes from `plan_group`), teardown like RPC groups, and a mock `ray`/`vllm` for the testkit. Risk: Ray has no authentication of its own (GCS, dashboard and worker ports would let anyone on the link run code), so it must stay private-link-only with the ports fenced, which needs an owner decision. A real check needs two GPU machines on a fast private link (server-a/server-b or a RoCE pair), so it waits for Michael.
+- **M7 audit (vLLM with Ray groups):** the protocol is ready (`GroupUp`/`GroupDown` in weirdnet-backends 0.4.7 carry a worker kind string; `RpcWorkers::up` answers `Unsupported` for `ray`), so no crate change is needed for the plumbing. To build: a Ray worker kind (`ray start --head` on the leader, `ray start --address` on members, bound to the private link), a vLLM leader (`vllm serve --distributed-executor-backend ray` with tensor/pipeline sizes from `plan_group`), teardown like RPC groups, and a mock `ray`/`vllm` for the testkit. Risk: Ray has no authentication of its own (GCS, dashboard and worker ports would let anyone on the link run code), so it must stay private-link-only with the ports fenced, which needs an owner decision. A real check needs two GPU machines on a fast private link (server-a/server-b or a RoCE pair), so it waits for the project lead.
 - **M9 audit (BSD packages):** not built. Needs a FreeBSD CI job (a VM, as Bragi's `platforms.yml` `freebsd` job), `scripts/package.py` support for a FreeBSD `tar.gz` and a `pkg` (`+MANIFEST`), an `rc.d` script in `ymirctl service install` (systemd, launchd and Windows only today), and `llamacpp = "system:..."` from FreeBSD's `misc/llama-cpp` port (upstream publishes no BSD builds; no vLLM). OpenBSD: `tar.gz` only. A cross `cargo check --target x86_64-unknown-freebsd` from Linux stops at `aws-lc-sys` (C, via `weirdnet-net` → libp2p-quic → quinn → aws-lc-rs) without a FreeBSD sysroot, so the build check belongs in the FreeBSD VM job; Bragi's FreeBSD job already builds the same `weirdnet-net` stack natively.
 - **Not merged:** Ymir main is LD-1's until v0.19.0 is DONE.
 
@@ -402,7 +402,7 @@ Michael (11-26): "Let's do the video uploads". Bragi samples clips into frames s
 
 **Checks:** workspace clippy `-D warnings`; blobs_net 3/3, train_blobs 1/1, p3b, train_daemon, train_isolation, train_board (see the CI runs below).
 
-**Not done:** a broken transfer starts the bundle again (no partial resume); no bandwidth cap or progress events; fetched bundles stay in the store until it is cleaned like any other; nodes on 0.18.0 or older don't serve `/ymir/blobs/1` (the fetch fails over to the next holder, else the attempt is retried). Two-node training on real nodes waits for Michael. No live nodes were touched.
+**Not done:** a broken transfer starts the bundle again (no partial resume); no bandwidth cap or progress events; fetched bundles stay in the store until it is cleaned like any other; nodes on 0.18.0 or older don't serve `/ymir/blobs/1` (the fetch fails over to the next holder, else the attempt is retried). Two-node training on real nodes waits for the project lead. No live nodes were touched.
 
 ## 2026-11-26 06:45 EST: v0.18.0 released
 
@@ -473,7 +473,7 @@ Michael (11-26): "Let's do the video uploads". Bragi samples clips into frames s
 
 ## 2026-11-25 22:02 EST: model-upload U9: directories and projectors without --node, `--node auto`, rollouts on another inference node (branch `feature/upload-auto-node`)
 
-Michael asked at 9:33 PM ET for `ymirctl models upload` of folders and vision projectors without `--node`, with the node picked automatically (this machine if it serves models, else the pool node with room after 10% or 20 GiB free), and for the `--rollout --inference` gap to be closed.
+The project lead asked at 9:33 PM ET for `ymirctl models upload` of folders and vision projectors without `--node`, with the node picked automatically (this machine if it serves models, else the pool node with room after 10% or 20 GiB free), and for the `--rollout --inference` gap to be closed.
 
 **What changed**
 - `ymirctl models upload DIR|PROJECTOR` without `--node`: with the model role here, placed in this machine's models directory (`ymir_core::upload::local::place`: staged beside the store, hash-checked, moved in with its provenance, keeping `[model] upload_keep_free` free as the node does) and saved in node.toml by the code `/ymir/uploads/1` uses (`upload_net::save_entry`, split out of `UploadsService`); it serves after a restart. Without the model role it goes to `--node auto`. `--projector-for` no longer needs `--node`.
@@ -584,13 +584,13 @@ The first real `train run` (context 256, then 64) crashed in upstream `llama-fin
 
 **Checks:** `python3 scripts/test_trainer.py` 20 passed (new: `test_min_tokens`, `test_short_text_is_refused_before_training`, `test_enough_text_trains`, `test_context_is_rounded_up_to_256`, `test_tokenize_failure_is_refused`, `test_short_text_crash_without_tokenize`; new fake `scripts/testdata/fake_llama_tokenize.py`); `python3 scripts/test_engine.py` 6 passed; `cargo fmt --check`; clippy `--workspace --all-targets -D warnings`; `cargo test --workspace --locked` 340 passed, 0 failed, 7 ignored (new: testkit `the_large_fixture_dataset_is_accepted_for_training`). `p3a_llamacpp` with the trainer venv is left to CI.
 
-**Not tested:** a training run with the large fixture (not rerun yet, waiting for Michael's OK).
+**Not tested:** a training run with the large fixture (not rerun yet, waiting for the project lead's OK).
 
 **Next:** merge after CI; then a first real run on the large fixture once approved.
 
 ## 2026-11-25 07:31 EST: canary percentages (branch `feature/canary-percent`); the 0.15.0 cut was stopped for it
 
-Michael asked at 7:24 AM ET for a canary percentage such as 20 or 50 (decision 8 in [docs/design/model-upload.md](docs/design/model-upload.md)). The 0.15.0 cut that was running then was stopped before it committed, tagged or pushed anything (its version edits were reverted), so the release includes this.
+The project lead asked at 7:24 AM ET for a canary percentage such as 20 or 50 (decision 8 in [docs/design/model-upload.md](docs/design/model-upload.md)). The 0.15.0 cut that was running then was stopped before it committed, tagged or pushed anything (its version edits were reverted), so the release includes this.
 
 **What changed**
 - [crates/ymir-core/src/rollout_edit.rs](crates/ymir-core/src/rollout_edit.rs): `Change::Share { name, version, percent }`: the version gets exactly `percent` (0 to 100), the other versions with traffic the rest by their present weights (largest remainder, adding up to 100). Not capped at `CANARY_MAX`; an eval in the gate, when given, must pass (`force` skips it). Raw weights keep the gate.
@@ -616,7 +616,7 @@ Slice U7 of [docs/design/model-upload.md](docs/design/model-upload.md): over `--
 
 **Not tested:** real vLLM, MLX or llama.cpp with the uploaded files (mock engine); MLX end to end (MLX nodes are macOS); local uploads of directories and projectors (not built).
 
-**U8:** blocked. It needs request D (`CatalogModel::origin` and `license` in weirdnet-agent catalog/1), which weirdnet-agent 0.5.2 does not have. The request is drafted for Michael to send; nothing changed for U8.
+**U8:** blocked. It needs request D (`CatalogModel::origin` and `license` in weirdnet-agent catalog/1), which weirdnet-agent 0.5.2 does not have. The request is drafted for the project lead to send; nothing changed for U8.
 
 **Next:** merge, release 0.15.0; Bragi's copy fallback (branch `feature/upload-copy-fallback`) and Bragi 0.10.0.
 
@@ -647,7 +647,7 @@ Slice U6 of [docs/design/model-upload.md](docs/design/model-upload.md): upload o
 
 ## 2026-11-25 03:03 EST: rollouts over Weirdnet, `/ymir/rollouts/1` (branch `feature/rollouts-net`)
 
-The follow-up to model-upload U4, so Bragi and `ymirctl` on another device can put an upload into an inference node's rollout. Decisions of 2026-11-25 2:51 AM ET (made by llm dev from Michael's upload answers; he can override them) are in [docs/design/model-upload.md](docs/design/model-upload.md): any linked device, narrowed by `[inference] rollout_callers`; above the canary share the request carries eval rows or `force`; every operation remotely, rollback included; saved in node.toml by default, with an opt-out. Details in the plan's "`/ymir/rollouts/1` as built".
+The follow-up to model-upload U4, so Bragi and `ymirctl` on another device can put an upload into an inference node's rollout. Decisions of 2026-11-25 2:51 AM ET (made by the Ymir maintainer from the project lead's upload answers; he can override them) are in [docs/design/model-upload.md](docs/design/model-upload.md): any linked device, narrowed by `[inference] rollout_callers`; above the canary share the request carries eval rows or `force`; every operation remotely, rollback included; saved in node.toml by default, with an opt-out. Details in the plan's "`/ymir/rollouts/1` as built".
 
 **Changed:** `ymir_core::rollout_edit` (the rules, moved from `ymirctl`, behaviour unchanged), `ymir_core::rollouts_net` (service, server, client), `[inference] remote_rollouts` and `rollout_callers`, `ControlRequest::RemoteRollouts`, `ymirctl models rollout ... --inference NODE [--no-persist]`. Docs: CHANGELOG, DESIGN, the plan, the site's ymirctl page.
 
@@ -894,7 +894,7 @@ B go to the Weirdnet lead once the plan is confirmed.
 - P3a trainer: upstream `llama-finetune` tokenizes with `parse_special=false`, so chat-template special tokens train as text. Decided 2026-11-24: patched in the trainer build (`feature/trainer-parse-special`) until upstream releases a fix (draft ggml-org/llama.cpp#31258).
 - Bench on macOS: macOS refuses both memory limits, so code answers are left unscored there. Allow scoring with CPU, file and process limits only?
 - Publishing update bundles and announcements needs the release script and the org keys.
-- The whitepaper roadmap line (docs/whitepaper/sections/12-roadmap.tex) still says the fetcher is next; it is Michael's file.
+- The whitepaper roadmap line (docs/whitepaper/sections/12-roadmap.tex) still says the fetcher is next; it is the project lead's file.
 
 **Local state:** the dev box's own Ymir checkout has a stash "local: release.yml aarch64 on 24.04 + CUDA check in docker" (main already has the 24.04-arm runner; compare before dropping). The phase log is kept off-repo on the dev box.
 
@@ -965,7 +965,7 @@ Infra's cut was blocked: `release.toml` still required `weirdnet-backends` 0.4.2
 ## 2026-11-24: training plan P3a, fine-tuning on one node (branch `feat/p3a-trainer`)
 
 **What changed**
-- Michael's decisions (2026-11-24). The trainer is upstream llama.cpp full fine-tuning plus a LoRA extraction step, pinned to one build ([docs/design/training.md](docs/design/training.md), decision 1 updated). The reserve command is approved, shipped as [`weirdnet-backends` 0.4.3](https://crates.io/crates/weirdnet-backends/0.4.3): `Supervisor::reserve`/`release`, node/1 `Reserve`/`Release`, `Capability::reserved`.
+- The project lead's decisions (2026-11-24). The trainer is upstream llama.cpp full fine-tuning plus a LoRA extraction step, pinned to one build ([docs/design/training.md](docs/design/training.md), decision 1 updated). The reserve command is approved, shipped as [`weirdnet-backends` 0.4.3](https://crates.io/crates/weirdnet-backends/0.4.3): `Supervisor::reserve`/`release`, node/1 `Reserve`/`Release`, `Capability::reserved`.
 - `ymir_core::train`:
   - `[train]` in node.toml: `trainer`, `build`, `work_dir`, `env`.
   - The trainer interface: `version`, `train`, `extract-lora`, JSON-line events, SIGTERM to cancel. `check_trainer` refuses another interface or build.
@@ -1030,7 +1030,7 @@ Infra's cut was blocked: `release.toml` still required `weirdnet-backends` 0.4.2
 ## 2026-11-24: weirdnet-backends 0.4.2, engine port race (branch `deps/backends-0.4.2`)
 
 **What changed**
-- `weirdnet-backends` 0.4.2 (released for this, approved by Michael): before an engine is ready the supervisor checks `/v1/models` with the launch's key lists the model; if another server answers on the port, or the engine exits while loading because the port was taken, the launch is retried on a new port (3 tries) and isn't counted as a crash.
+- `weirdnet-backends` 0.4.2 (released for this, approved by the project lead): before an engine is ready the supervisor checks `/v1/models` with the launch's key lists the model; if another server answers on the port, or the engine exits while loading because the port was taken, the launch is retried on a new port (3 tries) and isn't counted as a crash.
 - Ymir: `weirdnet-backends` 0.4.2 in `Cargo.toml`/`Cargo.lock`; `release.toml` `[[requires]]` 0.4.2; the mock engine's `/v1/models` checks the key, as real engines do.
 
 **Checks run**: fmt; clippy `--workspace --all-targets --locked -D warnings`; `cargo test --workspace --locked --no-fail-fast`: 263 passed, 0 failed, 7 ignored. The `adapters` end-to-end test binary 200 times, 24 at a time, with 24 busy loops (load average about 30): 0 failures.
@@ -1044,7 +1044,7 @@ Infra's cut was blocked: `release.toml` still required `weirdnet-backends` 0.4.2
 - `m2::wraps_a_stock_server_without_owning_it` starts the mock engine with `--port 0` and reads the port it prints (the mock now prints `local_addr`; so does the mock rpc-server).
 - `m7`, `real_split`, `real_bundle` need ports written into node.toml or a command line before the server binds, so they use `ymir_testkit::config_port()`: a free port in 20000..32000, below the ephemeral ranges that port-0 binds and outgoing connections use.
 
-**Checks run**: fmt; clippy `-D warnings`; `cargo test --workspace --locked --no-fail-fast`: 263 passed, 0 failed, 7 ignored. Stress, 5000 runs of the `mcp_http` test binary, 48 at a time, with 48 busy loops (load average 88 to 140): new 0 failures; the old binary in the same conditions 510 failures (mostly 401 from another test's server, some refused/reset). `m2`'s wrap test 100 runs, 16 at a time: 0 failures.
+**Checks run**: fmt; clippy `-D warnings`; `cargo test --workspace --locked --no-fail-fast`: 263 passed, 0 failed, 7 ignored. Stress, 5000 runs of the `mcp_http` test binary, 48 at a time, with 48 busy loops (load average 88 to 140): new 0 failures; the old binary in the same conditions 510 failures (mostly 401 from another test's server, some refused/reset). `spark-2`'s wrap test 100 runs, 16 at a time: 0 failures.
 
 **Not changed**: `weirdnet-backends`' supervisor still picks a free port for each engine it starts (the engine has to be told its port); that is crate code and not touched here.
 
@@ -1075,7 +1075,7 @@ Infra's cut was blocked: `release.toml` still required `weirdnet-backends` 0.4.2
 ## 2026-11-23: live LoRA adapter changes on new Weirdnet crates (branch `weirdnet-live-adapters`)
 
 **What changed**
-- Weirdnet crates released for it (approved by Michael): `weirdnet-agent` 0.5.2 (`Request::adapter_scale`, `CatalogModel::base`), `weirdnet-backends` 0.4.1 (live adapter add/remove on vLLM, live scale on llama.cpp, per-request scale, models/1 `ServeAdapter`/`UnserveAdapter`/`AdapterScale`), `weirdnet-alerts` 0.2.2 (takes backends 0.4), `weirdnet-openai` 0.2.2 (`adapter_scale` body field, `weirdnet.base`).
+- Weirdnet crates released for it (approved by the project lead): `weirdnet-agent` 0.5.2 (`Request::adapter_scale`, `CatalogModel::base`), `weirdnet-backends` 0.4.1 (live adapter add/remove on vLLM, live scale on llama.cpp, per-request scale, models/1 `ServeAdapter`/`UnserveAdapter`/`AdapterScale`), `weirdnet-alerts` 0.2.2 (takes backends 0.4), `weirdnet-openai` 0.2.2 (`adapter_scale` body field, `weirdnet.base`).
 - Ymir: those versions; `ymir_core::engine_alerts` removed (ymird uses `weirdnet_alerts::engine::monitor` again); `agent_catalog` sets each adapter's `base`; `ModelsOp::{ServeAdapter, UnserveAdapter, AdapterScale}` in process and over models/1; `ymirctl models adapter serve | unserve | scale --node`; `ymirctl chat --adapter-scale`.
 - Docs: [DESIGN.md](docs/DESIGN.md) (P4a "Live changes"), [training.md](docs/design/training.md) P4a paragraph, [CHANGELOG.md](CHANGELOG.md).
 
@@ -1254,7 +1254,7 @@ Infra's cut was blocked: `release.toml` still required `weirdnet-backends` 0.4.2
 
 **Not tested:** a real MCP client (Cursor, Claude, VS Code) and a 2026-07-28 client; Windows (CI on the branch is the check).
 
-**What's next:** merge on Michael's OK; a bench tool after `feature/pool-bench` merges.
+**What's next:** merge on the project lead's OK; a bench tool after `feature/pool-bench` merges.
 
 ## 2026-11-21: `ymirctl mcp`, an MCP server (LF-16, branch `feature/mcp-v2`, based on `feature/model-search-pull` b0a425a)
 

@@ -1159,15 +1159,15 @@ mod tests {
         assert!(u.contains(&format!("RestartForceExitStatus={}\n", crate::autoupdate::RESTART_EXIT_CODE)), "{u}");
         let mut sys = spec();
         sys.scope = Scope::System;
-        sys.run_as = Some("llm".into());
+        sys.run_as = Some("ymir".into());
         let u = systemd_unit(&sys);
-        assert!(u.contains("User=llm\n") && u.contains("WantedBy=multi-user.target") && u.contains("After=network-online.target"), "{u}");
+        assert!(u.contains("User=ymir\n") && u.contains("WantedBy=multi-user.target") && u.contains("After=network-online.target"), "{u}");
     }
 
     #[test]
     fn the_system_service_home_is_read_from_its_file() {
-        let unit = "[Service]\nUser=llm\nExecStart=/usr/bin/ymirctl --home /var/lib/llm/ymir update boot --exec --installed /usr/bin/ymird -- --home /var/lib/llm/ymir\n";
-        assert_eq!(parse_service_home(unit), Some((PathBuf::from("/var/lib/llm/ymir"), Some("llm".into()))));
+        let unit = "[Service]\nUser=ymir-svc\nExecStart=/usr/bin/ymirctl --home /var/lib/ymir update boot --exec --installed /usr/bin/ymird -- --home /var/lib/ymir\n";
+        assert_eq!(parse_service_home(unit), Some((PathBuf::from("/var/lib/ymir"), Some("ymir-svc".into()))));
         let env = "[Service]\nUser=ymir\nEnvironment=YMIR_HOME=/srv/ymir\nExecStart=/usr/bin/ymird\n";
         assert_eq!(parse_service_home(env), Some((PathBuf::from("/srv/ymir"), Some("ymir".into()))));
         let plist = "<key>UserName</key><string>ymir</string><key>ProgramArguments</key><array><string>/opt/ymir/ymird</string><string>--home</string><string>/Library/Application Support/Ymir</string></array>";

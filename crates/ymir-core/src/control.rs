@@ -986,7 +986,7 @@ pub struct ControlHandler {
 }
 
 impl ControlHandler {
-    /// A model node's device name (`m1`) when the roster has one, else its name (a peer id).
+    /// A model node's device name (`spark-1`) when the roster has one, else its name (a peer id).
     fn node_display(&self, name: &str) -> String {
         self.roster_labels().get(name).filter(|l| !l.is_empty()).cloned().unwrap_or_else(|| name.to_string())
     }
@@ -1071,7 +1071,7 @@ impl ControlHandler {
     }
 
     /// The model node `given` names: its name (a peer id), or its device name as `ymirctl nodes`
-    /// shows it (`m2`; case aside, and a part of it when only one node matches).
+    /// shows it (`spark-2`; case aside, and a part of it when only one node matches).
     fn resolve_node(&self, given: &str) -> Result<String, String> {
         let labels = self.roster_labels();
         let nodes: Vec<(String, String)> =
@@ -1132,7 +1132,7 @@ impl ControlHandler {
         self.network.as_ref().map(|(m, _)| m.roster().certs.iter().map(|c| (c.peer_id.clone(), c.label.clone())).collect()).unwrap_or_default()
     }
 
-    /// Pooled models with their nodes' device names filled in (`ymirctl` shows m2, not its peer id).
+    /// Pooled models with their nodes' device names filled in (`ymirctl` shows spark-2, not its peer id).
     fn named(&self, mut pooled: Vec<crate::pooled::PooledStatus>) -> Vec<crate::pooled::PooledStatus> {
         let labels = self.roster_labels();
         for p in &mut pooled {
@@ -2251,7 +2251,7 @@ mod node_name_tests {
     use super::match_node;
 
     fn nodes() -> Vec<(String, String)> {
-        [("alien-blue", ""), ("12D3KooWR2", "Ymir on m2"), ("12D3KooWQH", "m1"), ("12D3KooWHZ", "Ymir on starbase")]
+        [("dev-box", ""), ("12D3KooWR2", "Ymir on spark-2"), ("12D3KooWQH", "spark-1"), ("12D3KooWHZ", "Ymir on gpu-box")]
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .to_vec()
     }
@@ -2260,15 +2260,15 @@ mod node_name_tests {
     fn a_node_is_found_by_peer_id_or_device_name() {
         let n = nodes();
         assert_eq!(match_node("12D3KooWQH", &n).unwrap(), "12D3KooWQH");
-        assert_eq!(match_node("alien-blue", &n).unwrap(), "alien-blue");
-        assert_eq!(match_node("m1", &n).unwrap(), "12D3KooWQH");
-        assert_eq!(match_node("M2", &n).unwrap(), "12D3KooWR2", "a word of `Ymir on m2`, any case");
-        assert_eq!(match_node("Ymir on starbase", &n).unwrap(), "12D3KooWHZ");
-        assert_eq!(match_node("star", &n).unwrap(), "12D3KooWHZ", "a part of one device name");
+        assert_eq!(match_node("dev-box", &n).unwrap(), "dev-box");
+        assert_eq!(match_node("spark-1", &n).unwrap(), "12D3KooWQH");
+        assert_eq!(match_node("SPARK-2", &n).unwrap(), "12D3KooWR2", "a word of `Ymir on spark-2`, any case");
+        assert_eq!(match_node("Ymir on gpu-box", &n).unwrap(), "12D3KooWHZ");
+        assert_eq!(match_node("gpu", &n).unwrap(), "12D3KooWHZ", "a part of one device name");
         let e = match_node("ymir", &n).unwrap_err();
-        assert!(e.contains("more than one") && e.contains("Ymir on m2"), "{e}");
+        assert!(e.contains("more than one") && e.contains("Ymir on spark-2"), "{e}");
         let e = match_node("m9", &n).unwrap_err();
-        assert!(e.contains("no model node `m9`") && e.contains("starbase"), "{e}");
+        assert!(e.contains("no model node `m9`") && e.contains("gpu-box"), "{e}");
         assert!(match_node("", &n).is_err());
     }
 }

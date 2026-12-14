@@ -564,7 +564,7 @@ running on. Rollouts stay per inference node, as in U3.
   an `add` over the network lands in the inference node's node.toml and in its live rollouts; a weight
   above the canary share without an eval is refused; an unlinked caller is refused.
 
-**Decisions (2026-11-25 2:51 AM ET, made by llm dev from Michael's upload answers; Michael can override them):**
+**Decisions (2026-11-25 2:51 AM ET, made by the Ymir maintainer from the project lead's upload answers; the project lead can override them):**
 
 1. Any linked device may change rollouts on an inference node, as for uploads; `[inference]
    rollout_callers` (peer ids, like `[train] callers`) narrows the list.
@@ -712,7 +712,7 @@ in `weirdnet-backends` 0.4.5, placement hooks (`ModelsService::on_placed`, `with
 
 ## U9: directories and projectors without --node; rollouts on another inference node (built 2026-11-25)
 
-Michael asked on 2026-11-25 (9:33 PM ET) for `ymirctl models upload` of folders and vision projectors without
+The project lead asked on 2026-11-25 (9:33 PM ET) for `ymirctl models upload` of folders and vision projectors without
 `--node`, the node picked automatically, and for the `--rollout --inference` gap to be closed.
 
 ### U9 as built
@@ -742,7 +742,7 @@ Michael asked on 2026-11-25 (9:33 PM ET) for `ymirctl models upload` of folders 
 
 ## U10: uploads off, on weirdnet-backends 0.4.7 (built 2026-11-26)
 
-Asked by Michael on 2026-11-25 (the leftovers of the upload plan); waited on three small Weirdnet requests, all in
+Asked by the project lead on 2026-11-25 (the leftovers of the upload plan); waited on three small Weirdnet requests, all in
 weirdnet-backends 0.4.7 and weirdnet-net 0.8.3.
 
 - **`[model] upload = false`**: the node's `WritePolicy` gets `with_uploads(false)`, so every upload to it (models/1
