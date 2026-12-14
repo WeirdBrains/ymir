@@ -463,24 +463,28 @@ and the OK for a first run on them (both serve the pool).
 
 ## External PyTorch trainer (trainer protocol 3)
 
-> **Status: Draft** (llm dev for Ymir, 2026-12-14). Nothing in this section is built. It is written to be reviewed by
-> the maintainers of the external coordinator before either side codes against it; the places where it departs from
-> what the coordinator's design asked for are called out under "Where this draft pushes back", and the questions that
-> need an answer are at the end.
+> **Status: Draft** (llm dev for Ymir, 2026-12-14; revised the same day after the coordinator maintainers' review).
+> Nothing in this section is built. It is written to be reviewed by the maintainers of the external coordinator
+> before either side codes against it. Places where it departs from the coordinator's design, or from the review of
+> this draft, are listed under "Where this draft pushes back", and the questions that need an answer are at the end.
 
 **Decision (m3talsmith, 2026-12-14).** Multi-node training in Ymir uses an external PyTorch trainer, driven by an
-external coordinator and worker daemon (the "coordinator" below), over the trainer protocol defined here. This replaces the 2026-11-22 llama.cpp-only decision for multi-node work
-only. Single-node training stays on `llama-finetune` (P3a, P3b) for now. The Nov 25 "two-node data-parallel LoRA"
-design above (a rendezvous over a private link) is superseded by this section: its private-link case becomes the
-`sync` method inside one site (see "Sync inside a site"), and its "interface 3" is replaced by the interface 3 below.
+external coordinator and worker daemon (the "coordinator" and the "driver" below), over the trainer protocol defined
+here. This replaces the 2026-11-22 llama.cpp-only decision for multi-node work only. Single-node training stays on
+`llama-finetune` (P3a, P3b) for now. The Nov 25 "two-node data-parallel LoRA" design above (a rendezvous over a private
+link) is superseded by this section: its private-link case becomes the `sync` method inside one site (see "Sync inside
+a site"), and its "interface 3" is replaced by the interface 3 below.
 
-The coordinator's own design (its job model, its DiLoCo-style rounds and its lineage records) is not part of this repo
-and this section does not repeat it. It specifies what Ymir needs to be a good host: the trainer's interface, how
-Ymir lends a GPU and takes it back, and the formats that cross the boundary.
+The coordinator's own design (its job model, its DiLoCo-style rounds, its lineage records) is not part of this repo
+and is not repeated here. This section specifies what Ymir needs to be a good host: the trainer's interface, how Ymir
+lends a GPU and takes it back, the formats that cross the boundary, and how an externally trained adapter is served.
+
+**Terms.** *Coordinator*: the external program that owns a job, runs the round loop, aggregates deltas and publishes
+checkpoints. *Driver*: the external worker daemon on a node; it holds the node's keys, talks to the coordinator and
+swarm, and drives the trainer. *Supervisor*: whatever starts the trainer process and signals it. There are two
+(below). *Trainer*: the PyTorch child process.
 
 ### What is settled and where it lands
-
-These positions were agreed with the coordinator's maintainers before this draft. Each links to the part that makes it concrete.
 
 | Position | Made concrete in |
 |---|---|
@@ -489,49 +493,63 @@ These positions were agreed with the coordinator's maintainers before this draft
 | GPUs are lent only through `Supervisor::reserve`, opt in per node, under the node owner's identity; when serving needs the GPU back the worker gives up the round | "Lending the GPU and taking it back" |
 | Every signed delta carries the lease's fencing term and the checkpoint root it was computed from; also H, dtype and optimizer-state continuity | "Deltas and the codec" |
 | Checkpoints and deltas are safetensors, sharded and content-addressed; lineage ties the safetensors base to the GGUF `base_revision` and `base_quant` Ymir serves | "Checkpoints, lineage and the GGUF bridge" |
-| GGUF LoRA conversion happens on the Ymir side at adapter add | same, with conditions |
-| A generic `JobRecord` and `JobBoard` in `weirdnet-agent` carry a coordinator-defined payload, not Ymir's `TrainJob` | "Job record and lease" (asks, not edits) |
+| GGUF LoRA conversion happens on the Ymir side at adapter add, in Rust; whole-model results ship a GGUF sibling | same |
+| A generic `JobRecord` and `JobBoard` in `weirdnet-agent` carry the coordinator's payload, not Ymir's `TrainJob` | "Job record and lease" (asks, not edits) |
 | Rollout: model source, then adapter add with the base check, then a canary capped at 10% without an eval; only eval-gated milestones become public versions | "Rollout on the Ymir side" |
 | A configurable host deny-list covers worker, standby, auditor, seed and reservation-target roles | "Host deny-list" |
 
 ### Where this draft pushes back
 
-1. **LoRA aggregation: freeze A, average B (recipe `adapter` v1), and keep "average B·A and re-factor by SVD" for a
-   later recipe.** Averaging B·A and re-factoring is correct for one round but breaks the next: the factorisation
-   has a gauge freedom, so the workers' AdamW moments no longer match the new factors and must be reset every round,
-   the truncation to rank r throws away part of the average each time, and Nesterov momentum has to live in the full
-   d_out × d_in space. Freezing A makes the average exact (mean(B_i)·A = mean(B_i·A)), keeps momentum and moments
-   in the small B space and halves the upload. See "LoRA aggregation".
-2. **GGUF conversion at adapter add is right, but two conditions come with it.** It must be a converter in Rust
-   inside `ymir-core`, not Python on every serving node, and a safetensors base does not map to one GGUF: the
-   lineage has to name which GGUF revisions and quantisations it vouches for, and say who vouches. See "The GGUF
-   bridge".
-3. **"Serving needs the GPU" has no signal today.** `Supervisor::reserve` stops the engines and refuses every start
-   on the node until `release`; nothing says "someone wants the model back". This draft defines the signal (demand
-   for a displaced model, a window ending, or the owner) and the timing, and it makes the trainer process exit after
-   it gives up a round, because only process exit reliably returns CUDA memory. See "Lending the GPU".
-4. **The reservation is per node and per session, not per round, by default.** A reserve stops the engines, and
-   reloading a multi-GB model takes about as long as a round of a few hundred steps. Lending a node that serves is
-   therefore a window the owner opts into, not a per-round loan. Per-round lending is available for nodes that serve
-   nothing between rounds. See "Lending the GPU".
-5. **Adapter jobs should not use the int8 codec.** An adapter's B matrices are under 1 percent of the model; int8
-   saves megabytes and adds quantisation noise to the few numbers that matter. The int8 codec with error feedback
-   is for full fine-tune and continued training.
-6. **A coordinator's eval gate does not lift Ymir's 10 percent cap.** The gate measures held-out loss on a coordinator the
-   serving node does not control. The cap lifts only on Ymir's own `ymirctl eval` against the pool's tasks, or the
-   operator's `--force`. See "Rollout on the Ymir side".
+1. **LoRA aggregation: freeze A, average B (recipe `adapter` v1).** Averaging B·A and re-factoring is correct for
+   one round but breaks the next: the factorisation has a gauge freedom, so the workers' AdamW moments no longer
+   match the new factors, the truncation to rank r throws away part of the average each time, and momentum has to
+   live in the full d_out × d_in space. Freezing A makes the average exact and keeps everything in the small B space.
+   See "LoRA aggregation".
+2. **GGUF conversion at adapter add is right, with conditions:** a clean Rust converter inside `ymir-core` (no Python
+   on serving nodes), validation against the base GGUF's tensor table, and a lineage that says which GGUF builds it
+   vouches for and who vouches. Whole-model results ship a signed GGUF sibling; Ymir never converts them.
+3. **"Serving needs the GPU" had no signal.** `Supervisor::reserve` stops the engines and refuses every start until
+   `release`. This draft defines the signal (demand for a displaced model, a window ending, the owner), the timing,
+   and an exit after yielding, because only process exit reliably returns CUDA memory.
+4. **One reservation per session, and lending is a node setting.** A reserve stops the engines, and reloading a
+   multi-GB model takes about as long as a round, so a loan is a window the owner opts into, not a per-round loan.
+   Windows and the lend mode are node settings only; an invitation may hint, never set.
+5. **Adapter deltas are raw f32, not int8.** An adapter's B matrices are under 1 percent of the model.
+6. **A coordinator's eval does not lift Ymir's 10 percent cap.** It is a loss measured by a party the serving node
+   does not control; the lineage records who measured it (`eval.measured_by`).
+
+**Adjustments to the review's positions** (kept, but changed in a detail):
+
+- *The license note.* llama.cpp, including `convert_lora_to_gguf.py`, is MIT licensed (checked in the pinned
+  checkout), and Ymir is BSD-3-Clause, so reading the layout is fine. The converter is still written clean from the
+  GGUF specification and Ymir's own `extract-lora` output, with no code copied; nothing GPL is consulted, and any
+  MIT code ever ported keeps its notice.
+- *Signals through a sandbox.* A signal from outside a PID namespace reaches its init only if the init installed a
+  handler, and a sandbox launcher does not forward signals. So the `abandon` line on stdin is the primary path,
+  SIGUSR1 goes to the trainer's host pid (from the sandbox's info descriptor) as a backup, and the last resort is
+  SIGKILL to the sandbox's init, which ends the whole namespace.
+- *Deterministic tokens per step.* Weighting deltas by "assigned steps × tokens per step" needs tokens per step to be
+  a recipe constant. So all recipes pack data into fixed-length sequences (loss-masked padding where needed), and the
+  coordinator ignores the self-reported token count for weighting.
+- *Deterministic aggregation* is canonical only on the CPU in fp64 with a fixed worker order; a GPU path may exist
+  but is not canonical until tested bit-identical.
+- *`allow_requesters`* is read as a node setting checked per job (below): the job names its requester, and the
+  node's list decides. Empty means no job runs.
+- *Dedicated account.* Running the trainer as a separate OS user from a user-level ymird needs a root-owned unit and
+  a narrow polkit rule; it is offered as the second sandbox option, not the first.
+- *GB10 compute apps.* From inside a PID namespace `nvidia-smi` may list container pids, not host pids. The
+  "pid has left the compute apps" check uses host pids and needs a real test on a GB10 node before it is relied on.
 
 ### One Trainer abstraction
 
-Ymir has one trainer abstraction with two backends. The existing llama.cpp backend does not change. The PyTorch
-backend adds a session mode, because a multi-round job needs a process that survives between rounds (CUDA start-up
-and model load cost tens of seconds; AdamW moments and the error-feedback residual live in it).
+Ymir has one trainer abstraction with two backends. The llama.cpp backend does not change. The PyTorch backend adds
+a session mode, because a multi-round job needs a process that survives between rounds (CUDA start-up and model load
+cost tens of seconds; AdamW moments and the error-feedback residual live in it).
 
 ```rust
 // crates/ymir-core/src/train/trainer.rs (new; the existing `train.rs` spawn code moves behind it)
 #[async_trait]
 pub trait Trainer: Send + Sync {
-    /// What the program is: engine, pinned build, interface, and what it can do.
     async fn version(&self) -> Result<TrainerVersion>;                 // interface 1, 2 and 3
     /// One run to the end on this node: P3a and P3b today. llama.cpp: `train` then `extract-lora`.
     async fn run(&self, spec: RunSpec, ev: &dyn EventSink) -> Result<RunOutcome>;
@@ -540,8 +558,8 @@ pub trait Trainer: Send + Sync {
 }
 #[async_trait]
 pub trait Session: Send {
-    async fn round(&mut self, spec: RoundSpec, ev: &dyn EventSink) -> Result<RoundOutcome>; // delta files, report
-    async fn abandon(&mut self, reason: Abandon, grace: Duration) -> Result<()>;           // give the round up
+    async fn round(&mut self, spec: RoundSpec, ev: &dyn EventSink) -> Result<RoundOutcome>;
+    async fn abandon(&mut self, reason: Abandon, grace: Duration) -> Result<()>;
     async fn close(self: Box<Self>) -> Result<()>;
 }
 ```
@@ -552,69 +570,89 @@ pub trait Session: Send {
 | Process | One program run per stage (`train`, `extract-lora`) | One long-lived process per session |
 | Base and checkpoints | F32 GGUF; per epoch, `ymir-train-checkpoint/1` | safetensors shards; per round, `ymir-train-checkpoint/2` (below) |
 | Adapter | Full fine-tune, then truncated SVD to a rank | LoRA trained directly (B trained, A frozen); GGUF at adapter add |
-| Cancel | SIGTERM, then a kill after `CANCEL_GRACE` (10 s) | `abandon`, SIGUSR1, SIGTERM, SIGKILL; exits 75 |
-| Job record | `ymir.train` (`TrainJob`) on the `jobs` board | generic `JobRecord` with a coordinator-defined payload, owned by the coordinator |
+| Cancel | SIGTERM, then a kill after `CANCEL_GRACE` (10 s) | `abandon` line, SIGUSR1, SIGTERM, SIGKILL; exits 75 |
+| Job record | `ymir.train` (`TrainJob`) on the `jobs` board | generic `JobRecord` with a coordinator-defined payload |
 | Selection | `[train] trainer` as today | `[train.torch]`, only for a session a driver opens |
 
 `TrainerVersion` gains `interface: 3`, `engine: "pytorch"` and a `capabilities` object (below). A single-node `train run`
 refuses an interface 3 trainer with a message until single-node torch is built; a session refuses an interface 1 or 2
-trainer. Two backends behind one trait keeps the reservation lock, the work directory, the event sink and the
-progress display in one place.
+trainer.
 
 ### Who does what, and the process boundary
 
-Three parties, two boundaries.
-
 ```text
- Driver                          ymird (lender, supervisor)                 Trainer (child process)
- external worker daemon, <---->  reservation, lock file, signals,   <---->  PyTorch, stdio JSON lines,
+ Driver                          Supervisor A: ymird (on Ymir nodes)         Trainer (child process)
+ external worker daemon,  <---->  reservation, lock file, signals,   <---->  PyTorch, stdio JSON lines,
  holds the keys and the           work directory, deny-list,                 no keys, no network, files
  coordinator session              metrics, timeouts                          only under its work directory
-        control socket (owner only)               stdin / stdout (protocol 3)
+        lend socket (narrow, owner only)          stdin / stdout (protocol 3)
 ```
 
 - **The trainer holds no keys and opens no sockets.** It reads and writes files under one work directory and speaks
-  JSON lines on stdin and stdout. It does not sign anything and does not talk to the swarm.
-- **The driver** (the external worker daemon) owns the coordinator session, fetches checkpoints and data
-  into the work directory, signs deltas with the node's key, and uploads them. It reaches ymird over the control
-  socket, which is owner-only (mode 0600, the same OS user). It is never exposed on Weirdnet: a lend request comes
-  from a process on the owner's own machine or not at all, which is how "under the node owner's identity" holds.
-- **ymird** reserves the GPU, starts and supervises the trainer, relays and validates the driver's requests (paths
-  must be inside the work directory; unknown fields are refused), and decides when the GPU goes back.
+  JSON lines on stdin and stdout. It signs nothing and does not talk to the swarm.
+- **The driver** owns the coordinator session, fetches checkpoints and data into the work directory, signs deltas
+  with the node's key, and uploads them.
+- **Two supervisors, one contract.** On a Ymir node the supervisor is ymird: it reserves the GPU, spawns and signals
+  the trainer, enforces the sandbox, and decides when the GPU goes back. On any other node (and for the
+  coordinator's own aggregation and eval runs) the supervisor is the coordinator's own program. Both implement the
+  same contract: spawn flags, handshake, signals and timing, timeouts, exit codes. The external trainer package ships
+  **golden transcripts** (recorded request and reply sequences, including abandon, every error code and a restart
+  mid-round) and a **mock trainer** that replays them deterministically, and both supervisors run them in CI, pinned
+  to the package version. A contract change is a protocol version change.
+- **The lend socket is narrow.** The driver reaches ymird through a socket of its own (`train-lend.sock`, mode 0600,
+  the owner's uid) that accepts only `lend`, `budget`, `round`, `abandon`, `close` and a read-only `status`. It is
+  not ymird's control socket: a driver, or anything that steals its connection, cannot run `ymirctl` operations,
+  change config or read conversations. It is never exposed on Weirdnet: a lend request comes from a process on the
+  owner's own machine or not at all, which is how "under the node owner's identity" holds.
 
-Why the trainer speaks stdio JSON lines rather than a socket or a CLI per stage:
+Why stdio JSON lines rather than a socket or a CLI per stage:
 
-- A CLI per stage (what llama.cpp gets) pays CUDA start-up and model load on every round and cannot keep optimizer
-  state or the residual in memory.
-- A socket adds a listener that must be authenticated and bound to loopback; stdio is private to the parent, and
-  end of file on stdin is a reliable "the parent is gone", which ends the process and frees the GPU.
+- A CLI per stage pays CUDA start-up and model load every round and cannot keep optimizer state in memory.
+- A socket adds a listener to authenticate; stdio is private to the parent, and end of file on stdin means "the
+  parent is gone", which ends the process and frees the GPU.
 - It is the framing Ymir already uses for model sources (`docs/design/model-sources.md`): one JSON object per line,
-  an `id` on each reply, exactly one of `ok`, `progress` or `error`, stderr as free text of which ymird keeps the
-  last 20 lines. One parser and one set of tests for both.
-- Tensors never travel over the pipe. Everything big is a file in the work directory; the pipe carries paths,
-  hashes, numbers and small reports. Lines are at most 1 MiB.
+  an `id` on each reply, exactly one of `ok`, `progress` or `error`, stderr as free text of which the supervisor keeps
+  the last 20 lines. One parser and one set of tests.
+- Tensors never travel over the pipe. Everything big is a file in the work directory. Lines are at most 1 MiB.
 
-A restart of ymird ends the session: ymird's death closes the pipe, the trainer exits, and the round is lost, which
-the round semantics already tolerate. The reservation survives the restart through the lock file as it does for a
-single-node run, and ymird releases it at start if no driver reconnects within 60 s.
+**Plumbing rules for both ends.**
+
+- The trainer reads stdin on a **dedicated thread** that parses lines and posts them to the training loop, so an
+  `abandon` is seen while a step is running; all stdout writes go through **one lock** so lines never interleave
+  (progress, events and replies come from different threads).
+- A **late `abandon` is a no-op**: if the round already finished, the trainer answers `ok` to the `abandon`, keeps the
+  delta it wrote, and the driver uploads it. Only a round still running is given up.
+- The driver **persists `(job, term, round)` before each round** starts, so after a crash it cannot start a round
+  with a lower term or repeat one under the same term.
+- The supervisor's death must end the trainer: on a Ymir node (a tokio program, so no `PR_SET_PDEATHSIG`, which fires
+  when the spawning *thread* exits) the sandbox is started with `--die-with-parent`, backed by a `pidfd` watcher task
+  that kills the sandbox if ymird's own process group changes; end of file on stdin ends the trainer in any case.
+- ymird's restart ends the session. The reservation survives through the lock file as for a single-node run, and
+  ymird releases it at start if no driver reconnects within 60 s.
 
 Inside one machine with several GPUs (`devices` in `open`) the trainer starts its own worker processes with
-`torch.distributed` (FSDP or DDP). They are the trainer's business; only rank 0 speaks the protocol.
+`torch.distributed` (FSDP or DDP); only rank 0 speaks the protocol.
 
 ### Recipes and job parameters
 
-A **recipe** is code that ships inside the pinned trainer build, listed in a `recipes.json` that the release signs:
-name, version, the parameter schema (types, bounds, defaults), the architectures it supports, the data format, what
-is trained, what a delta contains, and how deltas merge. A job names `{name, version, sha256}` of a recipe and
-supplies parameters. The trainer refuses any recipe it does not have at that hash, validates the parameters against
-the schema (unknown keys are errors), and has no way to load code from a job: no `trust_remote_code`, no pickle
-(weights and optimizer state are safetensors; data is JSONL or safetensors; `torch.load` is not used on job input),
-and model architectures only from transformers' built-in classes on the recipe's list.
+A **recipe** is code that ships inside the pinned build of the external trainer package, which reaches a node as a pinned, signed
+artifact (below). `recipes.json` lists, per recipe: name, version, the
+parameter schema (types, bounds, defaults), the architectures it supports, the data format, what is trained, what a
+delta contains and how deltas merge. A job names `{name, version, sha256}`, where **the recipe hash covers the
+recipe's code files and the build's `lock_sha256`** (the hash of the exact dependency set), so a recipe cannot be
+kept while its dependencies change. `recipes.json` is signed with an **offline Ed25519 release key** (the key never
+sits on a build or CI machine), and **each node pins a list of trusted recipe-signer keys**
+(`[train.torch] trusted_signers`, Ed25519 public keys); a build or `recipes.json` not signed by one of them is not run. The trainer refuses
+any recipe it does not have at that hash, validates parameters against the schema (unknown keys are errors), and
+cannot load code from a job: no `trust_remote_code`, no pickle (weights and optimizer state are safetensors; data is
+JSONL or safetensors; `torch.load` is not used on job input), and model architectures only from transformers'
+built-in classes **on the recipe's list, which is limited to the architectures the Ymir converter's name map covers**
+(see "The GGUF bridge"): a recipe never trains something Ymir could not serve.
 
 | Recipe (v1) | Trains | Data | Delta carries | Merge |
 |---|---|---|---|---|
-| `full-ft` | Every parameter | Chat JSONL, rendered with the base's chat template (jinja2, sandboxed), loss on assistant tokens | All parameter changes, int8 with error feedback | Weighted mean, Nesterov outer step |
-| `continued` | Every parameter | Plain text, packed to the context length, loss on all tokens | Same as `full-ft` | Same |
+| `full-ft` | Every parameter | Chat JSONL, rendered with the base's chat template (jinja2, sandboxed), packed to fixed-length sequences, loss on assistant tokens | All parameter changes, int8 with error feedback | Weighted mean, Nesterov outer step |
+| `continued` | Every parameter | Plain text, packed to the sequence length, loss on all tokens | Same as `full-ft` | Same |
 | `adapter` | LoRA `B` matrices on the linear projections; `A` frozen (below) | Chat JSONL, as `full-ft` | `B` only, raw `f32` | Weighted mean of `B`, Nesterov outer step on `B` |
 
 The parameters a job supplies. Everything else in the coordinator's job payload (pool policy, trust, output,
@@ -622,8 +660,8 @@ licences) is the coordinator's and does not reach the trainer.
 
 ```json
 {
-  "recipe": { "name": "adapter", "version": 1, "sha256": "<recipes.json entry>" },
-  "base":   { "arch": "qwen2", "root": "<checkpoint root>", "gguf": [ { "revision": "sha256:ab12cd34ef567890", "quant": "Q4_K_M", "by": "manifest" } ] },
+  "recipe": { "name": "adapter", "version": 1, "sha256": "<code files + lock_sha256>" },
+  "base":   { "arch": "qwen2", "root": "<checkpoint root>" },
   "inner":  { "optimizer": "adamw", "lr": 2e-5, "betas": [0.9, 0.95], "eps": 1e-8, "weight_decay": 0.0,
               "schedule": { "kind": "cosine", "warmup": 0.05, "min_ratio": 0.1 },
               "grad_clip": 1.0, "seq_len": 2048, "micro_batch": 4, "grad_accum": 8 },
@@ -633,174 +671,201 @@ licences) is the coordinator's and does not reach the trainer.
   "dtype":  { "compute": "bf16", "master": "fp32", "tf32": false },
   "codec":  { "name": "raw", "version": 1, "dtype": "f32" },
   "lora":   { "rank": 16, "alpha": 16, "targets": ["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"],
-              "a": { "init": "kaiming_uniform", "seed": 7, "root": "<root of the A tensors>" } },
+              "a": { "file": "lora_a.safetensors", "root": "<sha256 of that file>", "init": "kaiming_uniform", "seed": 7 } },
   "data":   { "format": "chat-jsonl", "seed": 99 }
 }
 ```
 
+(The GGUF builds the result is vouched for are lineage, not trainer parameters; see below.)
+
 - **Schedule.** The learning rate is a function of job progress, `p = (round + i / H_assigned) / rounds.target` for
-  inner step `i` of a round in which this worker was assigned `H_assigned` steps. A worker whose H was scaled to its
-  speed, or that missed a round, is therefore on the right point of the schedule without a global step counter.
-- **Outer step.** Defaults from the DiLoCo paper (outer learning rate 0.7, Nesterov momentum 0.9) as starting
-  points to be measured in the first pools, not as settled values. The outer step runs on the coordinator (see "Aggregation").
-- **Dtype.** The trainer computes in `dtype.compute` with `master` weights in `fp32` for `full-ft` and `continued`;
-  `adapter` keeps B in `fp32` and computes in `compute`. Both are recorded in every delta.
-- **Resource estimate.** Each recipe has an estimator the driver and ymird call before a round
-  (`estimate` op: GPU memory, disk, a step time guess for the device). It feeds `Needs` on the job (`gpu_mem_mb`,
-  `disk_mb`). Rough figures for planning, not measurements: full fine-tune with AdamW needs about 16 bytes per
-  parameter before activations (bf16 weights 2, fp32 master 4, two fp32 moments 8, gradients 2), so about 16 GB for
-  1B parameters and 48 GB for 3B; an adapter needs about 2 bytes per parameter for the frozen base plus
-  activations, a few GB for 1B and under 12 GB for 3B at short sequences. First pools should therefore be adapter
-  jobs; full fine-tune of 1B and up needs a 24 GB card or a unified-memory machine.
+  inner step `i` of a round in which this worker was assigned `H_assigned` steps. A worker whose H was scaled, or that
+  missed a round, is on the right point of the schedule without a global step counter.
+- **Steps are the unit of work.** An inner step is one optimizer step over `micro_batch × grad_accum × seq_len` tokens,
+  a constant of the recipe and parameters (data is packed to fixed lengths), so `tokens = steps × tokens_per_step` is
+  not something a worker gets to choose.
+- **Outer step.** Defaults from the DiLoCo paper (outer learning rate 0.7, Nesterov momentum 0.9), starting points to
+  be measured in the first pools. It runs on the coordinator (see "Aggregation").
+- **Dtype.** Compute in `dtype.compute` with fp32 master weights for `full-ft` and `continued`; `adapter` keeps B in
+  fp32. Both are recorded in every delta.
+- **Resource estimate.** Each recipe has an estimator (the `estimate` op: GPU memory, disk, a step-time guess) that
+  feeds `Needs` on the job. Planning figures, not measurements: full fine-tune with AdamW needs about 16 bytes per
+  parameter before activations (bf16 weights 2, fp32 master 4, two fp32 moments 8, gradients 2), about 16 GB for
+  1B parameters and 48 GB for 3B; an adapter needs about 2 bytes per parameter for the frozen base plus activations.
+  First pools should be adapter jobs.
 
 ### The session protocol (version 3)
 
-JSON lines on stdin and stdout, in the style of the model-source protocol. Requests carry an `id`; every request gets
-exactly one terminal reply (`ok` or `error`) with that `id` and any number of `progress` lines before it. Lines
-without an `id` are unsolicited `event` lines (log lines and heartbeats). stderr is free text and is kept for error
-messages. Unknown fields in a request are an error; unknown fields in a reply are ignored, so the trainer can add
-fields within a protocol version.
+JSON lines on stdin and stdout. Requests carry an `id`; every request gets exactly one terminal reply (`ok` or
+`error`) with that `id` and any number of `progress` lines before it. Lines without an `id` are unsolicited `event`
+lines (log lines and heartbeats). Unknown fields in a request are an error; unknown fields in a reply are ignored.
 
 | Op | Request carries | Terminal reply |
 |---|---|---|
-| `hello` | `protocol: 3` | `ok`: engine, build, lock hash, torch, CUDA, Python, recipes, codecs, dtypes, devices, `deterministic`, `sync` |
-| `estimate` | recipe, parameters, base summary, devices | `ok`: `gpu_mem_mb`, `disk_mb`, `step_ms` (a guess), or `error refused` |
-| `open` | job id, recipe, parameters, base files (path, size, sha256), root, work directory, devices, seed | `ok`: parameter counts, memory used; or `error` (the base fails its hashes, the recipe is unknown, it does not fit) |
+| `hello` | `protocol: 3` | `ok`: engine, build, lock hash, torch, CUDA, Python, recipes, codecs, dtypes, devices, flags, `salvage: false` |
+| `estimate` | recipe, parameters, base summary, devices | `ok`: `gpu_mem_mb`, `disk_mb`, `step_ms`, or `error refused` |
+| `open` | job id, recipe, parameters, base files (path, size, sha256), root, tensor table, work directory, devices, seed | `ok`: parameter counts, memory; or `error` |
 | `round` | round, term, checkpoint (directory, root, files with sha256), data shard, steps, progress offset, `clip_norm`, `prev`, `reset_optimizer`, `snapshot_every`, output directory | `ok`: the delta's directory and report hash; or `error` |
-| `abandon` | round, reason, `grace_ms` | `ok` (the round's own reply is `error yielded`) |
-| `eval` | checkpoint, held-out set, limit | `ok`: loss, tokens. Coordinator use; reserved for later |
+| `abandon` | round, reason, `grace_ms`, `salvage` | `ok` (the round's own reply is `error yielded`); `salvage: true` gets `error unsupported` |
+| `eval` | checkpoint, held-out set, limit | `ok`: loss, tokens. Coordinator use; reserved |
 | `close` | nothing | `ok`, then the process exits 0 |
-
-A session in lines:
 
 ```text
 -> {"id":0,"op":"hello","protocol":3}
-<- {"id":0,"ok":{"protocol":3,"engine":"pytorch","build":"ymir-torch-0.1.0","lock_sha256":"…","torch":"2.11.0+cu128",
+<- {"id":0,"ok":{"protocol":3,"engine":"pytorch","build":"trainer-0.1.0","lock_sha256":"…","torch":"2.11.0+cu128",
     "recipes":[{"name":"adapter","version":1,"sha256":"…"}],"codecs":[{"name":"raw","version":1},{"name":"int8-ef","version":1}],
-    "dtypes":["bf16","fp16","fp32"],"devices":[{"index":0,"name":"…","cc":"8.6","mem_mb":12288}],"deterministic":true,"sync":false}}
--> {"id":1,"op":"open","job":"j-123","recipe":{…},"params":{…},"base":{"dir":"/w/base","root":"…","files":[…]},"work":"/w","devices":[0],"seed":1234}
-<- {"id":1,"progress":{"phase":"verify","done":3,"total":3}}
-<- {"id":1,"ok":{"params":1236000000,"trainable":18000000,"mem_mb":4100}}
+    "dtypes":["bf16","fp16","fp32"],"devices":[{"index":0,"name":"…","cc":"8.6","mem_mb":12288}],"deterministic":true,"salvage":false}}
 -> {"id":2,"op":"round","round":5,"term":3,"checkpoint":{"dir":"/w/ckpt-5","root":"…","files":[…]},"data":{"dir":"/w/data","files":[…],"shard":"w2/r5","seed":4417},
-    "steps":200,"progress":0.25,"clip_norm":null,"prev":{"round":4,"status":"accepted"},"reset_optimizer":false,"out":"/w/out-5"}
+    "steps":200,"progress":0.25,"clip_norm":null,"prev":{"round":4,"accepted":true},"reset_optimizer":false,"out":"/w/out-5"}
 <- {"id":2,"progress":{"phase":"train","step":37,"steps":200,"loss":2.31,"lr":1.9e-5,"grad_norm":0.8,"tokens":151552,"tok_s":9120,"step_ms":410,"mem_mb":{"used":7100,"peak":7400}}}
 <- {"id":2,"ok":{"delta":"/w/out-5","report":"delta.json","report_sha256":"…"}}
 ```
 
-Round handling the trainer enforces:
+Rules the trainer enforces on every round:
 
-- **Verify before load.** Every file of the checkpoint is hashed against the list in the request while it is read;
-  a mismatch is `error bad_input` and nothing trains. The `root` in the request is not interpreted: it is an opaque
-  string the trainer echoes into the report, so a delta is only ever tied to a checkpoint whose bytes were checked.
-- **Term fence.** The session remembers the highest `term` it has seen for the job and refuses a `round` with a
-  lower one (`error stale_term`, not retryable). The driver checks the same on its side.
-- **Residual commit.** `prev` tells the trainer whether last round's delta was `accepted` or `dropped` (late,
-  rejected, never uploaded). On `dropped` the error-feedback residual rolls back to its value before that round;
-  on `accepted` it commits. The first round has no `prev`.
-- **Optimizer state.** AdamW moments stay in the process between rounds and are also saved to
-  `work/opt-state/` at the end of each round (safetensors, same dtype), so a restarted session picks them up when
-  the next round's `checkpoint.root` continues the same lineage. `reset_optimizer` is set by the driver after a
-  rollback or a missed round; the trainer also resets on its own after an abandoned round and reports it.
-- **No hidden state across lineages.** After a rollback to an earlier checkpoint, residual and moments are dropped.
+- **Inputs are read-only and read once.** The supervisor makes the checkpoint and data files read-only to the
+  trainer (a read-only bind mount, or file modes, in the sandbox). The trainer opens each file without following
+  symlinks (`O_NOFOLLOW` / `RESOLVE_NO_SYMLINKS`), refuses anything that is not a regular file or has more than one
+  hard link, and **hashes while loading from the same open descriptor**, loading tensors from that descriptor, so a
+  file cannot change between the hash and the load. A path that is a symlink anywhere is a `bad_input` error.
+- **The checkpoint is checked against the tensor table.** `open` carries the **tensor table** (name, shape, dtype of
+  every tensor the job trains or reads). Every tensor in every file is checked against it (names, shapes, dtypes,
+  no extras, none missing), and the safetensors header size is capped (8 MiB) as is each file's size (the table's
+  size plus the header). Anything else is `bad_input`.
+- **Term fence.** The session remembers the highest `term` seen for the job and refuses a lower one (`error
+  stale_term`). The driver checks the same, from the `(job, term, round)` it persisted.
+- **Residual commit.** `prev.accepted` means the previous delta was **included in that round's aggregate**. A delta
+  that was late, rejected, down-weighted to zero or never uploaded is `accepted: false` and the residual rolls back to
+  its value before that round; `true` commits it. The first round has no `prev`.
+- **Optimizer state.** AdamW moments stay in the process and are saved to `work/opt-state/` at the end of each
+  round, so a restarted session picks them up when the next `checkpoint.root` continues the same lineage.
+  `reset_optimizer` is set by the driver after a rollback or a missed round; the trainer also resets after an
+  abandoned round and reports it. After a rollback, residual and moments are dropped.
+- **Round start.** The trainer refuses `round` before `open` is done, and `abandon` is accepted from the moment the
+  signal handler and the stdin reader are installed (`hello`'s reply is sent only after that).
 
 ### Deltas and the codec
 
-A worker's contribution is a **pseudo-gradient**: `Δ = θ_start − θ_end` in `fp32` per trained tensor (as in DiLoCo),
-written by the trainer into the round's output directory:
+A worker's contribution is a **pseudo-gradient** `Δ = θ_start − θ_end` in fp32 per trained tensor (as in DiLoCo),
+written into the round's output directory:
 
 ```text
 out-5/
-  delta-00001.safetensors      # per tensor: <name>.q (int8) + <name>.s (f32 scales), or <name> raw
+  delta-00001.safetensors      # per tensor: <name>.q (int8) + <name>.s (f32 scales), or <name> raw f32
   …
   delta.json                   # the report; its sha256 goes in the ok reply and in the signed statement
+  norms.json                   # per-tensor norms, only when there are too many for delta.json (over 512 tensors)
 ```
 
-`delta.json` (`ymir-train-delta/1`) is written by the trainer and holds what only the trainer knows. Fields the
-driver adds (identity, content roots, signature) are outside it:
+`delta.json` (`ymir-train-delta/1`) holds what only the trainer knows. What the driver adds (identity, content
+roots, signature) is outside it:
 
 ```json
 {
   "format": "ymir-train-delta/1",
   "job": "j-123", "round": 5, "term": 3,
   "checkpoint": { "root": "<as given>", "manifest_sha256": "…", "verified": true },
-  "recipe": { "name": "adapter", "version": 1 },
-  "steps": { "assigned": 200, "done": 200 }, "tokens": 1638400, "data": { "shard": "w2/r5", "seed": 4417 },
-  "dtype": { "compute": "bf16", "master": "fp32", "tf32": false, "deterministic": false },
+  "recipe": { "name": "adapter", "version": 1, "sha256": "…" },
+  "steps": { "assigned": 200, "done": 200 },
+  "tokens": { "claimed": 1638400, "per_step": 8192 },
+  "data": { "cursor": { "shard": "w2/r5", "offset_seqs": 1600, "seqs": 1600 }, "seed": 4417,
+            "datasets": [ { "root": "<dataset root>" } ] },
+  "batching": { "micro_batch": 4, "grad_accum": 8, "seq_len": 2048, "oom_retries": 0 },
+  "dtype": { "compute": "bf16", "master": "fp32", "tf32": false },
+  "device": { "class": "sm_86", "name": "…", "driver": "…", "count": 1,
+              "deterministic": { "algorithms": false, "cublas_workspace": null, "tf32": false } },
   "optimizer": { "state": "carried", "from_round": 4, "steps_since_reset": 1000 },
   "residual": { "state": "none" },
   "codec": { "name": "raw", "version": 1, "dtype": "f32" },
-  "norm": { "pre_clip": 0.93, "clip": null, "post_clip": 0.93, "quant_rel_err": 0.0 },
-  "metrics": { "loss_first": 2.41, "loss_last": 2.12, "loss_mean": 2.25, "grad_norm_p50": 0.81, "grad_norm_p99": 2.7,
-               "nonfinite_steps": 0, "tok_s": 9080, "peak_mem_mb": 7400, "wall_ms": { "verify": 4200, "train": 82000, "encode": 900, "write": 700 } },
-  "trainer": { "build": "ymir-torch-0.1.0", "lock_sha256": "…", "torch": "2.11.0+cu128", "cuda": "12.8", "device": { "name": "…", "cc": "8.6" } },
+  "tensors": { "table_sha256": "…", "count": 224 },
+  "norm": { "pre_clip": 0.93, "clip": null, "post_clip": 0.93, "quant_rel_err": 0.0, "per_tensor": { "q_proj.0": 0.04 } },
+  "loss": { "sum": 3685.0, "count": 1638400, "first": 2.41, "last": 2.12 },
+  "metrics": { "grad_norm_p50": 0.81, "grad_norm_p99": 2.7, "nonfinite_steps": 0, "tok_s": 9080, "peak_mem_mb": 7400,
+               "wall_ms": { "verify": 4200, "train": 82000, "encode": 900, "write": 700 } },
+  "trainer": { "build": "trainer-0.1.0", "lock_sha256": "…", "torch": "2.11.0+cu128", "cuda": "12.8" },
   "files": [ { "path": "delta-00001.safetensors", "size": 70123456, "sha256": "…" } ]
 }
 ```
 
-What the driver signs (encoding is the coordinator's; deterministic CBOR is the obvious choice) is a statement that binds,
-at least: job id, round, **fencing term**, **checkpoint root**, worker identity and device, the delta's content root,
-the sha256 of `delta.json`, `steps`, `tokens`, `dtype`, `optimizer` and `codec`, so the coordinator can weigh or reject a
-delta on those fields alone. The coordinator accepts a delta only when `term` equals the lease's
-current term and `checkpoint.root` equals the round's root; a stale coordinator's round can never be mixed into a
-newer one.
+When `oom_retries` is above zero the reported `micro_batch` and `grad_accum` are the **effective** ones after the
+retry (their product is unchanged). `loss` is a sum and a count so a coordinator can combine workers exactly.
+`norm.per_tensor` moves to `norms.json` (and `norm.per_tensor` becomes its sha256) when large.
 
-**Optimizer-state continuity** (`optimizer.state`): `fresh` (first round), `carried` (moments continue from
-`from_round`), `reset` (cleared: after an abandoned or dropped round, a rollback, a trainer restart without saved
-state, or `reset_optimizer`). `steps_since_reset` lets the coordinator discount a delta computed on cold moments.
+The driver signs a statement (encoding is the coordinator's; deterministic CBOR is the obvious choice) that binds at
+least: job id, round, **fencing term**, **checkpoint root**, worker identity and device, the delta's content root, the
+sha256 of `delta.json`, `steps`, `dtype`, `optimizer`, `codec` and the tensor-table hash. The coordinator accepts a
+delta only when `term` equals the lease's current term and `checkpoint.root` equals the round's root.
 
-**The int8 codec (`int8-ef` version 1)**, for `full-ft` and `continued`. The job names it; the trainer refuses a
-name or version it does not implement; a version change is wire-incompatible and bumps `version`. Fixed by version 1:
+**Self-reported fields are not trusted for weight.** The coordinator weights a delta by `assigned steps × tokens
+per step` (both recipe constants, never the worker's `tokens.claimed`), requires `steps.done ≤ steps.assigned` (and
+treats `done < assigned` without a yield as a fault), and relies on audits (short replays on the same hardware
+class) for the question of whether the work was done. Loss and norm are signals for those audits, not inputs to the
+weight.
 
-1. `x = Δ + e`: add the worker's error-feedback residual `e` (fp32, persisted with the optimizer state).
-2. **Clip.** If the global L2 norm of `x` exceeds `clip_norm` (an absolute number the coordinator sets in the round
-   request, derived from the norm of earlier accepted rounds), scale `x` down to it. The norm before clipping is
-   reported as `norm.pre_clip`. The clipped-off part is discarded, not carried into the residual, or the bound would
-   be defeated. The relation to the coordinator's norm bound: `clip_norm` is the worker-side bound, and the coordinator
-   rejects a delta whose `pre_clip` exceeds a larger rejection bound (`reject_norm ≥ clip_norm`). An honest worker
-   that clips is accepted with a flag; a delta that was already beyond the rejection bound is rejected and counted.
-3. **Quantise** per block: flatten each tensor, cut it into blocks of 256 values, one `f32` scale per block
-   `absmax / 127`, round to nearest even, clamp to ±127. The overhead is 4 bytes per 256 values, 1.6 percent.
-   Tensors under 65 536 values (norms, biases) are sent raw in `f16` and need no scale.
-4. **Residual.** `e' = x_clipped − dequant(quant(x_clipped))`, kept in memory and in `work/residual/` and committed
-   or rolled back by `prev` (above).
-5. **Decode** is `q × s` in `fp32`, exact in IEEE arithmetic, so every aggregator and auditor gets the same numbers
-   whatever its hardware. (Encode may differ in the last bit between devices; nothing depends on it.)
+**Optimizer-state continuity** (`optimizer.state`): `fresh`, `carried` (moments continue from `from_round`), `reset`
+(after an abandoned or not-included round, a rollback, a restart without saved state, or `reset_optimizer`).
 
-Per-tensor scales are cheaper but let one outlier flatten a whole matrix to a few levels, which block scales
-avoid. Stochastic rounding is not used, because error feedback already removes the bias and a seeded RNG would
-make audits harder to compare.
+**The int8 codec (`int8-ef` version 1)**, for `full-ft` and `continued`. The job names it; the trainer refuses a name
+or version it does not implement; a change is wire-incompatible and bumps `version`. Version 1:
+
+1. `x = Δ + e` with the worker's error-feedback residual `e` (fp32). **If any element of `x` is not finite the round
+   fails (`non_finite`) before the residual is touched or written.**
+2. **Clip.** If the global L2 norm of `x` exceeds `clip_norm` (an absolute number the coordinator puts in the round
+   request), scale `x` down to it. The norm before clipping is `norm.pre_clip`. The clipped-off part is discarded, not
+   carried into the residual, or the bound would be defeated. `clip_norm` is the worker-side bound; the coordinator
+   rejects a delta whose `pre_clip` exceeds a larger bound `reject_norm ≥ clip_norm`.
+3. **Quantise** per block of 256 values of the flattened tensor: scale `s = absmax / 127` in f32, `q = round-half-even(x / s)`
+   clamped to **−127..127**. **A block whose absmax is 0 (or whose `s` would underflow to 0) has `s = 0` and all
+   `q = 0`. The final block of a tensor may be short (`numel mod 256` values) and takes its own scale from only its
+   own values; no padding is stored.** Tensors under 65 536 values (norms, biases) are sent raw in **f32** (not f16).
+   Overhead is 4 bytes per 256 values, 1.6 percent.
+4. **Residual.** `e' = x_clipped − dequant(quant(x_clipped))`, committed or rolled back by `prev.accepted`.
+5. **Decode** is `q × s` in fp32, exact in IEEE arithmetic, so every aggregator and auditor gets the same numbers.
+   Every decoder (coordinator, auditor, trainer) **rejects**: a non-finite scale; a negative scale; `s = 0` with any
+   `q ≠ 0`; any `q = −128`; a scale count other than `ceil(numel / 256)` or a `q` count other than `numel`; a tensor
+   whose name, shape or dtype is not in the tensor table; a safetensors header over the cap or a file whose size is not
+   what the table implies. Rejection is a hard error, never a clamp.
+
+Stochastic rounding is not used: error feedback removes the bias, and a seeded RNG would make audits harder to compare.
 
 ### LoRA aggregation
 
-There are three options. This draft recommends the second as the first `adapter` recipe.
+Three options exist for aggregating LoRA adapters. This draft makes the second the first `adapter` recipe.
 
 | Option | Correct for one round | Keeps AdamW moments valid | Outer momentum lives in | Upload | Cost and risks |
 |---|---|---|---|---|---|
 | Average A and B separately | No: mean(B)·mean(A) differs from mean(B·A) by the covariance of the workers' A and B | Yes | A and B | A and B | Drifts from the intended update; small for small H, not zero |
-| **A. Average B·A, re-factor by truncated SVD to rank r** | Yes, before truncation | **No**: the new factors are one choice out of a family (B·G, G⁻¹·A), so moments no longer match; reset every round | The full `d_out × d_in` matrix per target, fp32 | A and B | The mean of N rank-r matrices has rank up to N·r: truncating to r drops part of it every round; momentum is as large as the model; randomized SVD gives a different answer on different hardware, so a standby recomputing a round does not get the same checkpoint bytes |
+| **A. Average B·A, re-factor by truncated SVD to rank r** | Yes, before truncation | **No**: the new factors are one choice out of a family (B·G, G⁻¹·A), so moments no longer match; reset every round | The full `d_out × d_in` matrix per target, fp32 | A and B | The mean of N rank-r matrices has rank up to N·r: truncating drops part of it every round; momentum is as large as the model; randomized SVD differs across hardware, so a standby recomputing a round gets different checkpoint bytes |
 | **B. Freeze A (shared), train and average only B** | **Yes, exactly**: mean(B_i)·A = mean(B_i·A) | Yes | B | B only, about half | Less expressive than training both; reported close in the literature |
 | C. Average full weights, extract the adapter when publishing | Yes | Yes | Full weights | Full model | Defeats the point of an adapter job; it is `full-ft` plus Ymir's existing `extract-lora` |
 
 On B: freezing a random A and training only B is LoRA-FA ([arXiv 2308.03303](https://arxiv.org/abs/2308.03303)), the
-asymmetry result that B does most of the work ([arXiv 2402.16842](https://arxiv.org/abs/2402.16842)) and the
-reason federated LoRA freezes A before averaging ([arXiv 2403.12313](https://arxiv.org/abs/2403.12313)). Whether it
-loses quality on the target tasks is a measurement for the first pools; the `adapter` recipe is versioned so a v2 (option A, with
-its resets accepted) can be added if the gap is real.
+asymmetry result that B does most of the work ([arXiv 2402.16842](https://arxiv.org/abs/2402.16842)) and the reason
+federated LoRA freezes A before averaging ([arXiv 2403.12313](https://arxiv.org/abs/2403.12313)). Whether it loses
+quality on the target tasks is a measurement for the first pools; the recipe is versioned so a v2 (option A, with its
+resets accepted) can be added if the gap is real.
 
-Specifics for `adapter` v1: B starts at zero and A is generated once at job creation and **shipped as a tensor** in
-the round-0 checkpoint (`lora.a.root` in the parameters), not regenerated from the seed in each worker, because the
-same seed gives different numbers on different devices and torch versions. The seed is recorded for reproducibility
-only. `alpha` and `rank` are fixed for the job; `targets` are linear projections only (no embeddings or output head),
-which is also what GGUF LoRA can carry.
+Specifics for `adapter` v1:
+
+- **A is a file in the round-0 checkpoint** (`lora_a.safetensors`, listed in `checkpoint.json` and in the checkpoint
+  root like any other file), generated once at job creation and never regenerated from the seed in a worker, because
+  the same seed gives different numbers on different devices and torch versions. The seed is recorded for
+  reproducibility only. `lora.a.root` in the parameters **equals the sha256 of that file**; the trainer checks it
+  at `open` and refuses a mismatch. A is never part of a delta.
+- B starts at zero. `alpha` and `rank` are fixed for the job. `targets` are linear projections only (no embeddings or
+  output head), which is also what GGUF LoRA can carry here.
+- The delta is B only, raw f32.
 
 ### Aggregation and the outer step
 
 The coordinator needs the same codec and tensor code as the workers, so the trainer package ships a second entry
-point, `aggregate`, that is not a session: a one-shot program (`trainer aggregate --spec SPEC.json`) reading the
-round's accepted deltas and the previous checkpoint with its outer state and writing the next checkpoint (weighted
-by tokens, then the Nesterov step; `full-ft` and `continued` per tensor, `adapter` on B) plus a round report. Ymir
-does not run it: it is the external coordinator's tool. It lives in the shared package so one implementation decodes
-deltas for workers, auditors and the coordinator.
+point, `aggregate`, that is not a session: a one-shot program reading a round's included deltas, the previous
+checkpoint and its outer state, and writing the next checkpoint plus a round report. Ymir does not run it. It lives
+in the shared package so one implementation decodes deltas for workers, auditors and the coordinator. **Aggregation is
+deterministic**: deltas are summed in a fixed order (by worker identity, bytewise), accumulated in fp64 (with
+Kahan compensation anywhere an fp32 accumulator remains), on the CPU or with deterministic kernels, and the weights
+are the integers from "Deltas" above. The CPU fp64 result is canonical: a standby or auditor must reproduce the same
+checkpoint bytes, and a GPU path is allowed only after it is tested bit-identical.
 
 ### Checkpoints, lineage and the GGUF bridge
 
@@ -808,51 +873,69 @@ deltas for workers, auditors and the coordinator.
 shards, shards of at most 2 GiB with names sorted so the layout is deterministic, a `model.safetensors.index.json`,
 and `checkpoint.json` listing every file's size and sha256, the round, the global step count, the recipe, the dtype
 and the parent checkpoint. The coordinator's outer state (Nesterov momentum) is in `outer/` shards in the same
-directory, so a checkpoint is enough to resume the job. The coordinator adds its own content roots when it builds the
-manifest; `ModelFile` already carries both a `sha256` and a `content_root` per file (`model_source.rs`), so the
-trainer's check (sha256) and the swarm's (content root) are bound by one manifest, and the `root` in a signed delta
-is the manifest's content root of the checkpoint.
+directory, so a checkpoint is enough to resume the job; for `adapter` it also holds `lora_a.safetensors`.
 
-**Lineage** is the record in the manifest of every milestone, defined by the coordinator. For Ymir to use a result,
-it needs these fields in it, beyond what the coordinator records for itself:
+**`checkpoint.root`.** A domain-separated SHA-256 over canonical, sorted entries:
+
+```text
+root = SHA-256( DOMAIN || u64(len(entries)) || entry_1 || … || entry_n )
+entry = u32(len(path)) || path (UTF-8, `/` separators, no `..`) || u64(size) || blake3_root (32 bytes) || sha256 (32 bytes)
+entries sorted bytewise by path; no other manifest field is hashed
+```
+
+The manifest's signature, version, timestamps and any other metadata are **excluded**, so the same bytes give the same
+root whoever signed or re-published them. `DOMAIN` is a fixed string defined by the coordinator (its value is not
+part of Ymir's design); the trainer never interprets `root`. The supervisor or driver recomputes it from the file list
+and the trainer checks each file's `sha256` while loading, so a `root` in a signed delta is tied to bytes that were
+verified. `blake3_root` is the swarm's content root for the file, carried through unverified by the trainer.
+
+**Lineage** is the record in the manifest of every milestone, defined by the coordinator. For Ymir to use a result it
+needs these fields beyond what the coordinator records for itself:
 
 | Field | Why Ymir needs it |
 |---|---|
-| `base.safetensors_root`, `base.config_sha256`, `arch` | Name the exact weights trained, and the architecture's config, which the converter needs to map tensor names |
-| `base.gguf: [{revision, quant, by}]` | The GGUF builds this adapter is vouched for, in Ymir's own terms (`revision` and `quant` as in `node.toml`). `by` says who vouches: `manifest` (the same signed Manifest holds both the safetensors and the GGUF) or `publisher` |
-| `lora: {rank, alpha, targets, a_root}` | The conversion's inputs |
+| `base.safetensors_root`, `base.config_sha256`, `arch` | The exact weights trained, and the config the converter needs to map tensor names |
+| `base.gguf: [{revision, quant, by}]` | The GGUF builds this adapter is vouched for, in Ymir's terms (`revision` and `quant` as in `node.toml`). `by` is `manifest` (the same signed manifest holds the safetensors and the GGUF) or `publisher` (the publisher's signed statement). **`operator` is never a valid value in a manifest** |
+| `lora: {rank, alpha, targets, a_sha256}` | The conversion's inputs |
 | `recipe`, `trainer.build`, `codec` | Reproducibility and audit |
-| `eval: {passed, metric, set_root, round}` | Informational for Ymir; see "Rollout" |
+| `eval: {passed, metric, set_root, round, measured_by}` | Informational for Ymir; see "Rollout". `measured_by` names who measured it (`coordinator`, a named auditor, `ymir`) |
+| `chat_template_sha256` | The template the training data was rendered with |
 
-**The GGUF bridge.** A safetensors base does not map to one GGUF. A GGUF is a derived artifact (convert, then
-quantise, possibly with an importance matrix and with its own chat template), and one revision of the safetensors
-base gives many of them. Ymir refuses an adapter whose `base_revision` or `base_quant` differ from the loaded
-model's (P4a, `LocalAdapter::base_mismatch`). So an externally trained adapter is applied to a base only when its lineage lists
-that base's `(revision, quant)` under `base.gguf`, or the operator overrides, which is recorded in the adapter's
-provenance. Ymir cannot prove a quantised GGUF came from a given safetensors revision, so `by` is the honest answer
-to who vouches; it is not a check.
+**The GGUF bridge.** A safetensors base does not map to one GGUF: a GGUF is a derived artifact (convert, quantise,
+possibly an importance matrix, its own chat template), and one safetensors revision gives many. Ymir refuses an adapter
+whose `base_revision` or `base_quant` differ from the loaded model's (P4a, `LocalAdapter::base_mismatch`). So an
+externally trained adapter is applied to a base only when its lineage lists that base's `(revision, quant)` under
+`base.gguf` with `by` `manifest` or `publisher`, or the **local operator** overrides on the node (`--base-is`), which is
+recorded in the adapter's local provenance as `by: operator` and exists only there. A manifest that carries
+`by: operator` is rejected whole. Ymir cannot prove a quantised GGUF came from a given safetensors revision; `by` says
+who vouches, and is not a check.
 
 **Conversion at adapter add** (agreed, with conditions). `ymirctl models adapter add --from SCHEME:PUBLISHER/NAME@VERSION
---base ID` resolves through the model source (already in), fetches the safetensors adapter and lineage into
-scratch, checks the provenance the source verified, checks `base.gguf` against the loaded base, converts, and
-installs `adapters/ID/ID.gguf` with a `provenance.json` (origin `external`, with the lineage's hashes). Conditions:
+--base ID` resolves through the model source, fetches the safetensors adapter and lineage into scratch, checks the
+provenance the source verified, checks `base.gguf` against the loaded base, converts, and installs
+`adapters/ID/ID.gguf` with a `provenance.json` (origin `external`, with the lineage's hashes). Conditions:
 
-1. **The converter is Rust in `ymir-core`.** Every serving node that adds an adapter needs it, and most serving nodes
-   have no Python and should not need the multi-GB torch environment. It writes what `extract-lora` writes today
-   (GGUF LoRA, layout of `convert_lora_to_gguf.py`, `adapter.lora.alpha = rank` with `alpha/rank` folded into B so
-   llama.cpp applies it at scale 1) from the adapter's A and B and a per-architecture tensor-name map, starting
-   with the architectures the recipes list. It does not need the base weights.
-2. **It validates against the exact GGUF.** Before installing, it reads the base GGUF's tensor table and refuses an
-   adapter naming a tensor the GGUF lacks or whose shape does not match. This is the strongest argument for
-   converting on the Ymir side, and it is a check the coordinator cannot do.
-3. **The base's tokenizer and template are not part of the adapter.** An adapter trained with one chat template
-   served on a GGUF with another is a quality failure the shape check will not catch; the lineage records the
-   template hash the data was rendered with, and adapter add warns when the base GGUF's differs.
+1. **The converter is Rust in `ymir-core`.** It is written clean from the GGUF specification and from the output of
+   Ymir's own `extract-lora` (documented above), not from any other converter's source. (llama.cpp's converter is MIT
+   licensed, Ymir BSD-3-Clause; the rule is still no copied code, and nothing GPL is consulted.) It writes GGUF LoRA with
+   `adapter.lora.alpha = rank` and `alpha/rank` folded into B so llama.cpp applies it at scale 1, from the adapter's A
+   and B and a per-architecture tensor-name map. It does not need the base weights.
+2. **Recipes are limited to the architectures the name map covers.** The map starts with the llama-style
+   architectures the tests cover (a golden test per architecture: a tiny model, a known adapter, the GGUF adapter
+   applied by llama.cpp against the torch forward pass). Adding an architecture means a map entry and a golden test
+   before a recipe may list it.
+3. **It validates against the exact GGUF.** Before installing it reads the base GGUF's tensor table and refuses an
+   adapter naming a tensor the GGUF lacks or whose shape does not match.
+4. **Template check.** An adapter trained with one chat template and served on a GGUF with another is a quality
+   failure the shape check misses; adapter add warns when the base GGUF's template hash differs from
+   `chat_template_sha256`.
 
-Full fine-tune and continued results are whole models, not adapters. Ymir serves GGUF on llama.cpp; turning a
-safetensors checkpoint into a quantised GGUF needs llama.cpp's converter and `llama-quantize` (Python and a
-build). This draft leaves that to the publisher: a `full-ft` milestone that Ymir should serve ships a GGUF in the
-same Manifest, and `by: manifest` then holds. vLLM nodes can serve safetensors directly. See the open questions.
+**Whole-model results (`full-ft`, `continued`).** Ymir serves GGUF on llama.cpp and **never runs a Python converter**.
+A milestone that Ymir should serve ships a **GGUF sibling** in the same signed manifest, with a signed
+`converted_from {safetensors_root, tool, version, quant}` record made by the publisher. Ymir checks that the signature is
+valid (through the source's verified provenance) and that `safetensors_root` equals the lineage's checkpoint, then
+serves it as an ordinary model with `by: manifest`. A milestone with no GGUF sibling is not servable on llama.cpp
+nodes (vLLM nodes can serve safetensors directly).
 
 ### Lending the GPU and taking it back
 
@@ -861,127 +944,186 @@ same Manifest, and `by: manifest` then holds. vLLM nodes can serve safetensors d
 ```toml
 [train.lend]
 enabled = false                 # opt in per node
-mode = "session"                # "session": reserved while a session is open; "round": reserved only while a round computes
 windows = []                    # e.g. ["22:00-06:00"] local time; empty means whenever the node is idle
 idle_after_secs = 600           # "idle": nothing asked of this node's models for this long
 reclaim = "demand"              # "demand", "window" (only when the window ends) or "never" (until the owner releases)
 reclaim_after_secs = 15         # a request for a displaced model that no replica answers has waited this long
+session_idle_max_secs = 1800    # a session with no round for this long is closed and the GPU released
+max_work_gb = 40                # the largest work directory a job may use on this node
+allow_requesters = []           # identities whose jobs may run here; empty means none
 max_gpu_mem_pct = 90
 
 [train.torch]
-python = "~/.local/share/ymir/trainer/torch-ymir-torch-0.1.0/bin/python"
-build = "ymir-torch-0.1.0"
+python = "~/.local/share/ymir/trainer/torch-trainer-0.1.0/bin/python"
+build = "trainer-0.1.0"
+artifact_sha256 = "<sha256 of the signed artifact>"
+artifact_signer = "ed25519:<public key>"
 work_dir = "/var/lib/ymir/train"
+trusted_signers = ["ed25519:<public key>"]   # recipe-signer keys this node trusts
+sandbox = "bwrap"               # "bwrap", "user" or "off" (an explicit owner override, see below)
 env = { }                       # extra variables for the trainer; the rest of the environment is not passed
 ```
 
-The reservation's holder name is `external:JOB`. It goes through the same code as a single-node run: the lock file
-`state/train/lock.json` (so the hold outlives a ymird restart), `Supervisor::reserve`, and the refusal when the node
-is the only one serving a loaded model unless forced. Only one holder at a time: a lend and a `ymirctl train run`
-exclude each other, and an operator hold wins (`take_lock`). A lent GPU runs under the node owner's identity: the
-trainer is a child of ymird, as the same OS user, and no guest or device scope is widened to run it; a guest
-cannot ask for a lend.
+- **A node setting only.** `windows`, `reclaim` and the rest above are set by the owner in `node.toml`. They are
+  **reported to the coordinator in the node's join hardware profile** (`lend: {enabled, windows, reclaim, sandbox}`,
+  and the work-directory cap), so a coordinator can plan around them. An invitation or job may carry a *hint* (a
+  suggested window); it is shown to the owner and never applied.
+- **Per job requester.** A `lend` request names the job's requester identity, and ymird refuses a job whose requester
+  is not in `allow_requesters` (empty by default, so a node runs nothing until its owner names someone). A guest
+  or any identity not named cannot cause a lend.
+- **The job id is sanitised.** It must match `[A-Za-z0-9._-]{1,64}`, else the lend is refused. The reservation holder
+  is `external:ID` with the sanitised id, the lock file stores it only as a JSON string, and the work directory is
+  named by the SHA-256 of the id, never by the id. No part of a job-supplied string becomes a path or a shell word.
+- **The work directory is capped before anything is fetched.** `lend` carries the job's `Needs.disk_mb`; ymird
+  refuses a job over `max_work_gb` or free space, creates the directory (0700, owned by the trainer's account) and
+  answers `budget` requests: the driver asks for `bytes` before each fetch and is refused beyond the cap. ymird
+  also checks usage while a round runs and ends the session when the cap is exceeded.
 
-**Reserved for how long.** A reserve drains every engine on the node and stops it; the models load again on the next
-request. Reloading a multi-GB model costs on the order of the minutes a round of a few hundred steps takes. So:
+The reservation goes through the same code as a single-node run: the lock file `state/train/lock.json` (so the hold
+outlives a ymird restart), `Supervisor::reserve`, and the refusal when the node is the only one serving a loaded
+model unless forced. Only one holder at a time: a lend and a `ymirctl train run` exclude each other, and an operator
+hold wins (`take_lock`). A lent GPU runs under the node owner's identity: no guest or device scope is widened to run
+it.
 
-- `mode = "session"` (default): reserve when the first round starts, hold through checkpoint fetches and delta
-  uploads, release when the session closes, the window ends or the GPU is reclaimed. For nodes lent in a window
-  (nights) or that serve nothing.
-- `mode = "round"`: reserve for the compute of one round and release when its delta is written, so fetches and
-  uploads overlap with serving. Only worth it on a node whose models are cheap to reload or are not loaded anyway.
+**Reserved for how long.** One reservation per **session**: ymird reserves when the first round starts, holds it
+through checkpoint fetches and delta uploads, and releases it when the session closes, the window ends, the GPU is
+reclaimed, or **no round has started for `session_idle_max_secs`** (the driver is gone or the coordinator has nothing
+for it). Reloading served models costs on the order of a round, so the loan is deliberately coarse: for nodes lent
+in a window (nights) or that serve nothing.
 
 **What "serving needs the GPU back" means.** Three signals, whichever comes first:
 
 1. **Demand.** Between reserve and release the supervisor refuses engine starts "as unavailable", including a model
    the node had loaded when it was reserved (the displaced set, recorded at reserve). If a request for a displaced
-   model has gone unanswered by any replica for `reclaim_after_secs`, ymird reclaims. (A pool with another replica
-   never reclaims for it.)
+   model has gone unanswered by any replica for `reclaim_after_secs`, ymird reclaims. A pool with another replica
+   never reclaims for it.
 2. **Window.** The end of a `windows` entry.
-3. **The owner.** `ymirctl train reclaim` (new; `release` with the wind-down below), or a local `ymirctl` stop.
+3. **The owner.** `ymirctl train reclaim` (new), or a local stop.
 
-Giving up a round, as settled, discards it; the trainer does not hold the GPU to finish it.
+Giving up a round discards it; the trainer does not hold the GPU to finish it. `abandon.salvage` (send a shorter
+delta from the steps already done) is **reserved**: the field exists, defaults to `false`, and `true` gets `error
+unsupported` until a later protocol version defines it.
 
-**Timing**, from the moment ymird decides (t0). The grace `g` is `max(5 s, 2 × median step_ms)`, at most 30 s, so a
-slow step has time to end:
+**Yielding.** The trainer yields at a **micro-batch boundary**, not at an optimizer step: it checks an abort flag after
+every micro-batch, so with gradient accumulation it reacts in one micro-batch's time and throws away the partial
+accumulation (the round is discarded anyway). With several GPUs the flag is **all-reduced (max) across ranks every
+micro-batch**, so all ranks stop at the same boundary and none is left waiting in a collective. The flag is set by the
+`abandon` line on stdin (the primary path, read by the stdin thread) or by SIGUSR1 (a backup).
+
+**Signal safety.** The supervisor spawns the trainer with **SIGUSR1 ignored** (an ignored signal stays ignored across
+`exec`), and the trainer installs its handler (which only sets the flag) before it imports torch and before it
+answers `hello`. A SIGUSR1 sent early is therefore harmless instead of killing a process whose default action is to
+terminate. The supervisor sends `abandon` or SIGUSR1 only after `hello`'s reply.
+
+**Timing**, from the moment the supervisor decides (t0). The grace `g` is `max(5 s, 2 × median micro-batch ms)`, at
+most 30 s:
 
 ```text
-t0        ymird sends  {"op":"abandon","round":5,"reason":"serving","grace_ms":g}   and SIGUSR1
-          trainer: sets a flag; stops at the end of the current optimizer step (never mid-step), writes nothing,
+t0        {"op":"abandon","round":5,"reason":"serving","grace_ms":g} on stdin, and SIGUSR1 to the trainer's host pid
+          trainer: stops at the next micro-batch boundary (all ranks together), writes nothing,
                    replies to the round with {"error":{"code":"yielded","retryable":true,"steps_done":k}},
-                   replies ok to abandon, closes CUDA, exits 75 (EX_TEMPFAIL)          typical: one step + under 2 s
-t0 + g    still running: SIGTERM (the same signal a cancel uses today)
-t0 + g + 10 s   still running: SIGKILL (the existing CANCEL_GRACE)
-exit      ymird waits for the process, then waits until the trainer's GPU memory is returned (NVML, up to 5 s)
-then      Supervisor::release(holder); the lock file is dropped; engines load on the next request
+                   replies ok to abandon, closes CUDA, exits 75 (EX_TEMPFAIL)        typical: one micro-batch + under 2 s
+t0 + g    still running: SIGTERM
+t0 + g + 10 s   still running: SIGKILL to the trainer and to the sandbox's init (the existing CANCEL_GRACE)
+exit      wait for the process; then confirm the GPU is free (below); then Supervisor::release(holder);
+          the lock file is dropped; engines load on the next request
 ```
 
-Worst case from t0 to released is `g + 10 s + 5 s`, 20 s at the default grace and 45 s at the largest. If the trainer
-is still alive after SIGKILL (a process stuck in the driver), ymird keeps the reservation, marks the node's lend
-faulted (an alert, a cooldown of an hour, no more lending until the owner clears it) and does not release into a GPU
-it cannot trust. Windows has no signals: the `abandon` line is the request, and the grace ends in terminating the
-process (training workers on Windows are out of scope at first, as in the coordinator's own plan).
+**Confirming the GPU is free.** Where NVML reports `memory.used`, ymird waits (up to 5 s) for it to fall to the node's
+baseline. **On GB10 (unified memory) NVML's `memory.used` is N/A, so memory cannot be used**: ymird instead
+confirms the trainer's host pid and its children are gone, and that none of them appears in
+`nvidia-smi --query-compute-apps=pid --format=csv,noheader` (up to 5 s). Inside a PID namespace the pids listed may be
+namespace-local; the check maps host to namespace pids through the sandbox's info descriptor, and it has to be
+tested on a real GB10 node before it is relied on. If the process is still alive after SIGKILL, ymird keeps the
+reservation, marks the lend faulted (an alert, a one-hour cooldown, no lending until the owner clears it) and does
+not release into a GPU it cannot trust.
 
-The same escalation applies to `reason` `owner` (a `release` or `reclaim` by hand), `lease` (the driver says the
-session's lease was lost) and `deadline` (the round's deadline passed). `yielded` costs the worker nothing: no
-attempt is spent and no reputation is lost; the driver tells the coordinator the round is forfeited. `salvage` (send a
-shorter delta from the steps already done, which token weighting already supports) is not done in this
-draft; see the open questions.
+Worst case from t0 to released is `g + 10 s + 5 s`: 20 s at the default grace, 45 s at the largest. Windows has no
+signals: the `abandon` line is the request and the grace ends in terminating the process (Windows workers are out of
+scope at first). The same escalation applies to `reason` `owner`, `lease` (the driver lost the lease) and `deadline`.
+`yielded` costs the worker nothing: no attempt is spent and no reputation lost.
 
-**Supervision.** ymird kills the trainer if: `hello` takes more than 120 s; nothing arrives (a heartbeat or progress
-line, at least every 5 s while a round runs) for 120 s; the round runs past its deadline plus the grace; stdout
-carries a line that is not valid protocol JSON; or the work directory outgrows its limit. It scrubs the environment
-(only `PATH`, `HOME` and the `[train.torch] env` keys are passed), starts the trainer with no network namespace where
-the platform offers one (Linux: `unshare --net` through a user namespace, or `bwrap` when present; otherwise the
-offline variables only), and sets `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `PYTHONNOUSERSITE=1` and a `TORCH_HOME`
-under the work directory. A trainer that crashes releases the reservation on the same path.
+**Supervision.** The supervisor kills the trainer if: `hello` takes more than 120 s; nothing arrives (a heartbeat or
+progress line, at least every 5 s while a round runs) for 120 s; the round runs past its deadline plus the grace;
+stdout carries a line that is not valid protocol JSON; or the work directory outgrows its cap.
+
+**The sandbox fails closed.** The trainer runs with no network and sees only what it needs:
+
+- Launched through `bwrap` with `--die-with-parent --new-session --unshare-all` (user, ipc, pid, uts, cgroup and
+  **net**), a `--proc` and a minimal `--dev` with the NVIDIA device nodes, the venv and system libraries
+  `--ro-bind`, the **work directory the only read-write bind**, `$HOME`, `/run`, `/tmp` of the host and every
+  socket directory **not bound** (a fresh `tmpfs` for `/tmp`), and a scrubbed environment (only `PATH`, `HOME=/work`
+  and `[train.torch] env`; `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `PYTHONNOUSERSITE=1`). The PID namespace
+  hides ymird, the driver and everything else.
+- **If the sandbox cannot start, the lend is refused**; there is no weaker fallback ("offline variables only" is not
+  one). On distributions where AppArmor restricts unprivileged user namespaces (Ubuntu 24.04 and later, and the GB10
+  nodes), `bwrap` fails. The install step fixes this once, with root: `ymirctl train torch install --sandbox` either
+  - **(a)** installs an AppArmor profile that allows user namespaces for the pinned `bwrap` binary only, or
+  - **(b)** creates a dedicated account (`ymir-train`, no login, no home) and a root-owned systemd unit
+    `ymir-trainer@.service` (`PrivateNetwork=yes`, `ProtectHome=yes`, `ProtectSystem=strict`, `ReadWritePaths=` the
+    work directory, `NoNewPrivileges=yes`, an empty capability set, the NVIDIA devices only) that ymird starts through
+    a polkit rule limited to that unit, plus an **nftables rule dropping all egress for that uid**
+    (`meta skuid "ymir-train" drop`) as a second layer under the unit's own network isolation.
+- `sandbox = "off"` in `node.toml` is an **explicit owner override**. It is logged, shown in `ymirctl train status`,
+  reported in the join profile as unsandboxed, and cannot be set by a job, an invitation or the driver.
 
 ### Job record and lease
 
-The coordinator uses a generic `JobRecord` and `JobBoard` from `weirdnet-agent` with its own payload, not Ymir's `TrainJob`.
-Ymir's `ymir.train` record stays as it is for single-node jobs. These crates belong to the Weirdnet lead, so the
-rest of this section is a list of **asks, not edits**; nothing here changes a `weirdnet-*` crate. What Ymir's board
-(`weirdnet-agent` 0.5.14, `jobs`) does today: one owner's op log, a record with `owner`, `dataset`, a `base_revision`,
-a generic payload, a state of queued, running, paused, failed, done or cancelled, a lease with a term, one
-checkpoint reference (`seq`, `step`, `root`, `bytes`, `holders`), and claims that are majority-vote leases among that
-user's own devices with a role grant.
+The coordinator uses a generic `JobRecord` and `JobBoard` from `weirdnet-agent` with its own payload, not Ymir's
+`TrainJob`. Ymir's `ymir.train` record stays as it is for single-node jobs. These crates belong to the Weirdnet lead, so
+the rest of this section is a list of **asks, not edits**. What Ymir's board (`weirdnet-agent` 0.5.14, `jobs`) does
+today: one owner's op log, a record with `owner`, `dataset`, `base_revision`, a generic payload, a state of queued,
+running, paused, failed, done or cancelled, a lease with a term, one checkpoint reference (`seq`, `step`, `root`, `bytes`,
+`holders`), and claims that are majority-vote leases among that user's own devices with a role grant.
 
-| Ask of `weirdnet-agent` | Why an externally coordinated pool needs it |
-|---|---|
-| A **Recruiting** state between queued and running (and `Paused` for lost quorum, with a way back to `Recruiting`) | A job waits for `min workers` before round 0 and recruits again when quorum is lost |
-| **Voting across identities**: the voters of a lease are a set of members named by the pool's membership (the requester's and the members' identities), not only one user's devices with a role | A pool spans several users. The voters should be the coordinator candidates and standbys; the workers are not voters |
-| A **lease proof** a non-voter can verify: the term, the holder and enough voter signatures | A worker must tell a stale coordinator from the current one before it spends a round on its `term`, without being a voter |
-| **Payload and record fields optional or generic**: `dataset` and `base_revision` are not meaningful for a job whose inputs are repo versions | They are fixed fields on the record today |
-| **An append-only per-round log** attached to a job (round number, accepted deltas' roots, the checkpoint root, who held the lease) beside the single `CheckpointRef` | A signed round log; one checkpoint reference cannot carry it |
-| **Checkpoint references with several roots** (checkpoint shards and outer state), or a manifest root that covers both | A resume needs the weights and the outer momentum |
-| The deny-list hook: claim and voting refuse candidates on a deny-list | See "Host deny-list" |
+**Phase 1 (first pools): the requester's own devices are the coordinator, the standbys and the voters; every other
+identity is a worker only.** That is exactly what the board's single-identity voting already does, so phase 1 needs
+only small asks. A worker, being no voter, checks three things before it computes a round, from the signed
+round-start statement:
+
+1. the statement **chains to the requester**: it is signed by a device the requester's own certificate chain names;
+2. its **term is at least the highest term this node has persisted** for the job (the driver persists
+   `(job, term, round)` before every round);
+3. the **checkpoint root matches** the one it will fetch (recomputed from the manifest it verified, see above).
+
+**Phase 2: cross-identity voting**, where voters come from several identities: an **odd** number of voters, **at least
+three**, named by the pool's membership, with the lease proof below. Large items (checkpoint manifests, round logs) go
+in the record **by hash**, because a record item is capped at 64 KiB.
+
+| Ask of `weirdnet-agent` | Phase | Why |
+|---|---|---|
+| A **Recruiting** state between queued and running (and `Paused` for lost quorum, with a way back to `Recruiting`) | 1 | A job waits for a minimum of workers before round 0 and recruits again when quorum is lost |
+| **Payload and record fields generic or optional**: `dataset` and `base_revision` are not meaningful for a job whose inputs are repository versions | 1 | They are fixed fields on the record today |
+| **An append-only per-round log** attached to a job (round, included deltas' roots, checkpoint root, lease holder and term), items by hash | 1 | A signed round log; one checkpoint reference cannot carry it |
+| **Checkpoint references with several roots** (shards and outer state), or one manifest root covering both | 1 | A resume needs the weights and the outer momentum |
+| **Voting across identities**: voters are named by the pool's membership (an odd set of at least three), not only one user's devices with a role | 2 | A pool spans several users |
+| A **lease proof** a non-voter can verify: the term, the holder and enough voter signatures | 2 | A worker must tell a stale coordinator from the current one without being a voter |
+| The deny-list hook: claim and voting refuse candidates on a deny-list | 1 | See "Host deny-list" |
 
 ### Rollout on the Ymir side
 
-Four steps, each gated by the one before. Each uses a Ymir mechanism that exists or is already planned.
+Four steps, each gated by the one before.
 
 1. **Model source.** A reference in the coordinator's scheme resolves through a model source (`[[model.source]]`,
-   `docs/design/model-sources.md`). Only a **public version**, which is a milestone that passed the coordinator's eval gate
-   (or a version a private repo's member may read), resolves. Internal checkpoints of a running job are not
-   versions and `latest` never names one.
-2. **Adapter add with the base check.** As above: lineage check against the loaded base, conversion, validation
-   against the base GGUF, then `base_revision` and `base_quant` recorded from the base so P4a's check holds at every
-   start.
-3. **Canary.** `ymirctl models rollout add` with the adapter as a new version of a rollout. An adapter whose
-   provenance origin is `external` is **capped at 10 percent** of new conversations unless Ymir's own `ymirctl eval --out`
-   file passes (P4b's `--eval`) or the operator uses `--force`. This applies to `--canary PCT` too, which is uncapped
-   for the operator's own adapters. The cap is on the version's provenance, so it cannot be lifted by naming the
-   adapter differently.
+   `docs/design/model-sources.md`). Only a **public version**, which is a milestone that passed the coordinator's eval
+   gate (or a version a private repository's member may read), resolves. Internal checkpoints of a running job are
+   not versions and `latest` never names one.
+2. **Adapter add with the base check.** Lineage check against the loaded base, conversion, validation against the
+   base GGUF, then `base_revision` and `base_quant` recorded from the base so P4a's check holds at every start.
+3. **Canary.** `ymirctl models rollout add` with the adapter as a new version of a rollout. An adapter whose provenance
+   origin is `external` is **capped at 10 percent** of new conversations unless Ymir's own `ymirctl eval --out` file
+   passes (P4b's `--eval`) or the operator uses `--force`. This applies to `--canary PCT` too, which is uncapped for the
+   operator's own adapters. The cap is on the version's provenance, so naming the adapter differently does not lift it.
 4. **Promotion** is an ordinary weight change once the eval passes, with `rollback` as today.
 
-The eval in the coordinator's lineage (`eval.passed`) is shown by `adapter list` and does not lift the cap: it is a held-out
-loss measured by a coordinator, not Ymir's checks on the pool's own tasks.
+The `eval` block in the lineage is shown by `adapter list` with its `measured_by` and does **not** lift the cap: it is
+a held-out loss measured by a party the serving node does not control, not Ymir's checks on the pool's own tasks.
 
 ### Host deny-list
 
 A deny-list names hosts that may never take a role in a training pool: **worker, standby, auditor, seed and
-reservation target**. It is configurable per operator and enforced in two places, as the coordinator asks: in
-node config, and when invites are issued or accepted. In Ymir:
+reservation target**. It is configurable per operator and enforced in two places: in node config, and when invites
+are issued or accepted. In Ymir:
 
 ```toml
 [train.deny]
@@ -992,35 +1134,33 @@ pinned = ["12D3Koo…"]           # entries that no command removes; only a hand
 - **Matched on the peer id**, and a deny wins over any allow, any invite and any explicit `--node`.
 - **"Denied" means never dialled**, not only never assigned. A host the operator has put off limits must not be
   connected to, probed or updated by this machinery, and a seed role is a dial. Ymir applies the list at the dial:
-  `/ymir/train/1`, `/ymir/blobs/1`, the model-source fetch, `train run --node`, and the driver's session when it
-  names a peer, so a deny-listed peer is never contacted whatever role it was asked to take. A deny-listed peer's
-  messages are dropped without an answer.
-- **Fails closed.** A `[train.deny]` that does not parse disables lending and training on the node; it does not
-  mean "no deny-list".
+  `/ymir/train/1`, `/ymir/blobs/1`, the model-source fetch, `train run --node`, and the driver's session when it names
+  a peer. A deny-listed peer's messages are dropped without an answer.
+- **Fails closed.** A `[train.deny]` that does not parse disables lending and training on the node.
 - **Never a reservation target.** ymird refuses a lend whose `nodes` include a denied peer, and a node that finds its
   own id in the list refuses to lend, in case the list is the pool's shared one.
-- **The reference deployment has a host that must always be on it.** It is in the operator's `node.toml` as a
-  `pinned` entry (configs are kept off-repo, see AGENTS.md), so no update, setup run or command takes it off.
+- **The reference deployment has a host that must always be on it.** It is in the operator's `node.toml` as a `pinned`
+  entry (configs are kept off-repo, see AGENTS.md), so no update, setup run or command takes it off.
 
-The coordinator carries its own copy in the pool's invitation flow; the two lists are configured separately and neither reads
-the other, so a mistake in one does not remove the other's protection.
+The coordinator carries its own copy in the pool's invitation flow; the two lists are configured separately and
+neither reads the other, so a mistake in one does not remove the other's protection.
 
 ### Progress and metrics
 
-One schema for ymird's display, the driver's report and the delta's `metrics`. Progress lines (each with the
-request's `id`) and event lines:
+One schema for the supervisor's display, the driver's report and the delta. Progress lines (with the request's `id`)
+and event lines:
 
 ```json
-{"id":2,"progress":{"phase":"train","round":5,"step":37,"steps":200,"loss":2.31,"lr":1.9e-5,"grad_norm":0.8,
+{"id":2,"progress":{"phase":"train","round":5,"step":37,"steps":200,"microbatch":4,"loss":2.31,"lr":1.9e-5,"grad_norm":0.8,
   "tokens":151552,"tok_s":9120,"step_ms":410,"mem_mb":{"used":7100,"peak":7400},"elapsed_ms":15170}}
 {"event":"heartbeat","t_ms":1760000000000,"phase":"train"}
 {"event":"log","level":"warn","message":"3 non-finite gradients skipped"}
 ```
 
-Phases: `verify` (hashing files), `load`, `train`, `encode`, `write`, `eval`. `progress` is sent at least every 5 s, and every
-10 steps in `train`. ymird exposes the latest line through `ymirctl train status` and keeps per-session totals (rounds
-done, yielded, failed; tokens; GPU seconds) in the node's metrics. The numbers that go into a delta are computed by
-the trainer, the same ones the display shows, so what an operator sees is what the coordinator is told.
+Phases: `verify`, `load`, `train`, `encode`, `write`, `eval`. `progress` is sent at least every 5 s, and every 10 steps in
+`train`. ymird exposes the latest line through `ymirctl train status` and keeps per-session totals (rounds done,
+yielded, failed; tokens; GPU seconds). The numbers in a delta are computed by the trainer, the same ones the display
+shows.
 
 ### Failures and exit codes
 
@@ -1029,122 +1169,102 @@ Every failure with a reply carries `{"error":{"code","message","retryable"}}` be
 | Exit | `error.code` | Meaning | Handling |
 |---|---|---|---|
 | 0 | n/a | After `close`; or a one-shot program that finished | Success |
-| 10 | `refused` | This node cannot run it: recipe, architecture, dtype or build unsupported; the model does not fit the GPU | Not retried here; the driver tells the coordinator, which may place it elsewhere |
-| 11 | `bad_input` | A checkpoint or data file fails its hash, or is malformed | Driver re-fetches (up to 3 times); then the round fails for this worker |
-| 12 | `non_finite` | Loss or gradients not finite beyond the recipe's skip budget | The round is lost; counted against the worker; no delta |
-| 13 | `stale_term` | A round with a term below one already seen | Not retried; the driver resynchronises with the lease |
-| 20 | `oom` | CUDA out of memory | Retried once with half the micro-batch (`grad_accum` doubled, same result); then `refused`-like |
+| 10 | `refused` | This node cannot run it: recipe, architecture, dtype or build unsupported, or the model does not fit | Not retried here; the driver tells the coordinator |
+| 11 | `bad_input` | A file fails its hash, tensor table or header cap, is a symlink, or is malformed | Driver re-fetches (up to 3 times); then the round fails for this worker |
+| 12 | `non_finite` | Loss, gradients or `x` not finite beyond the recipe's skip budget | The round is lost; counted against the worker; no delta; residual untouched |
+| 13 | `stale_term` | A round with a term below one already seen | Not retried; the driver resynchronises |
+| 14 | `unsupported` | A field or op this build does not implement (for example `salvage: true`) | Not retried |
+| 20 | `oom` | CUDA out of memory | Retried once with half the micro-batch (`grad_accum` doubled); the retry is recorded in `delta.json`; then `refused`-like |
 | 21 | `device` | CUDA or driver error, device lost, ECC | Lend faulted; cooldown; owner alerted |
-| 30 | `disk` | No space in the work directory | Round fails; ymird cleans old rounds |
+| 30 | `disk` | No space in the work directory | Round fails; the supervisor cleans old rounds |
 | 70 | `internal` | An unhandled exception (traceback on stderr) | One retry on a fresh process; then the job's attempt is spent |
-| 75 | `yielded` | The round was given up on `abandon` | Not a failure: no attempt spent, nothing lost but the round |
-| 137, 143 | n/a | Killed (SIGKILL, SIGTERM) by ymird | Treated as `yielded` when ymird sent an `abandon`, else as `internal` |
+| 75 | `yielded` | The round was given up on `abandon` | Not a failure: no attempt spent |
+| 137, 143 | n/a | Killed (SIGKILL, SIGTERM) by the supervisor | `yielded` when an `abandon` was sent, else `internal` |
 
-Exits 70 and 75 are `EX_SOFTWARE` and `EX_TEMPFAIL` from `sysexits.h`. The other numbers are this protocol's own and stay
-clear of sysexits (64 to 78) and of the shell's own 126 to 165.
+Exits 70 and 75 are `EX_SOFTWARE` and `EX_TEMPFAIL` from `sysexits.h`. The others are this protocol's own and stay clear
+of sysexits (64 to 78) and of the shell's 126 to 165.
 
 ### Sync inside a site
 
-The coordinator's job model has `method: sync` for several GPUs on one machine or one LAN. On one machine the trainer handles it
-alone (`devices` in `open`, FSDP or DDP; the session still has one rank 0). Across machines on a private link
-(the Nov 25 design above) the same trainer would run ranks on two nodes with a rendezvous address, which needs a
-second reservation and a link probe. That is not in this draft's scope: it is listed as a later slice and keeps
-the Nov 25 section's configuration rules (an address on a private interface, never a default route).
+The coordinator's job model has `method: sync` for several GPUs on one machine or one LAN. On one machine the trainer
+handles it alone (`devices` in `open`, FSDP or DDP; one rank 0, abort flag all-reduced). Across machines on a private
+link (the Nov 25 design above) the same trainer would run ranks on two nodes with a rendezvous address, which needs a
+second reservation and a link probe. That is a later slice and keeps the Nov 25 section's configuration rules (an
+address on a private interface, never a default route).
 
 ### Packaging the Python and CUDA environment
 
-The trainer is a pinned environment, never installed system-wide, and not part of the ymird package. Like the llama.cpp
-trainer it is pinned by build: `[train.torch] build` must equal what `hello` reports, and a lock file hash must
-match.
+The trainer is a pinned environment, never installed system-wide, **never shared with another tool's environment**
+(in particular **never the vLLM venv**, which pins its own torch), and not part of the ymird package. It is pinned
+by build: `[train.torch] build` must equal what `hello` reports and the lock file hash must match.
 
-- **What ships.** A Python package (working name `ymir-torch-trainer`; see the open questions for where it lives
-  and who owns it) with its recipes, the codec, `aggregate` and a lock file of exact versions and hashes. `ymirctl
-  train torch install` (new) creates a virtual environment under `~/.local/share/ymir/trainer/torch-BUILD/` from the
-  lock file with `pip install --require-hashes`, using a standalone CPython (3.12, pinned) so it does not depend on
-  the distribution's Python (the dev box ships 3.14, and other nodes differ). Only a node that opts in to lend
+- **What ships.** The external trainer package arrives as a **pinned, signed artifact**: `[train.torch]` names its
+  SHA-256 and the Ed25519 key it must be signed by, and `ymirctl train torch install` refuses an artifact whose hash or
+  signature does not match. Ymir does not fetch it from any fixed location; the operator supplies it. It carries its
+  recipes, the codec, `aggregate`, golden transcripts, a mock trainer, and **one lock file per architecture** with exact
+  versions and hashes. `ymirctl train torch install` (new) creates a virtual environment under
+  `~/.local/share/ymir/trainer/torch-BUILD/` with `pip install --require-hashes --only-binary=:all:` (no source
+  builds, no build-time code execution), using a standalone CPython (3.12, pinned). Only a node that opts in to lend
   gets it.
-- **x86_64 with an NVIDIA GPU.** torch from the CUDA 12.8 wheels (sm_75 to sm_120). Measured on the dev box
-  (RTX 3060, 12 GB, driver 615, 2026-11-25, Python 3.14): torch 2.11.0+cu128 and its NVIDIA libraries are an
-  820 MB wheel plus several GB of `nvidia-*` packages, and the environment is 6.7 GB on disk. Budget 7 GB plus the
-  work directory.
-- **aarch64 with an NVIDIA GB10 (DGX Spark class, sm_121).** DESIGN.md already records that CUDA 12.8 builds stop
-  at sm_120 and that torch, vLLM and llama.cpp need CUDA 13 builds on sm_121. **This draft has not verified** that a
-  torch wheel for aarch64 and CUDA 13 exists at the pinned torch version, or that a bf16 LoRA step runs on it. That
-  is the first thing to test on one of those nodes, before multi-node jobs depend on them, and the fallback is NVIDIA's torch
-  container or wheels. Disk and download are of the same order as x86_64.
-- **Not at first.** AMD (ROCm), Apple (MLX/MPS), Windows and FreeBSD trainers. `hello` reports devices, so the
-  driver can say "no suitable device" cleanly.
-- **Network and updates.** Wheels come from the index named in the lock file, with hashes, through `ymirctl`, once, at
-  install; the running trainer has no network. A new build is a new environment beside the old one; a session never
-  mixes. The wheels could later be versions in the coordinator's own repository (a bootstrap problem, listed as a question).
-- **Disk for a round** (per worker, planning figures): the checkpoint (`2P` bytes in bf16 for `P` parameters, 4P
-  in fp32), optimizer state for `full-ft` (8P) and the residual (4P), the delta (`P` in int8), plus the previous round
-  until its delta is accepted: roughly `20P` for `full-ft` (20 GB at 1B parameters), well under 1 GB for `adapter`.
-  The estimator reports it as `Needs.disk_mb`.
+- **x86_64 with an NVIDIA GPU.** torch **2.11.0 with CUDA 12.8** (sm_75 to sm_120). Measured on the dev box (RTX 3060,
+  12 GB, 2026-11-25): an 820 MB wheel plus several GB of `nvidia-*` packages, 6.7 GB on disk; budget 7 GB plus the work
+  directory.
+- **aarch64 with an NVIDIA GB10 (sm_121).** torch **2.14.0 with CUDA 13.2** (`+cu132`). Reported working for bf16
+  matmul and backward on a GB10 node (by the coordinator's maintainers; to be re-run by Ymir with the golden
+  transcripts and the converter's golden test before a real job). CUDA 12.8 builds stop at sm_120, so the x86_64
+  pin cannot be reused here. Disk and download are of the same order.
+- **Not at first.** AMD (ROCm), Apple (MLX/MPS), Windows and FreeBSD trainers. `hello` reports devices, so a driver can
+  say "no suitable device" cleanly.
+- **Network and updates.** The artifact is checked by hash and signature before anything is unpacked. Its dependency
+  wheels are pinned by hash in its lock file and fetched through `ymirctl`, once, at install; the running trainer has no network. A new build is a new environment beside the old one.
+- **Disk for a round** (per worker, planning figures): the checkpoint (2P bytes in bf16, 4P in fp32), optimizer state
+  for `full-ft` (8P) and the residual (4P), the delta (P in int8), plus the previous round until its delta is
+  included: roughly 20P for `full-ft` (20 GB at 1B parameters), well under 1 GB for `adapter`.
 - **Determinism.** `deterministic: true` sets `torch.use_deterministic_algorithms`, `CUBLAS_WORKSPACE_CONFIG` and
-  disables TF32; it costs speed and is for auditors. It does not make results equal across
-  GPU architectures; auditors compare within tolerance, with workers of the same hardware class, from short
-  windows (`snapshot_every` writes intermediate states a replay can start from; `replay` is a `round` whose checkpoint
-  is a snapshot and whose `steps` is the window).
+  disables TF32; it costs speed and is for auditors. It does not make results equal across GPU architectures;
+  auditors compare within tolerance, on the same hardware class, from short windows (`snapshot_every` writes
+  intermediate states a replay can start from; `replay` is a `round` whose checkpoint is a snapshot).
 
 ### Testing without a GPU
 
-- **A mock PyTorch trainer** (`ymir-mock-torch` beside `ymir-mock-trainer`) speaks protocol 3 with deterministic
-  fake tensors, a fake codec and scripted failures (every exit code), so ymird's lend, signal timing, escalation,
-  deny-list and `yielded` paths run in CI. Tests use the `YMIR_HOME` temp-directory convention, no model and no GPU.
-- **The trainer package's own tests** run on CPU with a tiny random model: codec round trips and error-feedback
-  residual, aggregation of two workers equals one worker on the union for `adapter` with frozen A (exactly) and for
-  a `full-ft` pseudo-gradient (within the quantisation bound), term fences, `prev` commit and rollback, resume of the
-  optimizer state, deterministic outputs for a fixed seed.
-- **The converter** is tested against a GGUF built from a tiny model with a known adapter: the GGUF adapter applied
-  by llama.cpp matches the torch forward pass to a tolerance, and a shape mismatch is refused.
-- **A first real round** is a single-worker adapter job on a node the owner clears (every real run on a serving
-  node needs the project lead's OK, as for P3a).
+- **The package's golden transcripts and mock trainer** (above) run in the CI of both supervisors: ymird's lend,
+  signal timing, escalation, sandbox flags (against a stub launcher), deny-list, `yielded` and late-abandon paths; and
+  the coordinator's supervisor.
+- **The package's own tests** run on CPU with a tiny random model: codec round trips and the error-feedback residual
+  (including all-zero blocks, short final blocks, `q = −128` and non-finite scale rejection), aggregation of two
+  workers equals one worker on the union for `adapter` with frozen A (exactly) and for `full-ft` (within the
+  quantisation bound), byte-identical aggregation for a fixed order, term fences, `prev.accepted` commit and
+  rollback, optimizer-state resume, symlink and tensor-table refusals.
+- **The converter** against a GGUF built from a tiny model with a known adapter (applied by llama.cpp, matched to the
+  torch forward pass), and a shape mismatch refused.
+- **A first real round** is a single-worker adapter job on a node the owner clears (every real run on a serving node
+  needs the project lead's OK, as for P3a).
 
 ### Slices, in order
 
-1. **T0.** The `Trainer` trait, a `ymir-mock-torch` trainer, protocol 3 in ymird, the `lend` control request,
-   reclaim and the timing, and `[train.deny]`. Ymir only; all testable in CI.
-2. **T1.** The converter and `models adapter add --from SCHEME:...`, with the 10 percent rule. Needs the model source
-   (in) and the lineage fields from the coordinator.
+1. **T0.** The `Trainer` trait, the package's mock trainer wired in, protocol 3 in ymird, the narrow lend socket, `lend`
+   and `budget`, reclaim and the timing, `[train.deny]`, `allow_requesters`. Ymir only; testable in CI.
+2. **T1.** The converter and `models adapter add --from SCHEME:...`, with the 10 percent rule and the GGUF-sibling
+   check.
 3. **T2.** The trainer package: `adapter` v1, the raw codec, `hello` to `round` on one GPU; then `full-ft` with
-   `int8-ef`. Lives where the open questions say.
-4. **T3.** `ymirctl train torch install` and the packaging, including the arm64 check above.
+   `int8-ef`.
+4. **T3.** `ymirctl train torch install` and the sandbox install step, including the GB10 checks above.
 5. **T4.** A first real single-worker round on a cleared node; then two workers through the coordinator.
-6. Weirdnet asks (previous section) are needed before multi-identity pools, not before T0 to T3.
+6. The `weirdnet-agent` phase 1 asks are needed before multi-worker pools; the phase 2 asks before pools across
+   several requesters.
 
-### Open questions for the coordinator's maintainers
+### Open questions
 
-1. **Who drives?** This draft has the external worker daemon drive ymird through an owner-only control socket, with ymird
-   relaying to the trainer. The alternative is that ymird runs the worker role itself and the daemon is only the
-   network. The first keeps the coordinator's protocol out of Ymir and the keys in the daemon; the second halves the
-   hops. Which does the coordinator want, and does the daemon run as the same OS user as ymird on the nodes you have
-   in mind?
-2. **Where does the trainer package live, and who owns it?** A repo of its own (the working name here is
-   `ymir-torch-trainer`; a neutral name may be better), versioned independently of both projects, with a signed
-   `recipes.json` and a pinned lock file. Who signs the recipe set, and how is a node told which signer to trust?
-3. **Is frozen-A `adapter` v1 acceptable**, with option A (SVD re-factor) as a later `adapter` v2 if the first pools measure a gap?
-   And is the `raw f32` codec for adapters fine?
-4. **What is `checkpoint.root` exactly?** This draft takes the manifest's content root of the checkpoint directory,
-   with sha256 per file from `ModelFile` for the trainer's check. Is that how the coordinator builds its manifest?
-5. **Who vouches for the GGUF mapping?** `base.gguf` with `by: manifest` or `publisher`. For a base imported from
-   Hugging Face with a GGUF built by someone else, the coordinator cannot vouch either. Should an import record both and
-   mark the pair `by: operator` only when someone confirms it?
-6. **Does a coordinator eval pass lift Ymir's 10 percent cap?** This draft says no; Ymir's own eval does. If the coordinator's gate
-   includes task evals the pool can reproduce, say how, and the two gates could be unified.
-7. **Salvage.** Settled: a round given up is discarded. A shorter delta from the first k of H steps is a legitimate
-   smaller contribution, costs one to three seconds of GPU to encode and fits inside the grace for adapters. Should
-   the protocol reserve `abandon.salvage` for later?
-8. **Lend mode and windows.** Who sets "session" or "round", and is a window a node setting only (this draft) or may
-   a pool's invitation propose one?
-9. **Lease proof and voters.** Who are the voters for a pool that spans identities (coordinator candidates and
-   standbys only, or every member), and what does a worker verify before it computes a round for a `term`?
-10. **Full fine-tune and continued results.** Ymir serves GGUF on llama.cpp. Will the coordinator's publishers ship a GGUF sibling in the
-    milestone's manifest, or should Ymir grow a convert-and-quantise step (a pinned Python converter on the node)?
-11. **The shape of `round` and `delta.json`.** Does the coordinator need fields this draft omits (for example a
-    per-layer norm for similarity checks, or intermediate states for audit replay)? Adding them to
-    `delta.json` is cheap now and breaking later.
-12. **arm64 and CUDA 13.** Does the coordinator already run torch on GB10? If so, which build, so the lock file can start from it.
+1. **`DOMAIN` and the manifest fields.** The exact `DOMAIN` string, and whether the manifest can carry
+   `base.gguf`, `converted_from` and `eval.measured_by` as signed fields.
+2. **Is the lend-socket shape right?** `lend`, `budget`, `round`, `abandon`, `close`, `status` only; does the driver need
+   anything else (for example a way to report that it lost its lease)?
+3. **Tokens per step.** Fixed-length packing is a recipe constant. Does the coordinator's data layout allow it?
+4. **Phase 1 lease.** Is "requester's devices are coordinator, standby and voters" enough for the first pools, and can
+   the round-start statement carry the certificate chain a worker verifies?
+5. **Signed `converted_from`.** Who signs it for whole-model milestones, the publisher or the coordinator?
+6. **GB10 torch build.** Which exact wheel set (index, hashes) did the reported 2.14.0+cu132 run use, so the lock
+   file can start from it?
 
 ## Order (confirmed 2026-11-22)
 
