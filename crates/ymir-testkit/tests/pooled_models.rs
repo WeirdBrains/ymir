@@ -387,9 +387,13 @@ async fn status_answers_while_a_pooled_model_starts_and_group_down_stops_the_sta
     assert!(st.contains("big  starting  vllm-ray"), "{st}");
     let hs = tokio::time::timeout(t, ctl(&p.lead_h.home, &["status"])).await.expect("the head's status answers")?;
     assert!(hs.contains("Group split-big here: head of big, starting"), "{hs}");
-    let ws = tokio::time::timeout(t, ctl(&p.work_h[0].home, &["status"])).await.expect("the member's status answers")?;
-    // (A member's part is up once its `ray start` runs; the head's start waits for it to join.)
-    assert!(ws.contains("Group split-big here: member of big"), "{ws}");
+    tokio::time::timeout(t, ctl(&p.work_h[0].home, &["status"])).await.expect("the member's status answers")?;
+    // A member's part is up once its `ray start` runs (the head's start waits for it to join),
+    // and its status names the group only from then: before, it reads "member of ?".
+    eventually(15, "the member's part is up", async || {
+        Ok(ctl(&p.work_h[0].home, &["status"]).await.is_ok_and(|s| s.contains("Group split-big here: member of big")))
+    })
+    .await?;
     tokio::time::timeout(t, ctl(&p.inf_h.home, &["nodes"])).await.expect("nodes answers")?;
     // `group down` stops the start: the head's Ray goes, the start fails, nothing is left.
     let child = head_child(&p.lead_h).expect("the head's child pid");
