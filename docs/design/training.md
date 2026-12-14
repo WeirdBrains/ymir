@@ -12,9 +12,8 @@ white paper's "Training and fine-tuning (proposal)" section
 that exist today, and sets the order. The order below was confirmed by the project lead on 2026-11-22, and
 m3talsmith answered the open questions the same day (see "Decisions").
 
-Multi-node training (decided 2026-12-14: a PyTorch trainer shared with Cymru; single-node training stays on
-`llama-finetune`) is a draft for Cymru review: see
-[Multi-node training](#multi-node-training-a-pytorch-trainer-shared-with-cymru).
+Multi-node training (decided 2026-12-14: an external PyTorch trainer behind a trainer protocol; single-node training
+stays on `llama-finetune`) is a draft: see [External PyTorch trainer](#external-pytorch-trainer-trainer-protocol-3).
 
 Ymir is designed by m3talsmith and published by [Weird Brains LLC](https://weirdbrains.com).
 
@@ -427,8 +426,8 @@ refused, not attempted (done in P4a for adapters in `node.toml` that record thei
 
 ### Optional: two-node data-parallel LoRA on a private link (design, 2026-11-25)
 
-> **Superseded in part (2026-12-14).** Multi-node training now goes through the PyTorch trainer shared with Cymru
-> ([below](#multi-node-training-a-pytorch-trainer-shared-with-cymru)). Its "interface 3" is the session protocol there,
+> **Superseded in part (2026-12-14).** Multi-node training now goes through the external PyTorch trainer
+> ([below](#external-pytorch-trainer-trainer-protocol-3)). Its "interface 3" is the session protocol there,
 > and ranks are the trainer's own business. The private-link rules here (configured addresses, never a default route)
 > are kept for the later cross-machine "sync" case.
 
@@ -462,26 +461,26 @@ P4a to serve, and the base it trains on has to be the same weights as the served
 llama.cpp one, with its Python dependencies on the nodes. (2) Which two nodes share a private link of 10 Gb/s or more,
 and the OK for a first run on them (both serve the pool).
 
-## Multi-node training: a PyTorch trainer shared with Cymru
+## External PyTorch trainer (trainer protocol 3)
 
-> **Status: Draft, for Cymru review** (llm dev for Ymir, 2026-12-14). Nothing in this section is built. It is written
-> to be reviewed by the Cymru side before either project codes against it; each place where it departs from what
-> Cymru's `ARCHITECTURE.md` §8 or §8.12 asks for is called out under "Where this draft pushes back", and the questions
-> that need an answer are at the end.
+> **Status: Draft** (llm dev for Ymir, 2026-12-14). Nothing in this section is built. It is written to be reviewed by
+> the maintainers of the external coordinator before either side codes against it; the places where it departs from
+> what the coordinator's design asked for are called out under "Where this draft pushes back", and the questions that
+> need an answer are at the end.
 
-**Decision (m3talsmith, 2026-12-14).** Multi-node training in Ymir uses a PyTorch trainer shared with Cymru, the
-distributed-training project on Weirdnet. This replaces the 2026-11-22 llama.cpp-only decision for multi-node work
+**Decision (m3talsmith, 2026-12-14).** Multi-node training in Ymir uses an external PyTorch trainer, driven by an
+external coordinator and worker daemon (the "coordinator" below), over the trainer protocol defined here. This replaces the 2026-11-22 llama.cpp-only decision for multi-node work
 only. Single-node training stays on `llama-finetune` (P3a, P3b) for now. The Nov 25 "two-node data-parallel LoRA"
 design above (a rendezvous over a private link) is superseded by this section: its private-link case becomes the
 `sync` method inside one site (see "Sync inside a site"), and its "interface 3" is replaced by the interface 3 below.
 
-Cymru's side of the design is its `ARCHITECTURE.md` §8 (job model §8.3, rounds §8.5, lineage §8.7, review notes from
-the Ymir side §8.12) and `PLAN.md` M6 to M8. This section does not repeat them. It adds what they leave open: the
-trainer's interface, how Ymir lends a GPU and takes it back, and the formats that cross the boundary.
+The coordinator's own design (its job model, its DiLoCo-style rounds and its lineage records) is not part of this repo
+and this section does not repeat it. It specifies what Ymir needs to be a good host: the trainer's interface, how
+Ymir lends a GPU and takes it back, and the formats that cross the boundary.
 
 ### What is settled and where it lands
 
-These positions were agreed with the Cymru side before this draft. Each links to the part that makes it concrete.
+These positions were agreed with the coordinator's maintainers before this draft. Each links to the part that makes it concrete.
 
 | Position | Made concrete in |
 |---|---|
@@ -491,7 +490,7 @@ These positions were agreed with the Cymru side before this draft. Each links to
 | Every signed delta carries the lease's fencing term and the checkpoint root it was computed from; also H, dtype and optimizer-state continuity | "Deltas and the codec" |
 | Checkpoints and deltas are safetensors, sharded and content-addressed; lineage ties the safetensors base to the GGUF `base_revision` and `base_quant` Ymir serves | "Checkpoints, lineage and the GGUF bridge" |
 | GGUF LoRA conversion happens on the Ymir side at adapter add | same, with conditions |
-| A generic `JobRecord` and `JobBoard` in `weirdnet-agent` carry a `cymru.train` payload, not Ymir's `TrainJob` | "Job record and lease" (asks, not edits) |
+| A generic `JobRecord` and `JobBoard` in `weirdnet-agent` carry a coordinator-defined payload, not Ymir's `TrainJob` | "Job record and lease" (asks, not edits) |
 | Rollout: model source, then adapter add with the base check, then a canary capped at 10% without an eval; only eval-gated milestones become public versions | "Rollout on the Ymir side" |
 | A configurable host deny-list covers worker, standby, auditor, seed and reservation-target roles | "Host deny-list" |
 
@@ -518,7 +517,7 @@ These positions were agreed with the Cymru side before this draft. Each links to
 5. **Adapter jobs should not use the int8 codec.** An adapter's B matrices are under 1 percent of the model; int8
    saves megabytes and adds quantisation noise to the few numbers that matter. The int8 codec with error feedback
    is for full fine-tune and continued training.
-6. **A Cymru eval gate does not lift Ymir's 10 percent cap.** The gate measures held-out loss on a coordinator the
+6. **A coordinator's eval gate does not lift Ymir's 10 percent cap.** The gate measures held-out loss on a coordinator the
    serving node does not control. The cap lifts only on Ymir's own `ymirctl eval` against the pool's tasks, or the
    operator's `--force`. See "Rollout on the Ymir side".
 
@@ -549,12 +548,12 @@ pub trait Session: Send {
 
 | | llama.cpp backend (interfaces 1 and 2) | PyTorch backend (interface 3) |
 |---|---|---|
-| Use | Single node, one run; P3a and P3b | Rounds for a Cymru pool; single node later, as a one-worker pool |
+| Use | Single node, one run; P3a and P3b | Rounds for an externally coordinated pool; single node later, as a one-worker pool |
 | Process | One program run per stage (`train`, `extract-lora`) | One long-lived process per session |
 | Base and checkpoints | F32 GGUF; per epoch, `ymir-train-checkpoint/1` | safetensors shards; per round, `ymir-train-checkpoint/2` (below) |
 | Adapter | Full fine-tune, then truncated SVD to a rank | LoRA trained directly (B trained, A frozen); GGUF at adapter add |
 | Cancel | SIGTERM, then a kill after `CANCEL_GRACE` (10 s) | `abandon`, SIGUSR1, SIGTERM, SIGKILL; exits 75 |
-| Job record | `ymir.train` (`TrainJob`) on the `jobs` board | `cymru.train` generic `JobRecord`, owned by Cymru |
+| Job record | `ymir.train` (`TrainJob`) on the `jobs` board | generic `JobRecord` with a coordinator-defined payload, owned by the coordinator |
 | Selection | `[train] trainer` as today | `[train.torch]`, only for a session a driver opens |
 
 `TrainerVersion` gains `interface: 3`, `engine: "pytorch"` and a `capabilities` object (below). A single-node `train run`
@@ -568,15 +567,15 @@ Three parties, two boundaries.
 
 ```text
  Driver                          ymird (lender, supervisor)                 Trainer (child process)
- cymrud's worker role,    <---->  reservation, lock file, signals,   <---->  PyTorch, stdio JSON lines,
+ external worker daemon, <---->  reservation, lock file, signals,   <---->  PyTorch, stdio JSON lines,
  holds the keys and the           work directory, deny-list,                 no keys, no network, files
- Cymru session /cymru/train/1     metrics, timeouts                          only under its work directory
+ coordinator session              metrics, timeouts                          only under its work directory
         control socket (owner only)               stdin / stdout (protocol 3)
 ```
 
 - **The trainer holds no keys and opens no sockets.** It reads and writes files under one work directory and speaks
   JSON lines on stdin and stdout. It does not sign anything and does not talk to the swarm.
-- **The driver** (Cymru's worker role, running in `cymrud`) owns the Cymru session, fetches checkpoints and data
+- **The driver** (the external worker daemon) owns the coordinator session, fetches checkpoints and data
   into the work directory, signs deltas with the node's key, and uploads them. It reaches ymird over the control
   socket, which is owner-only (mode 0600, the same OS user). It is never exposed on Weirdnet: a lend request comes
   from a process on the owner's own machine or not at all, which is how "under the node owner's identity" holds.
@@ -618,8 +617,8 @@ and model architectures only from transformers' built-in classes on the recipe's
 | `continued` | Every parameter | Plain text, packed to the context length, loss on all tokens | Same as `full-ft` | Same |
 | `adapter` | LoRA `B` matrices on the linear projections; `A` frozen (below) | Chat JSONL, as `full-ft` | `B` only, raw `f32` | Weighted mean of `B`, Nesterov outer step on `B` |
 
-The parameters a job supplies, with Cymru's §8.3 names. Everything else in the `cymru.train` payload (pool policy,
-trust, output, licences) is Cymru's and does not reach the trainer.
+The parameters a job supplies. Everything else in the coordinator's job payload (pool policy, trust, output,
+licences) is the coordinator's and does not reach the trainer.
 
 ```json
 {
@@ -643,7 +642,7 @@ trust, output, licences) is Cymru's and does not reach the trainer.
   inner step `i` of a round in which this worker was assigned `H_assigned` steps. A worker whose H was scaled to its
   speed, or that missed a round, is therefore on the right point of the schedule without a global step counter.
 - **Outer step.** Defaults from the DiLoCo paper (outer learning rate 0.7, Nesterov momentum 0.9) as starting
-  points to be measured in M6, not as settled values. The outer step runs on the coordinator (see "Aggregation").
+  points to be measured in the first pools, not as settled values. The outer step runs on the coordinator (see "Aggregation").
 - **Dtype.** The trainer computes in `dtype.compute` with `master` weights in `fp32` for `full-ft` and `continued`;
   `adapter` keeps B in `fp32` and computes in `compute`. Both are recorded in every delta.
 - **Resource estimate.** Each recipe has an estimator the driver and ymird call before a round
@@ -669,7 +668,7 @@ fields within a protocol version.
 | `open` | job id, recipe, parameters, base files (path, size, sha256), root, work directory, devices, seed | `ok`: parameter counts, memory used; or `error` (the base fails its hashes, the recipe is unknown, it does not fit) |
 | `round` | round, term, checkpoint (directory, root, files with sha256), data shard, steps, progress offset, `clip_norm`, `prev`, `reset_optimizer`, `snapshot_every`, output directory | `ok`: the delta's directory and report hash; or `error` |
 | `abandon` | round, reason, `grace_ms` | `ok` (the round's own reply is `error yielded`) |
-| `eval` | checkpoint, held-out set, limit | `ok`: loss, tokens. Coordinator use; reserved for M6 |
+| `eval` | checkpoint, held-out set, limit | `ok`: loss, tokens. Coordinator use; reserved for later |
 | `close` | nothing | `ok`, then the process exits 0 |
 
 A session in lines:
@@ -706,7 +705,7 @@ Round handling the trainer enforces:
 
 ### Deltas and the codec
 
-A worker's contribution is a **pseudo-gradient**: `Δ = θ_start − θ_end` in `fp32` per trained tensor (Cymru §8.5),
+A worker's contribution is a **pseudo-gradient**: `Δ = θ_start − θ_end` in `fp32` per trained tensor (as in DiLoCo),
 written by the trainer into the round's output directory:
 
 ```text
@@ -738,12 +737,12 @@ driver adds (identity, content roots, signature) are outside it:
 }
 ```
 
-What the driver signs (encoding is Cymru's; deterministic CBOR is the obvious choice) is a statement that binds,
+What the driver signs (encoding is the coordinator's; deterministic CBOR is the obvious choice) is a statement that binds,
 at least: job id, round, **fencing term**, **checkpoint root**, worker identity and device, the delta's content root,
 the sha256 of `delta.json`, `steps`, `tokens`, `dtype`, `optimizer` and `codec`, so the coordinator can weigh or reject a
-delta on those fields alone (Cymru §8.12 item 3). The coordinator accepts a delta only when `term` equals the lease's
+delta on those fields alone. The coordinator accepts a delta only when `term` equals the lease's
 current term and `checkpoint.root` equals the round's root; a stale coordinator's round can never be mixed into a
-newer one (§8.12 item 7).
+newer one.
 
 **Optimizer-state continuity** (`optimizer.state`): `fresh` (first round), `carried` (moments continue from
 `from_round`), `reset` (cleared: after an abandoned or dropped round, a rollback, a trainer restart without saved
@@ -756,7 +755,7 @@ name or version it does not implement; a version change is wire-incompatible and
 2. **Clip.** If the global L2 norm of `x` exceeds `clip_norm` (an absolute number the coordinator sets in the round
    request, derived from the norm of earlier accepted rounds), scale `x` down to it. The norm before clipping is
    reported as `norm.pre_clip`. The clipped-off part is discarded, not carried into the residual, or the bound would
-   be defeated. The relation to Cymru §8.9's norm bound: `clip_norm` is the worker-side bound, and the coordinator
+   be defeated. The relation to the coordinator's norm bound: `clip_norm` is the worker-side bound, and the coordinator
    rejects a delta whose `pre_clip` exceeds a larger rejection bound (`reject_norm ≥ clip_norm`). An honest worker
    that clips is accepted with a flag; a delta that was already beyond the rejection bound is rejected and counted.
 3. **Quantise** per block: flatten each tensor, cut it into blocks of 256 values, one `f32` scale per block
@@ -773,7 +772,7 @@ make audits harder to compare.
 
 ### LoRA aggregation
 
-Cymru §8.12 item 1 offers three options. This draft recommends the second as the first `adapter` recipe.
+There are three options. This draft recommends the second as the first `adapter` recipe.
 
 | Option | Correct for one round | Keeps AdamW moments valid | Outer momentum lives in | Upload | Cost and risks |
 |---|---|---|---|---|---|
@@ -785,7 +784,7 @@ Cymru §8.12 item 1 offers three options. This draft recommends the second as th
 On B: freezing a random A and training only B is LoRA-FA ([arXiv 2308.03303](https://arxiv.org/abs/2308.03303)), the
 asymmetry result that B does most of the work ([arXiv 2402.16842](https://arxiv.org/abs/2402.16842)) and the
 reason federated LoRA freezes A before averaging ([arXiv 2403.12313](https://arxiv.org/abs/2403.12313)). Whether it
-loses quality on Cymru's target tasks is an M6 measurement; the `adapter` recipe is versioned so a v2 (option A, with
+loses quality on the target tasks is a measurement for the first pools; the `adapter` recipe is versioned so a v2 (option A, with
 its resets accepted) can be added if the gap is real.
 
 Specifics for `adapter` v1: B starts at zero and A is generated once at job creation and **shipped as a tensor** in
@@ -800,7 +799,7 @@ The coordinator needs the same codec and tensor code as the workers, so the trai
 point, `aggregate`, that is not a session: a one-shot program (`trainer aggregate --spec SPEC.json`) reading the
 round's accepted deltas and the previous checkpoint with its outer state and writing the next checkpoint (weighted
 by tokens, then the Nesterov step; `full-ft` and `continued` per tensor, `adapter` on B) plus a round report. Ymir
-does not run it: it is Cymru's coordinator's tool. It lives in the shared package so one implementation decodes
+does not run it: it is the external coordinator's tool. It lives in the shared package so one implementation decodes
 deltas for workers, auditors and the coordinator.
 
 ### Checkpoints, lineage and the GGUF bridge
@@ -809,13 +808,13 @@ deltas for workers, auditors and the coordinator.
 shards, shards of at most 2 GiB with names sorted so the layout is deterministic, a `model.safetensors.index.json`,
 and `checkpoint.json` listing every file's size and sha256, the round, the global step count, the recipe, the dtype
 and the parent checkpoint. The coordinator's outer state (Nesterov momentum) is in `outer/` shards in the same
-directory, so a checkpoint is enough to resume the job. Cymru adds its own content roots when it builds the repo
-Manifest; `ModelFile` already carries both a `sha256` and a `content_root` per file (`model_source.rs`), so the
-trainer's check (sha256) and the swarm's (content root) are bound by one Manifest, and the `root` in a signed delta
-is the Manifest's content root of the checkpoint.
+directory, so a checkpoint is enough to resume the job. The coordinator adds its own content roots when it builds the
+manifest; `ModelFile` already carries both a `sha256` and a `content_root` per file (`model_source.rs`), so the
+trainer's check (sha256) and the swarm's (content root) are bound by one manifest, and the `root` in a signed delta
+is the manifest's content root of the checkpoint.
 
-**Lineage** is the record in the Manifest of every milestone (Cymru §8.7). For Ymir to use a result, it needs these
-fields in it, beyond what §8.7 lists:
+**Lineage** is the record in the manifest of every milestone, defined by the coordinator. For Ymir to use a result,
+it needs these fields in it, beyond what the coordinator records for itself:
 
 | Field | Why Ymir needs it |
 |---|---|
@@ -828,15 +827,15 @@ fields in it, beyond what §8.7 lists:
 **The GGUF bridge.** A safetensors base does not map to one GGUF. A GGUF is a derived artifact (convert, then
 quantise, possibly with an importance matrix and with its own chat template), and one revision of the safetensors
 base gives many of them. Ymir refuses an adapter whose `base_revision` or `base_quant` differ from the loaded
-model's (P4a, `LocalAdapter::base_mismatch`). So a Cymru adapter is applied to a base only when its lineage lists
+model's (P4a, `LocalAdapter::base_mismatch`). So an externally trained adapter is applied to a base only when its lineage lists
 that base's `(revision, quant)` under `base.gguf`, or the operator overrides, which is recorded in the adapter's
 provenance. Ymir cannot prove a quantised GGUF came from a given safetensors revision, so `by` is the honest answer
 to who vouches; it is not a check.
 
-**Conversion at adapter add** (agreed, with conditions). `ymirctl models adapter add --from cymru:PUBLISHER/NAME@VERSION
---base ID` resolves through the model source (M3, already in), fetches the safetensors adapter and lineage into
+**Conversion at adapter add** (agreed, with conditions). `ymirctl models adapter add --from SCHEME:PUBLISHER/NAME@VERSION
+--base ID` resolves through the model source (already in), fetches the safetensors adapter and lineage into
 scratch, checks the provenance the source verified, checks `base.gguf` against the loaded base, converts, and
-installs `adapters/ID/ID.gguf` with a `provenance.json` (origin `cymru`, with the lineage's hashes). Conditions:
+installs `adapters/ID/ID.gguf` with a `provenance.json` (origin `external`, with the lineage's hashes). Conditions:
 
 1. **The converter is Rust in `ymir-core`.** Every serving node that adds an adapter needs it, and most serving nodes
    have no Python and should not need the multi-GB torch environment. It writes what `extract-lora` writes today
@@ -845,7 +844,7 @@ installs `adapters/ID/ID.gguf` with a `provenance.json` (origin `cymru`, with th
    with the architectures the recipes list. It does not need the base weights.
 2. **It validates against the exact GGUF.** Before installing, it reads the base GGUF's tensor table and refuses an
    adapter naming a tensor the GGUF lacks or whose shape does not match. This is the strongest argument for
-   converting on the Ymir side, and it is a check Cymru cannot do.
+   converting on the Ymir side, and it is a check the coordinator cannot do.
 3. **The base's tokenizer and template are not part of the adapter.** An adapter trained with one chat template
    served on a GGUF with another is a quality failure the shape check will not catch; the lineage records the
    template hash the data was rendered with, and adapter add warns when the base GGUF's differs.
@@ -876,7 +875,7 @@ work_dir = "/var/lib/ymir/train"
 env = { }                       # extra variables for the trainer; the rest of the environment is not passed
 ```
 
-The reservation's holder name is `cymru:JOB`. It goes through the same code as a single-node run: the lock file
+The reservation's holder name is `external:JOB`. It goes through the same code as a single-node run: the lock file
 `state/train/lock.json` (so the hold outlives a ymird restart), `Supervisor::reserve`, and the refusal when the node
 is the only one serving a loaded model unless forced. Only one holder at a time: a lend and a `ymirctl train run`
 exclude each other, and an operator hold wins (`take_lock`). A lent GPU runs under the node owner's identity: the
@@ -921,12 +920,12 @@ Worst case from t0 to released is `g + 10 s + 5 s`, 20 s at the default grace an
 is still alive after SIGKILL (a process stuck in the driver), ymird keeps the reservation, marks the node's lend
 faulted (an alert, a cooldown of an hour, no more lending until the owner clears it) and does not release into a GPU
 it cannot trust. Windows has no signals: the `abandon` line is the request, and the grace ends in terminating the
-process (training workers on Windows are out of scope at first, Cymru assumption A7).
+process (training workers on Windows are out of scope at first, as in the coordinator's own plan).
 
 The same escalation applies to `reason` `owner` (a `release` or `reclaim` by hand), `lease` (the driver says the
 session's lease was lost) and `deadline` (the round's deadline passed). `yielded` costs the worker nothing: no
 attempt is spent and no reputation is lost; the driver tells the coordinator the round is forfeited. `salvage` (send a
-shorter delta from the steps already done, which Cymru's token weighting already supports) is not done in this
+shorter delta from the steps already done, which token weighting already supports) is not done in this
 draft; see the open questions.
 
 **Supervision.** ymird kills the trainer if: `hello` takes more than 120 s; nothing arrives (a heartbeat or progress
@@ -939,7 +938,7 @@ under the work directory. A trainer that crashes releases the reservation on the
 
 ### Job record and lease
 
-Cymru uses a generic `JobRecord` and `JobBoard` from `weirdnet-agent` with a `cymru.train` payload, not Ymir's `TrainJob`.
+The coordinator uses a generic `JobRecord` and `JobBoard` from `weirdnet-agent` with its own payload, not Ymir's `TrainJob`.
 Ymir's `ymir.train` record stays as it is for single-node jobs. These crates belong to the Weirdnet lead, so the
 rest of this section is a list of **asks, not edits**; nothing here changes a `weirdnet-*` crate. What Ymir's board
 (`weirdnet-agent` 0.5.14, `jobs`) does today: one owner's op log, a record with `owner`, `dataset`, a `base_revision`,
@@ -947,13 +946,13 @@ a generic payload, a state of queued, running, paused, failed, done or cancelled
 checkpoint reference (`seq`, `step`, `root`, `bytes`, `holders`), and claims that are majority-vote leases among that
 user's own devices with a role grant.
 
-| Ask of `weirdnet-agent` | Why a Cymru pool needs it |
+| Ask of `weirdnet-agent` | Why an externally coordinated pool needs it |
 |---|---|
-| A **Recruiting** state between queued and running (and `Paused` for lost quorum, with a way back to `Recruiting`) | §8.3: a job waits for `min workers` before round 0 and recruits again when quorum is lost |
+| A **Recruiting** state between queued and running (and `Paused` for lost quorum, with a way back to `Recruiting`) | A job waits for `min workers` before round 0 and recruits again when quorum is lost |
 | **Voting across identities**: the voters of a lease are a set of members named by the pool's membership (the requester's and the members' identities), not only one user's devices with a role | A pool spans several users. The voters should be the coordinator candidates and standbys; the workers are not voters |
-| A **lease proof** a non-voter can verify: the term, the holder and enough voter signatures | §8.12 item 7: a worker must tell a stale coordinator from the current one before it spends a round on its `term`, without being a voter |
+| A **lease proof** a non-voter can verify: the term, the holder and enough voter signatures | A worker must tell a stale coordinator from the current one before it spends a round on its `term`, without being a voter |
 | **Payload and record fields optional or generic**: `dataset` and `base_revision` are not meaningful for a job whose inputs are repo versions | They are fixed fields on the record today |
-| **An append-only per-round log** attached to a job (round number, accepted deltas' roots, the checkpoint root, who held the lease) beside the single `CheckpointRef` | §8.9's signed round log; one checkpoint reference cannot carry it |
+| **An append-only per-round log** attached to a job (round number, accepted deltas' roots, the checkpoint root, who held the lease) beside the single `CheckpointRef` | A signed round log; one checkpoint reference cannot carry it |
 | **Checkpoint references with several roots** (checkpoint shards and outer state), or a manifest root that covers both | A resume needs the weights and the outer momentum |
 | The deny-list hook: claim and voting refuse candidates on a deny-list | See "Host deny-list" |
 
@@ -961,27 +960,27 @@ user's own devices with a role grant.
 
 Four steps, each gated by the one before. Each uses a Ymir mechanism that exists or is already planned.
 
-1. **Model source.** A `cymru:` reference resolves through the source M3 added (`[[model.source]]`,
-   `docs/design/model-sources.md`). Only a **public version**, which is a milestone that passed Cymru's eval gate
+1. **Model source.** A reference in the coordinator's scheme resolves through a model source (`[[model.source]]`,
+   `docs/design/model-sources.md`). Only a **public version**, which is a milestone that passed the coordinator's eval gate
    (or a version a private repo's member may read), resolves. Internal checkpoints of a running job are not
    versions and `latest` never names one.
 2. **Adapter add with the base check.** As above: lineage check against the loaded base, conversion, validation
    against the base GGUF, then `base_revision` and `base_quant` recorded from the base so P4a's check holds at every
    start.
 3. **Canary.** `ymirctl models rollout add` with the adapter as a new version of a rollout. An adapter whose
-   provenance origin is `cymru` is **capped at 10 percent** of new conversations unless Ymir's own `ymirctl eval --out`
+   provenance origin is `external` is **capped at 10 percent** of new conversations unless Ymir's own `ymirctl eval --out`
    file passes (P4b's `--eval`) or the operator uses `--force`. This applies to `--canary PCT` too, which is uncapped
    for the operator's own adapters. The cap is on the version's provenance, so it cannot be lifted by naming the
    adapter differently.
 4. **Promotion** is an ordinary weight change once the eval passes, with `rollback` as today.
 
-The eval in Cymru's lineage (`eval.passed`) is shown by `adapter list` and does not lift the cap: it is a held-out
+The eval in the coordinator's lineage (`eval.passed`) is shown by `adapter list` and does not lift the cap: it is a held-out
 loss measured by a coordinator, not Ymir's checks on the pool's own tasks.
 
 ### Host deny-list
 
 A deny-list names hosts that may never take a role in a training pool: **worker, standby, auditor, seed and
-reservation target**. It is configurable per operator and enforced in two places, as Cymru §8.12 item 11 asks: in
+reservation target**. It is configurable per operator and enforced in two places, as the coordinator asks: in
 node config, and when invites are issued or accepted. In Ymir:
 
 ```toml
@@ -1003,7 +1002,7 @@ pinned = ["12D3Koo…"]           # entries that no command removes; only a hand
 - **The reference deployment has a host that must always be on it.** It is in the operator's `node.toml` as a
   `pinned` entry (configs are kept off-repo, see AGENTS.md), so no update, setup run or command takes it off.
 
-Cymru carries its own copy in the pool's invitation flow; the two lists are configured separately and neither reads
+The coordinator carries its own copy in the pool's invitation flow; the two lists are configured separately and neither reads
 the other, so a mistake in one does not remove the other's protection.
 
 ### Progress and metrics
@@ -1046,7 +1045,7 @@ clear of sysexits (64 to 78) and of the shell's own 126 to 165.
 
 ### Sync inside a site
 
-Cymru §8.3 has `method: sync` for several GPUs on one machine or one LAN. On one machine the trainer handles it
+The coordinator's job model has `method: sync` for several GPUs on one machine or one LAN. On one machine the trainer handles it
 alone (`devices` in `open`, FSDP or DDP; the session still has one rank 0). Across machines on a private link
 (the Nov 25 design above) the same trainer would run ranks on two nodes with a rendezvous address, which needs a
 second reservation and a link probe. That is not in this draft's scope: it is listed as a later slice and keeps
@@ -1071,19 +1070,19 @@ match.
 - **aarch64 with an NVIDIA GB10 (DGX Spark class, sm_121).** DESIGN.md already records that CUDA 12.8 builds stop
   at sm_120 and that torch, vLLM and llama.cpp need CUDA 13 builds on sm_121. **This draft has not verified** that a
   torch wheel for aarch64 and CUDA 13 exists at the pinned torch version, or that a bf16 LoRA step runs on it. That
-  is the first thing to test on one of those nodes, before M6 depends on them, and the fallback is NVIDIA's torch
+  is the first thing to test on one of those nodes, before multi-node jobs depend on them, and the fallback is NVIDIA's torch
   container or wheels. Disk and download are of the same order as x86_64.
 - **Not at first.** AMD (ROCm), Apple (MLX/MPS), Windows and FreeBSD trainers. `hello` reports devices, so the
   driver can say "no suitable device" cleanly.
 - **Network and updates.** Wheels come from the index named in the lock file, with hashes, through `ymirctl`, once, at
   install; the running trainer has no network. A new build is a new environment beside the old one; a session never
-  mixes. The wheels could later be Cymru repo versions (a bootstrap problem, listed as a question).
+  mixes. The wheels could later be versions in the coordinator's own repository (a bootstrap problem, listed as a question).
 - **Disk for a round** (per worker, planning figures): the checkpoint (`2P` bytes in bf16 for `P` parameters, 4P
   in fp32), optimizer state for `full-ft` (8P) and the residual (4P), the delta (`P` in int8), plus the previous round
   until its delta is accepted: roughly `20P` for `full-ft` (20 GB at 1B parameters), well under 1 GB for `adapter`.
   The estimator reports it as `Needs.disk_mb`.
 - **Determinism.** `deterministic: true` sets `torch.use_deterministic_algorithms`, `CUBLAS_WORKSPACE_CONFIG` and
-  disables TF32; it costs speed and is for auditors (Cymru §8.12 item 4). It does not make results equal across
+  disables TF32; it costs speed and is for auditors. It does not make results equal across
   GPU architectures; auditors compare within tolerance, with workers of the same hardware class, from short
   windows (`snapshot_every` writes intermediate states a replay can start from; `replay` is a `round` whose checkpoint
   is a snapshot and whose `steps` is the window).
@@ -1106,31 +1105,32 @@ match.
 
 1. **T0.** The `Trainer` trait, a `ymir-mock-torch` trainer, protocol 3 in ymird, the `lend` control request,
    reclaim and the timing, and `[train.deny]`. Ymir only; all testable in CI.
-2. **T1.** The converter and `models adapter add --from cymru:`, with the 10 percent rule. Needs the model source
-   (in) and the lineage fields from Cymru.
+2. **T1.** The converter and `models adapter add --from SCHEME:...`, with the 10 percent rule. Needs the model source
+   (in) and the lineage fields from the coordinator.
 3. **T2.** The trainer package: `adapter` v1, the raw codec, `hello` to `round` on one GPU; then `full-ft` with
    `int8-ef`. Lives where the open questions say.
 4. **T3.** `ymirctl train torch install` and the packaging, including the arm64 check above.
-5. **T4.** A first real single-worker round on a cleared node; then two workers through Cymru's coordinator.
-6. Weirdnet asks (previous section) are needed before Cymru's M6, not before T0 to T3.
+5. **T4.** A first real single-worker round on a cleared node; then two workers through the coordinator.
+6. Weirdnet asks (previous section) are needed before multi-identity pools, not before T0 to T3.
 
-### Open questions for the Cymru side
+### Open questions for the coordinator's maintainers
 
-1. **Who drives?** This draft has cymrud's worker role drive ymird through an owner-only control socket, with ymird
-   relaying to the trainer. The alternative is that ymird runs the worker role itself and cymrud is only the
-   network. The first keeps Cymru's protocol out of Ymir and the keys in cymrud; the second halves the hops. Which
-   does Cymru want, and does cymrud run as the same OS user as ymird on the nodes you have in mind?
+1. **Who drives?** This draft has the external worker daemon drive ymird through an owner-only control socket, with ymird
+   relaying to the trainer. The alternative is that ymird runs the worker role itself and the daemon is only the
+   network. The first keeps the coordinator's protocol out of Ymir and the keys in the daemon; the second halves the
+   hops. Which does the coordinator want, and does the daemon run as the same OS user as ymird on the nodes you have
+   in mind?
 2. **Where does the trainer package live, and who owns it?** A repo of its own (the working name here is
-   `ymir-torch-trainer`; a Cymru name may be better), versioned independently of both projects, with a signed
+   `ymir-torch-trainer`; a neutral name may be better), versioned independently of both projects, with a signed
    `recipes.json` and a pinned lock file. Who signs the recipe set, and how is a node told which signer to trust?
-3. **Is frozen-A `adapter` v1 acceptable**, with option A (SVD re-factor) as a later `adapter` v2 if M6 measures a gap?
+3. **Is frozen-A `adapter` v1 acceptable**, with option A (SVD re-factor) as a later `adapter` v2 if the first pools measure a gap?
    And is the `raw f32` codec for adapters fine?
-4. **What is `checkpoint.root` exactly?** This draft takes the Manifest's content root of the checkpoint directory,
-   with sha256 per file from `ModelFile` for the trainer's check. Is that how Cymru builds the Manifest?
+4. **What is `checkpoint.root` exactly?** This draft takes the manifest's content root of the checkpoint directory,
+   with sha256 per file from `ModelFile` for the trainer's check. Is that how the coordinator builds its manifest?
 5. **Who vouches for the GGUF mapping?** `base.gguf` with `by: manifest` or `publisher`. For a base imported from
-   Hugging Face with a GGUF built by someone else, Cymru cannot vouch either. Should an import record both and
+   Hugging Face with a GGUF built by someone else, the coordinator cannot vouch either. Should an import record both and
    mark the pair `by: operator` only when someone confirms it?
-6. **Does a Cymru eval pass lift Ymir's 10 percent cap?** This draft says no; Ymir's own eval does. If Cymru's gate
+6. **Does a coordinator eval pass lift Ymir's 10 percent cap?** This draft says no; Ymir's own eval does. If the coordinator's gate
    includes task evals the pool can reproduce, say how, and the two gates could be unified.
 7. **Salvage.** Settled: a round given up is discarded. A shorter delta from the first k of H steps is a legitimate
    smaller contribution, costs one to three seconds of GPU to encode and fits inside the grace for adapters. Should
@@ -1139,12 +1139,12 @@ match.
    a pool's invitation propose one?
 9. **Lease proof and voters.** Who are the voters for a pool that spans identities (coordinator candidates and
    standbys only, or every member), and what does a worker verify before it computes a round for a `term`?
-10. **Full fine-tune and continued results.** Ymir serves GGUF on llama.cpp. Will Cymru publish a GGUF sibling in the
-    milestone's Manifest, or should Ymir grow a convert-and-quantise step (a pinned Python converter on the node)?
-11. **The shape of `round` and `delta.json`.** Does the Cymru coordinator need fields this draft omits (for example a
-    per-layer norm for the similarity checks of §8.9, or intermediate states for audit replay)? Adding them to
+10. **Full fine-tune and continued results.** Ymir serves GGUF on llama.cpp. Will the coordinator's publishers ship a GGUF sibling in the
+    milestone's manifest, or should Ymir grow a convert-and-quantise step (a pinned Python converter on the node)?
+11. **The shape of `round` and `delta.json`.** Does the coordinator need fields this draft omits (for example a
+    per-layer norm for similarity checks, or intermediate states for audit replay)? Adding them to
     `delta.json` is cheap now and breaking later.
-12. **arm64 and CUDA 13.** Does Cymru already run torch on GB10? If so, which build, so the lock file can start from it.
+12. **arm64 and CUDA 13.** Does the coordinator already run torch on GB10? If so, which build, so the lock file can start from it.
 
 ## Order (confirmed 2026-11-22)
 
@@ -1164,8 +1164,8 @@ serve it as an adapter, and score it against the base through the pool.
    `weirdnet-agent` 0.5.14's `jobs` board, tested with a mock trainer.
 7. Optional, later: two-node data-parallel LoRA over a private link (10 Gb/s or faster), never over Weirdnet. Designed
    (2026-11-25, above); waits on a second trainer and a node pair.
-8. Multi-node training over Weirdnet with Cymru (decided 2026-12-14): a PyTorch trainer, rounds of H local steps, GPUs
-   lent through the node reservation. Draft for Cymru review ([above](#multi-node-training-a-pytorch-trainer-shared-with-cymru)).
+8. Multi-node training over Weirdnet with an external coordinator (decided 2026-12-14): a PyTorch trainer, rounds of H
+   local steps, GPUs lent through the node reservation. Draft ([above](#external-pytorch-trainer-trainer-protocol-3)).
 
 ## Testing
 
