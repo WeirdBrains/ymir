@@ -285,6 +285,14 @@ pub struct Planner {
 }
 
 impl Planner {
+    /// GPU memory (bytes) a training run would have once a reservation unloads this node's
+    /// models: what the probe finds free now, or, while any model is loaded, at least the budget
+    /// the models share ([`crate::train_needs::gpu_after_unload`]). `None`: no probe here.
+    pub fn free_after_unload(&self) -> Option<u64> {
+        let loaded = self.sup.status().iter().any(|s| matches!(s.state, ModelState::Ready | ModelState::Loading | ModelState::Draining));
+        crate::train_needs::gpu_after_unload(self.probe.free_bytes(), self.budget.pool_bytes, loaded)
+    }
+
     /// Sizes vLLM reservations again (through `sizing`) whenever a vLLM model's context changes.
     pub fn with_sizing(mut self, sizing: Arc<crate::vllm_reserve::VllmSizing>) -> Self {
         self.sizing = Some(sizing);

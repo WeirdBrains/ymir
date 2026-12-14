@@ -273,6 +273,13 @@ impl LocalModelNode {
         self.planner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// GPU memory (bytes) a training run would have here once a reservation unloads this node's
+    /// models ([`crate::ctxplan::Planner::free_after_unload`]); `None` when it can't be measured.
+    /// Blocking (it may run `nvidia-smi`).
+    pub fn gpu_free_after_unload(&self) -> Option<u64> {
+        self.planner()?.free_after_unload()
+    }
+
     /// Sets the weights revision of each model that has one (see [`ModelNode::revision`]).
     pub fn set_revisions(&self, revisions: impl IntoIterator<Item = (String, String)>) {
         *self.revisions.lock().unwrap_or_else(|e| e.into_inner()) = revisions.into_iter().collect();

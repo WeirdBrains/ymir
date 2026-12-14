@@ -69,7 +69,7 @@ pub struct TrainJob {
     pub needs: Needs,
 }
 
-/// What a node needs free to take a job (advisory until the pool reports it).
+/// What a node needs free to take a job: checked before a claim (see [`crate::train_needs`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Needs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +218,8 @@ pub enum ClaimError {
         reached: usize,
         needed: usize,
     },
+    /// This node doesn't have what the job needs free (its [`Needs`]); says what it lacks.
+    Unfit(String),
     Store(anyhow::Error),
 }
 
@@ -231,6 +233,7 @@ impl std::fmt::Display for ClaimError {
             ClaimError::NotCandidate => write!(f, "this device is not one of the job's candidates"),
             ClaimError::OutOfAttempts { attempts } => write!(f, "the job has used its {attempts} attempts"),
             ClaimError::NoQuorum { reached, needed } => write!(f, "no quorum among the voters ({reached} of {needed} grants)"),
+            ClaimError::Unfit(why) => write!(f, "{why}"),
             ClaimError::Store(e) => write!(f, "{e:#}"),
         }
     }
@@ -733,7 +736,15 @@ pub fn put_dataset(blobs: &dyn BlobStore, dataset: &Path, scratch: &Path) -> Res
 
 /// Why this node may not carry `job` on, or `Ok` with the trainer it would use. `me` is this
 /// device; a node carries its own jobs on without `[train] resume`.
-pub fn check_resumable(job: &JobRecord<TrainJob>, cfg: &NodeConfig, me: &str, trainer: &TrainerVersion) -> Result<()> {
+/// `have` is what this node has free for the run (see [`crate::train_needs`]); a job whose
+/// [`Needs`] it doesn't cover is refused here, before any claim.
+pub fn check_resumable(
+    job: &JobRecord<TrainJob>,
+    cfg: &NodeConfig,
+    me: &str,
+    trainer: &TrainerVersion,
+    have: Option<&crate::train_needs::Capacity>,
+) -> Result<()> {
     let p = &job.payload;
     if job.kind != JOB_KIND {
         bail!("job {} is a `{}` job, not training", job.id, job.kind);
@@ -769,7 +780,37 @@ pub fn check_resumable(job: &JobRecord<TrainJob>, cfg: &NodeConfig, me: &str, tr
     if taken {
         bail!("`{}` is already a model or adapter on this node", p.adapter_id);
     }
+    if let Some(have) = have
+        && let Err(short) = crate::train_needs::check(&p.needs, have)
+    {
+        bail!("job {}: {short}, so this node can't carry it on", job.id);
+    }
     Ok(())
+}
+
+/// What this node has free for a job's run: the running `ymird`'s measure when there is one
+/// (it counts GPU memory its models hold, which the reservation frees), else the CLI's own.
+/// Fails when the node can't be reserved now ([`train::NodeBusy`]): its GPU is held, or its
+/// `ymird` refuses (reserved already, or the only node serving a model unless `force`).
+pub async fn preflight(paths: &Paths, cfg: &NodeConfig, force: bool) -> Result<crate::train_needs::Capacity> {
+    if let Some(l) = train::held(paths) {
+        return Err(anyhow::Error::new(train::NodeBusy(format!(
+            "this node's GPU is held by {}{}",
+            l.holder,
+            l.run.map(|r| format!(", run {r}")).unwrap_or_default()
+        ))));
+    }
+    let disk = crate::train_needs::disk_free_mb(&cfg.train.work_dir(paths));
+    match train::preflight_running(paths, force).await? {
+        Some(p) => match p.refusal {
+            Some(why) => Err(anyhow::Error::new(train::NodeBusy(why))),
+            None => Ok(crate::train_needs::Capacity { gpu_mem_mb: p.gpu_mem_mb, disk_mb: disk }),
+        },
+        None => {
+            let (paths, cfg) = (paths.clone(), cfg.clone());
+            Ok(tokio::task::spawn_blocking(move || crate::train_needs::measure_local(&paths, &cfg)).await?)
+        }
+    }
 }
 
 /// Where a job's run fetches its dataset and checkpoint.
@@ -862,6 +903,13 @@ pub async fn start(
         }
         None => None,
     };
+    let trained = from
+        .as_ref()
+        .map(|f| cfg.models_dir().join(f))
+        .or_else(|| cfg.launches().into_iter().find(|l| l.id == base.id).map(|l| PathBuf::from(l.source)));
+    let model_bytes = trained.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+    let dataset_bytes = std::fs::metadata(&spec.dataset).map_or(0, |m| m.len());
+    let needs = crate::train_needs::estimate(model_bytes, dataset_bytes, &spec.hyper, &spec.needs);
     let (dataset_root, dataset_sha256, manifest_sha256) = put_dataset(ctx.blobs.as_ref(), &spec.dataset, &job_dir(paths, cfg, &id).join("put"))?;
     let now = train::now_ms() as u64;
     let job = JobRecord {
@@ -883,7 +931,7 @@ pub async fn start(
             trainer_build: version.build.clone(),
             trainer_interface: version.interface,
             allow_unknown_license: spec.allow_unknown_license,
-            needs: Needs::default(),
+            needs,
         },
         state: JobState::Queued,
         lease: None,
@@ -916,7 +964,11 @@ pub async fn resume(
 ) -> Result<RunRecord> {
     let job = ctx.store.get(id)?.with_context(|| format!("no job {id}"))?;
     let (_, version) = train::check_trainer(&cfg.train).await?;
-    check_resumable(&job, cfg, &ctx.me, &version)?;
+    check_resumable(&job, cfg, &ctx.me, &version, None)?;
+    // Before the claim, so a node that can't run the job now spends none of its attempts: the GPU
+    // free, the reservation possible, and the job's needs covered.
+    let have = preflight(paths, cfg, force).await?;
+    check_resumable(&job, cfg, &ctx.me, &version, Some(&have))?;
     // On the synced board a job just posted may not have reached the voters yet.
     let deadline = std::time::Instant::now() + CLAIM_QUORUM_WAIT;
     let claim = loop {
@@ -925,6 +977,9 @@ pub async fn resume(
             r => break r.map_err(|e| anyhow::anyhow!("claiming job {id}: {e}"))?,
         }
     };
+    // Until the run renews it itself, keep the claim alive: fetching a multi-GB checkpoint takes
+    // a while, and `ymird` lets go of a claim nobody renews (a CLI that died mid-job).
+    let keepalive = keepalive(ctx.store.clone(), claim.clone(), job.policy.renew_ms);
     let job = ctx.store.get(id)?.context("the job went away")?;
     on(JobUpdate::Claimed { job: id.to_string(), term: claim.term, attempt: job.attempts });
     let p = &job.payload;
@@ -995,12 +1050,28 @@ pub async fn resume(
         force,
         checkpoints: true,
         resume: resume_dir.clone(),
+        needs: p.needs.clone(),
     };
+    keepalive.abort();
     let result = drive(paths, cfg, ctx, &claim, &job.policy, &spec, cancel, on).await;
     if result.is_ok() {
         let _ = std::fs::remove_dir_all(&work);
     }
     result
+}
+
+/// Renews `claim` every `renew_ms` until aborted (or the claim is lost).
+fn keepalive(store: Arc<dyn JobStore>, claim: Claim, renew_ms: u64) -> tokio::task::JoinHandle<()> {
+    let every = Duration::from_millis(renew_ms.max(50));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            let (s, c) = (store.clone(), claim.clone());
+            if !matches!(tokio::task::spawn_blocking(move || s.renew(&c, train::train_now())).await, Ok(Ok(true))) {
+                return;
+            }
+        }
+    })
 }
 
 /// Why a run under a claim stopped early.
@@ -1100,12 +1171,14 @@ async fn drive(
         }
         (Err(e), _) => {
             // Before the run held the GPU, the job itself is wrong for this node (or anywhere):
-            // no retry. After, a crash or an out-of-memory may go better elsewhere.
+            // no retry, unless the node was only busy (its GPU held, or the reservation refused),
+            // which may go through later or elsewhere. After, a crash or an out-of-memory may go
+            // better elsewhere.
             let mut reason = format!("{e:#}");
             if let Some(p) = publish_err {
                 reason.push_str(&format!(" (and a checkpoint could not be published: {p})"));
             }
-            ctx.store.fail(claim, &reason, started, now).await?;
+            ctx.store.fail(claim, &reason, started || train::is_busy(e), now).await?;
         }
     }
     result

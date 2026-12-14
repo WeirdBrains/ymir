@@ -188,6 +188,20 @@ pub struct Daemon {
     update: Arc<crate::autoupdate::UpdateControl>,
 }
 
+/// Lets go of a training run's reservation whose run is gone: the holder is a run's
+/// (`ymir-train RUN`) and no live lock names it (the `ymirctl` that ran it died, so its lock went
+/// stale). Locks taken by hand, and runs whose process is alive, are left alone.
+async fn release_orphaned_run(paths: &Paths, node: &LocalModelNode) {
+    let Some(holder) = node.reserved() else { return };
+    if !holder.starts_with(crate::train::RUN_HOLDER) || crate::train::held(paths).is_some_and(|l| l.holder == holder) {
+        return;
+    }
+    match node.release(&holder).await {
+        Ok(()) => tracing::warn!(%holder, "training: the run holding this node is gone; released it, so models load again"),
+        Err(e) => tracing::warn!(%holder, "training: releasing the reservation of a run that is gone: {e}"),
+    }
+}
+
 /// (device, inode) of a file, to tell our socket from a successor's.
 fn file_id(p: &std::path::Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -705,6 +719,40 @@ impl Daemon {
             }
             Arc::new(remote::voice_net(&net.node, &net.membership, &net.hints))
         });
+        // Training jobs: claims measure what this node has free; a job driver that went silent (a
+        // `ymirctl train run --job` that was killed) loses its claim, and a run's reservation
+        // whose lock is gone (its process died) is let go, so the models load again.
+        if let Some(jobs) = network.as_ref().and_then(|n| n.jobs.clone()) {
+            if let Some(node) = model_node.clone() {
+                let work = cfg.train.work_dir(&paths);
+                jobs.set_capacity(Arc::new(move || crate::train_needs::Capacity {
+                    gpu_mem_mb: node.gpu_free_after_unload().map(|b| b >> 20),
+                    disk_mb: crate::train_needs::disk_free_mb(&work),
+                }));
+            }
+            let mut stop = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                        _ = stop.wait_for(|s| *s) => return,
+                    }
+                    jobs.sweep();
+                }
+            }));
+        }
+        if let Some(node) = model_node.clone() {
+            let (paths, mut stop) = (paths.clone(), stop_rx.clone());
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                        _ = stop.wait_for(|s| *s) => return,
+                    }
+                    release_orphaned_run(&paths, node.as_ref()).await;
+                }
+            }));
+        }
         let handler = Arc::new(ControlHandler {
             voice_net,
             node: name.clone(),

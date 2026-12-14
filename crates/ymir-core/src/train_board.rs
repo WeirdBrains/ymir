@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use weirdnet_agent::jobs::{
@@ -20,33 +20,86 @@ use weirdnet_agent::jobs::{
 };
 
 use crate::train_job::{CheckpointRef, Claim, ClaimError, JOB_KIND, JobPolicy, JobRecord, JobState, JobStore, LeaseInfo, TrainJob};
+use crate::train_needs::Capacity;
+
+/// What this node has free for a run, measured when it claims (see [`crate::train_needs`]).
+pub type CapacityFn = Arc<dyn Fn() -> Capacity + Send + Sync>;
+
+/// A claim this daemon holds for a job driver (the CLI's `train run --job` or `train resume`,
+/// or the daemon's own runner), and when the driver last showed it was alive.
+struct Held {
+    claim: BoardClaim<TrainJob>,
+    touched: Instant,
+    /// How long the driver may stay silent before the claim is let go.
+    idle: Duration,
+}
+
+/// The least a driver may stay silent: a few of its renewals, never under this.
+const MIN_IDLE: Duration = Duration::from_secs(3);
 
 /// [`JobStore`] on the synced board.
 pub struct BoardJobStore {
     board: JobBoard<TrainJob>,
     /// This device's peer id (the board's owner and holder names).
     me: String,
-    claims: Mutex<HashMap<String, BoardClaim<TrainJob>>>,
+    claims: Mutex<HashMap<String, Held>>,
+    capacity: Mutex<Option<CapacityFn>>,
 }
 
 impl BoardJobStore {
     /// The board of [`JOB_KIND`] jobs on `sync`; `me` is this device's peer id.
     pub fn open(sync: &SyncHandle, me: impl Into<String>) -> Result<Self> {
         let board = JobBoard::open(sync, JOB_KIND).map_err(|e| anyhow!("the training job board: {e}"))?;
-        Ok(Self { board, me: me.into(), claims: Mutex::default() })
+        Ok(Self { board, me: me.into(), claims: Mutex::default(), capacity: Mutex::default() })
+    }
+
+    /// Measures what this node has free whenever it claims a job; a job whose needs it doesn't
+    /// cover is refused ([`ClaimError::Unfit`]). Unset: needs aren't checked here.
+    pub fn set_capacity(&self, f: CapacityFn) {
+        *self.capacity.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Changes on the board, polled every `every` (`weirdnet-agent`'s `JobBoard::watch_every`).
+    pub fn watch(&self, every: Duration) -> impl futures::Stream<Item = weirdnet_agent::jobs::JobChange<TrainJob>> + Send + 'static {
+        self.board.watch_every(every)
+    }
+
+    /// Lets go of every claim whose driver has gone silent: no renewal, checkpoint or other
+    /// call for a few renewal periods (at least [`MIN_IDLE`]). The board's claim renews itself
+    /// in this daemon whatever its driver does, so without this a `ymirctl train run --job`
+    /// that was killed would hold its job until `ymird` stops. A dropped claim releases its
+    /// lease; the job stays running in the log, stalled, until a node takes it over. Returns
+    /// the jobs let go.
+    pub fn sweep(&self) -> Vec<String> {
+        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        let idle: Vec<String> = claims.iter().filter(|(_, h)| h.touched.elapsed() > h.idle).map(|(id, _)| id.clone()).collect();
+        for id in &idle {
+            if let Some(h) = claims.remove(id) {
+                tracing::warn!(job = %id, term = h.claim.term(), "training job: its driver went silent; letting go of the claim");
+                drop(h.claim);
+            }
+        }
+        idle
     }
 
     fn take(&self, claim: &Claim) -> Result<BoardClaim<TrainJob>> {
         let mut claims = self.claims.lock().map_err(|_| anyhow!("claims lock poisoned"))?;
         match claims.remove(&claim.id) {
-            Some(c) if c.term() == claim.term => Ok(c),
-            Some(c) => {
-                let term = c.term();
-                claims.insert(claim.id.clone(), c);
+            Some(h) if h.claim.term() == claim.term => Ok(h.claim),
+            Some(h) => {
+                let term = h.claim.term();
+                claims.insert(claim.id.clone(), h);
                 bail!("job {}: the claim of term {} is no longer held (this device holds term {term})", claim.id, claim.term)
             }
             None => bail!("job {}: the claim of term {} is no longer held", claim.id, claim.term),
         }
+    }
+
+    /// The held claim on `claim`'s job at its term, marked alive.
+    fn touch<'a>(claims: &'a mut HashMap<String, Held>, claim: &Claim) -> Option<&'a BoardClaim<TrainJob>> {
+        let h = claims.get_mut(&claim.id).filter(|h| h.claim.term() == claim.term)?;
+        h.touched = Instant::now();
+        Some(&h.claim)
     }
 }
 
@@ -162,33 +215,44 @@ impl JobStore for BoardJobStore {
         if me != self.me {
             return Err(ClaimError::Store(anyhow!("this store claims for {}, not {me}", self.me)));
         }
-        let c = self.board.claim(id, |_| true).await.map_err(|e| claim_error(e, id, now_ms))?;
+        // The job's needs against what this node has free now (measured off the runtime: it may
+        // run nvidia-smi), checked again inside the board's claim against the record it claims.
+        let measure = self.capacity.lock().map_err(|_| ClaimError::Store(anyhow!("capacity lock poisoned")))?.clone();
+        let have = match measure {
+            Some(f) => tokio::task::spawn_blocking(move || f()).await.ok(),
+            None => None,
+        };
+        if let (Some(have), Ok(Some(job))) = (&have, self.get(id))
+            && let Err(short) = crate::train_needs::check(&job.payload.needs, have)
+        {
+            return Err(ClaimError::Unfit(short));
+        }
+        let fits = move |r: &BoardRecord<TrainJob>| have.as_ref().is_none_or(|h| crate::train_needs::check(&r.payload.needs, h).is_ok());
+        let c = self.board.claim(id, fits).await.map_err(|e| claim_error(e, id, now_ms))?;
         let term = c.term();
-        self.claims.lock().map_err(|_| ClaimError::Store(anyhow!("claims lock poisoned")))?.insert(id.to_string(), c);
+        let idle = (Duration::from_millis(c.record().policy.renew_ms) * 3).max(MIN_IDLE);
+        self.claims
+            .lock()
+            .map_err(|_| ClaimError::Store(anyhow!("claims lock poisoned")))?
+            .insert(id.to_string(), Held { claim: c, touched: Instant::now(), idle });
         Ok(Claim { id: id.to_string(), holder: self.me.clone(), term })
     }
 
     fn renew(&self, claim: &Claim, _now_ms: u64) -> Result<bool> {
-        let claims = self.claims.lock().map_err(|_| anyhow!("claims lock poisoned"))?;
-        Ok(claims.get(&claim.id).is_some_and(|c| c.term() == claim.term && c.is_valid()))
+        let mut claims = self.claims.lock().map_err(|_| anyhow!("claims lock poisoned"))?;
+        Ok(Self::touch(&mut claims, claim).is_some_and(|c| c.is_valid()))
     }
 
     fn checkpoint(&self, claim: &Claim, at: CheckpointRef, _now_ms: u64) -> Result<()> {
-        let claims = self.claims.lock().map_err(|_| anyhow!("claims lock poisoned"))?;
-        let c = claims
-            .get(&claim.id)
-            .filter(|c| c.term() == claim.term)
-            .ok_or_else(|| anyhow!("job {}: the claim of term {} is no longer held", claim.id, claim.term))?;
+        let mut claims = self.claims.lock().map_err(|_| anyhow!("claims lock poisoned"))?;
+        let c = Self::touch(&mut claims, claim).ok_or_else(|| anyhow!("job {}: the claim of term {} is no longer held", claim.id, claim.term))?;
         c.checkpoint(BoardCheckpoint::new(at.seq, at.step, hash(&at.root)?, at.bytes, at.holders))
             .map_err(|e| anyhow!("job {}: checkpoint {}: {e}", claim.id, at.seq))
     }
 
     fn set_holders(&self, claim: &Claim, seq: u64, holders: Vec<String>, _now_ms: u64) -> Result<()> {
-        let claims = self.claims.lock().map_err(|_| anyhow!("claims lock poisoned"))?;
-        let c = claims
-            .get(&claim.id)
-            .filter(|c| c.term() == claim.term)
-            .ok_or_else(|| anyhow!("job {}: the claim of term {} is no longer held", claim.id, claim.term))?;
+        let mut claims = self.claims.lock().map_err(|_| anyhow!("claims lock poisoned"))?;
+        let c = Self::touch(&mut claims, claim).ok_or_else(|| anyhow!("job {}: the claim of term {} is no longer held", claim.id, claim.term))?;
         c.set_holders(seq, holders).map_err(|e| anyhow!("job {}: holders of checkpoint {seq}: {e}", claim.id))
     }
 

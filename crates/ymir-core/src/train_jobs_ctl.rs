@@ -114,6 +114,7 @@ pub enum WireClaimError {
     NotCandidate,
     OutOfAttempts { attempts: u32 },
     NoQuorum { reached: usize, needed: usize },
+    Unfit { message: String },
     Store { message: String },
 }
 
@@ -127,6 +128,7 @@ impl From<ClaimError> for WireClaimError {
             ClaimError::NotCandidate => Self::NotCandidate,
             ClaimError::OutOfAttempts { attempts } => Self::OutOfAttempts { attempts },
             ClaimError::NoQuorum { reached, needed } => Self::NoQuorum { reached, needed },
+            ClaimError::Unfit(message) => Self::Unfit { message },
             ClaimError::Store(e) => Self::Store { message: format!("{e:#}") },
         }
     }
@@ -142,6 +144,7 @@ impl From<WireClaimError> for ClaimError {
             WireClaimError::NotCandidate => Self::NotCandidate,
             WireClaimError::OutOfAttempts { attempts } => Self::OutOfAttempts { attempts },
             WireClaimError::NoQuorum { reached, needed } => Self::NoQuorum { reached, needed },
+            WireClaimError::Unfit { message } => Self::Unfit(message),
             WireClaimError::Store { message } => Self::Store(anyhow!(message)),
         }
     }

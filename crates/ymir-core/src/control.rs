@@ -190,6 +190,14 @@ pub enum ControlRequest {
         /// A roster label or a peer id.
         node: String,
     },
+    /// Before a training job is claimed here: whether this box's model role could be reserved for
+    /// a run now (not reserved already, and, unless `force`, not the only node serving a loaded
+    /// model), and the GPU memory the run would have once the reservation unloads its models.
+    /// Reserves nothing.
+    TrainPreflight {
+        #[serde(default)]
+        force: bool,
+    },
     /// The versioned rollouts in force (P4b), or, with `set`, replace them live (new
     /// conversations follow at once). `ymirctl models rollout` also writes them to node.toml.
     Rollouts {
@@ -478,6 +486,9 @@ pub struct ControlResponse {
     /// The answer to [`ControlRequest::Voice`] and [`ControlRequest::VoiceAdd`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voices: Option<crate::voices::ctl::VoiceReply>,
+    /// The answer to [`ControlRequest::TrainPreflight`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_preflight: Option<crate::train::Preflight>,
 }
 
 /// The most reference audio one [`ControlRequest::Speak`] carries, all clips together (each clip
@@ -676,6 +687,7 @@ impl ControlResponse {
             pooled: Vec::new(),
             rollouts: None,
             remote_rollouts: None,
+            train_preflight: None,
             train_status: None,
             job: None,
             transcript: None,
@@ -701,6 +713,7 @@ impl ControlResponse {
             pooled: Vec::new(),
             rollouts: None,
             remote_rollouts: None,
+            train_preflight: None,
             train_status: None,
             job: None,
             transcript: None,
@@ -1409,6 +1422,7 @@ impl ControlHandler {
                     pooled: Vec::new(),
                     rollouts: None,
                     remote_rollouts: None,
+                    train_preflight: None,
                     train_status: None,
                     job: None,
                     transcript: None,
@@ -1511,6 +1525,25 @@ impl ControlHandler {
                     )),
                     Err(e) => ControlResponse::err(format!("{}: {e}", n.name())),
                 }
+            }
+            ControlRequest::TrainPreflight { force } => {
+                let mut p = crate::train::Preflight::default();
+                match self.reservable(None) {
+                    Err(e) => p.refusal = Some(e),
+                    Ok(n) => {
+                        if let Some(h) = n.reserved() {
+                            p.refusal = Some(format!("{} is reserved for {h}", n.name()));
+                        } else if !force && let Err(e) = self.sole_server_check(n.as_ref()) {
+                            p.refusal = Some(e);
+                        }
+                    }
+                }
+                if let Some(m) = self.model_node.clone() {
+                    p.gpu_mem_mb = tokio::task::spawn_blocking(move || m.gpu_free_after_unload()).await.ok().flatten().map(|b| b >> 20);
+                }
+                let mut r = ControlResponse::ok("");
+                r.train_preflight = Some(p);
+                r
             }
             ControlRequest::Release { node, holder } => {
                 let n = match self.reservable(node.as_deref()) {

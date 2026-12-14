@@ -59,6 +59,8 @@ pub enum TrainCmd {
     Jobs,
     /// Carry a job on from its last checkpoint on this node: one that failed with a retry left, was
     /// lost, or (after `job unpause`) was paused. Another node's job needs `[train] resume = true`.
+    /// Checked before the claim, so a refusal spends no attempt: this node's GPU free and its
+    /// reservation possible, and the job's hardware needs (`train jobs` shows them) covered.
     Resume {
         job: String,
         /// Reserve this node even when it is the only one serving a loaded model.
@@ -123,6 +125,15 @@ pub struct RunArgs {
     /// devices (the training job board); otherwise it is kept on this node.
     #[arg(long, conflicts_with = "node")]
     pub job: bool,
+    /// With --job: the GPU memory (MiB) a node needs free to take the job, once its models are
+    /// unloaded. Default: estimated from the file trained (four times its size for the weights,
+    /// gradients and optimizer state, a quarter more, plus 1 GiB).
+    #[arg(long, requires = "job")]
+    pub needs_gpu_mb: Option<u64>,
+    /// With --job: the disk (MiB) a node needs free under its train work directory. Default:
+    /// estimated (three times the file trained, twice the dataset, plus 1 GiB).
+    #[arg(long, requires = "job")]
+    pub needs_disk_mb: Option<u64>,
     /// Run on this model node instead (a roster label or peer id), over Weirdnet through this
     /// device's ymird. The node needs `[train] remote = true`; the dataset is sent with the run
     /// (up to 24 MiB), --from names a GGUF in the node's models directory, and node.toml there is
@@ -392,6 +403,7 @@ async fn run_cmd(paths: &Paths, out: &mut dyn Write, mut a: RunArgs) -> Result<(
         allow_unknown_license: a.allow_unknown_license,
         keep_full: a.keep_full,
         force: a.force,
+        needs: train_job::Needs { gpu_mem_mb: a.needs_gpu_mb, disk_mb: a.needs_disk_mb },
         ..Default::default()
     };
     let record = if a.job {

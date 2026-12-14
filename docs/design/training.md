@@ -282,8 +282,23 @@ build ([`packaging/engines/llama.cpp.toml`](../../packaging/engines/llama.cpp.to
   (hard links where possible); on Weirdnet `ymird` fetches a job's dataset and checkpoint from their holders over
   `/ymir/blobs/1` ([`crates/ymir-core/src/blobs_net.rs`](../../crates/ymir-core/src/blobs_net.rs)), checks them
   against their manifests, and adds itself to the checkpoint's holders on resume. Not yet: a node taking over stalled
-  jobs by itself (`train resume JOB` is run by hand), and hardware checks beyond the base and trainer (`needs` is
-  recorded, not enforced).
+  jobs by itself (`train resume JOB` is run by hand).
+- *Needs* ([`crates/ymir-core/src/train_needs.rs`](../../crates/ymir-core/src/train_needs.rs)). `train run --job`
+  records the job's `needs`: `--needs-gpu-mb` and `--needs-disk-mb` when given, otherwise a deliberately high
+  estimate from the trained file's size (llama-finetune trains the whole model in F32, then extracts the LoRA): GPU
+  memory 4 times the file (weights, gradients, two AdamW moments) plus 25 percent and 1 GiB; disk 3 times the file
+  plus twice the dataset and 1 GiB. A node checks them against its free GPU memory, counting what reserving it frees
+  by unloading its models, and the free disk under its train work directory, in three places: `train resume` before
+  it claims (`check_resumable`, with the reason), `ymird`'s claim eligibility (so the vote refuses an unfit node),
+  and `ymird`'s sole-server check and the GPU lock, asked before the claim. A figure the node can't measure (no GPU
+  probe) isn't checked. A busy node (GPU lock held, reservation refused) leaves the job queued and spends no
+  attempt; a reservation refused after the claim anyway fails the attempt with a retry, not for good.
+- *A driver that dies.* The claim lives in `ymird` (`BoardJobStore`) and renews on its own thread, while
+  `ymirctl` only sends calls over the control socket. Until 2026-12-14 a killed `ymirctl` left that claim renewing
+  until `ymird` stopped, and the run's reservation kept the node's models unloaded. Now `ymird` drops a claim no
+  control call has touched for 3 renewal periods (3 s at least), which releases its lease so the job stalls and
+  can be taken over, and it releases a run's reservation once no live process holds the run's GPU lock. `ymirctl`
+  keeps the claim touched while it fetches the dataset and checkpoint.
 - Tests: [`crates/ymir-testkit/tests/p3b.rs`](../../crates/ymir-testkit/tests/p3b.rs) (two node homes sharing the
   stand-in stores: a job lost after epoch 1 is refused by a node with another base revision or without `resume`,
   then carried on from epoch 1's checkpoint by one with them; Ctrl-C pauses; a run that loses its lease stops and
@@ -294,7 +309,11 @@ build ([`packaging/engines/llama.cpp.toml`](../../packaging/engines/llama.cpp.to
   `BoardJobStore`, with the same scenario on `FileJobStore`), p3b.rs's synced-board scenario,
   [`train_daemon.rs`](../../crates/ymir-testkit/tests/train_daemon.rs) (two `ymird`s; `train run --job` over the
   control socket), [`train_blobs.rs`](../../crates/ymir-testkit/tests/train_blobs.rs) (a resume on another machine
-  that fetches the dataset and checkpoint over `/ymir/blobs/1`) and
+  that fetches the dataset and checkpoint over `/ymir/blobs/1`),
+  [`train_busy.rs`](../../crates/ymir-testkit/tests/train_busy.rs) (a busy GPU leaves the job queued with no attempt spent; a
+  reservation refused after the claim fails with a retry; needs that don't fit are refused before the claim),
+  [`train_dead_driver.rs`](../../crates/ymir-testkit/tests/train_dead_driver.rs) (a killed driver loses its claim and its
+  reservation, and `train resume` carries the job on) and
   [`train_isolation.rs`](../../crates/ymir-testkit/tests/train_isolation.rs) (a cert-only model node takes part in the
   board but can't open sealed conversations).
 

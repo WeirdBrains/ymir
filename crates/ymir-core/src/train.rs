@@ -63,6 +63,9 @@ pub const CHECKPOINT_FILE: &str = "checkpoint.json";
 pub const RUN_FORMAT: &str = "ymir-train-run/1";
 /// How long a cancelled trainer gets after SIGTERM before it is killed.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// What a run's holder name starts with (then its run id), on the lock and the reservation.
+pub const RUN_HOLDER: &str = "ymir-train ";
+
 /// The holder name for a reservation taken by hand (`ymirctl train reserve`).
 pub const OPERATOR: &str = "operator";
 
@@ -215,6 +218,47 @@ pub async fn reserve_running(paths: &Paths, holder: &str, force: bool) -> Result
         bail!("{}", r.message.unwrap_or_default());
     }
     Ok(true)
+}
+
+/// The node can't be held for a run right now: its GPU is held by someone else, or its `ymird`
+/// refused the reservation (the only node serving a model, or reserved already). Not the job's
+/// fault: it may go through later or on another node, so a job's run fails with a retry.
+#[derive(Debug)]
+pub struct NodeBusy(pub String);
+
+impl std::fmt::Display for NodeBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NodeBusy {}
+
+/// Whether `e` says the node was busy ([`NodeBusy`]) rather than the run being wrong.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<NodeBusy>())
+}
+
+/// What this box's running `ymird` says before a job is claimed here
+/// ([`ControlRequest::TrainPreflight`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Preflight {
+    /// GPU memory a run would have once the reservation unloads the node's models (MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_mem_mb: Option<u64>,
+    /// Why the node can't be reserved now (held, or the only node serving a model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}
+
+/// Asks this box's running `ymird` whether it could be reserved for a run now, and how much GPU
+/// memory the run would have. `Ok(None)`: no `ymird` runs here (or it is older than this check).
+pub async fn preflight_running(paths: &Paths, force: bool) -> Result<Option<Preflight>> {
+    if control::request(&paths.socket(), &ControlRequest::Status).await.is_err() {
+        return Ok(None);
+    }
+    let r = control::request(&paths.socket(), &ControlRequest::TrainPreflight { force }).await?;
+    Ok(r.train_preflight)
 }
 
 /// Releases `holder`'s reservation in the running `ymird`, if one runs.
@@ -540,6 +584,9 @@ pub struct RunSpec {
     /// Carry on from this checkpoint folder (checked with [`read_checkpoint`] against this run's
     /// data and settings first). Implies `checkpoints`.
     pub resume: Option<PathBuf>,
+    /// A job's hardware needs as given (`--needs-gpu-mb`, `--needs-disk-mb`); what is left out
+    /// is estimated when the job is posted ([`crate::train_needs::estimate`]).
+    pub needs: crate::train_job::Needs,
 }
 
 /// The adapter a run produced.
@@ -843,13 +890,13 @@ pub async fn run(
         }
     }
 
-    let holder = format!("ymir-train {run_id}");
-    take_lock(paths, &holder, Some(&run_id), Some(std::process::id()))?;
+    let holder = format!("{RUN_HOLDER}{run_id}");
+    take_lock(paths, &holder, Some(&run_id), Some(std::process::id())).map_err(|e| anyhow::Error::new(NodeBusy(format!("{e:#}"))))?;
     let in_ymird = match reserve_running(paths, &holder, spec.force).await {
         Ok(b) => b,
         Err(e) => {
             let _ = drop_lock(paths, &holder);
-            return Err(e.context("reserving this node for the run"));
+            return Err(anyhow::Error::new(NodeBusy(format!("{e:#}"))).context("reserving this node for the run"));
         }
     };
     on(Update::Reserved { in_ymird });

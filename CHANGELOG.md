@@ -16,6 +16,17 @@ All notable changes to Ymir are listed here. The format follows
   `provenance.json`. `models pull` prints the source and `models list` shows `from <reference>`. The types and the
   `ModelSource` trait (`ymir_core::model_source`) follow the model-source trait planned for `weirdnet-model`. With no
   source configured, nothing changes.
+- Training jobs: `ymirctl train run --job --needs-gpu-mb N --needs-disk-mb N` records a job's hardware needs; without
+  them Ymir records a conservative estimate from the base file and dataset sizes. `train resume` and `ymird`'s claim
+  vote refuse a node whose free GPU memory (counting what unloading its models frees) or disk under the train
+  directory is too small, with the reason.
+
+### Fixed
+
+- Training jobs: a node whose GPU is held or whose reservation is refused no longer fails the job for good. It is
+  checked before the claim (no attempt spent), and a refusal after the claim fails the attempt with a retry.
+- Training jobs: when the `ymirctl` driving a job dies, `ymird` drops its claim (the lease lapses and the job can be
+  taken over) and releases the run's reservation, instead of renewing the claim until `ymird` stops.
 
 ## [0.29.0] - 2026-12-06
 

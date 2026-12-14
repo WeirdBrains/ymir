@@ -1093,7 +1093,9 @@ epoch, and the job record (`ymir_core::train_job`: a lease with a fencing term, 
 checkpoint's content root) lets `ymirctl train resume JOB` carry it on from there, on this node or, with `[train]
 resume = true`, on another with the same base revision and trainer build. On Weirdnet the record is synced on
 `weirdnet-agent` 0.5.14's `jobs` board (`ymir_core::train_board`), the default whenever `ymird` is on Weirdnet; off it, a
-one-node file store keeps it. See [training.md](design/training.md).
+one-node file store keeps it. A job records its GPU memory and disk `needs` (given, or a conservative estimate from the
+base file) and a node refuses to claim one it can't fit; a busy node spends no attempt, and `ymird` drops the claim
+and the reservation of a `ymirctl` that died (2026-12-14). See [training.md](design/training.md).
 
 ### LoRA adapters on a loaded base (training plan P4a, 2026-11-23)
 
