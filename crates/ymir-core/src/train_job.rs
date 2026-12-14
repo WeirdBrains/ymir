@@ -1,12 +1,15 @@
 //! Resumable training jobs (training plan P3b): a run whose record outlives the node that runs
-//! it, so it carries on from its last checkpoint after a crash, a restart or, once the record is
+//! it, so it carries on from its last checkpoint after a crash, a restart or, with the record
 //! synced, on another node.
 //!
-//! The job record and its lease are generic and belong to Weirdnet: `weirdnet-agent` 0.6.0's
-//! `jobs` feature (`JobRecord<P>` over `weirdnet-sync` 0.8's job log and majority-vote leases),
-//! asked for on 2026-11-25. Until it ships, [`JobStore`] is the shape Ymir needs from it and
-//! [`FileJobStore`] stands in for it on one node: same states, lease, fencing term, attempts and
-//! back-off, kept in files under the work directory. Ymir doesn't sync it; the swap is one type.
+//! The job record and its lease are generic and belong to Weirdnet: `weirdnet-agent`'s `jobs`
+//! feature (0.5.14 here), a `JobBoard<P>` of `JobRecord<P>` over `weirdnet-sync`'s op log with
+//! majority-vote leases. [`JobStore`] is the shape Ymir drives a job through. When `ymird` is on
+//! Weirdnet it holds [`crate::train_board::BoardJobStore`], the store on that board, and `ymirctl`
+//! reaches it over the control socket ([`crate::train_jobs_ctl`]), so the record syncs to the
+//! user's other devices. Otherwise (Weirdnet off, or no `ymird`) [`FileJobStore`] keeps it on this
+//! node: same states, lease, fencing term, attempts and back-off, in files under the work
+//! directory, not synced.
 //! Checkpoints are content-addressed folders ([`BlobStore`], [`LocalBlobs`]); the record carries
 //! only their root and who holds them.
 //!

@@ -1,34 +1,35 @@
-\section[Training and fine-tuning]{Training and fine-tuning {\mdseries\planned}}\label{sec:training}
+\section[Training and fine-tuning]{Training and fine-tuning \status{Built, not yet run on real hardware}}\label{sec:training}
 
 \begin{callout}
-\textbf{Training is on the roadmap and being implemented; no pieces are built yet.} Ymir feeds,
-schedules and serves training, with a separate trainer (llama.cpp finetune to start) doing the
-training itself, following the plan in \code{docs/design/training.md}. What follows is how it will
-work, built on parts that already exist today.
+\textbf{The training plan's steps are built, but no real training run has been made yet.} Ymir
+feeds, schedules and serves training, with a separate trainer (llama.cpp finetune, through Ymir's
+wrapper script) doing the training itself, following the plan in \code{docs/design/training.md}.
+Runs, resumable jobs and rollouts are tested end to end against a mock trainer and mock models; a
+first run on a real node is still to come. Two-node training is designed only.
 \end{callout}
 
 \begin{figure}[htbp]
 \centering
 \fig{training-loop}
-\caption{\textsc{Planned}: a training loop that uses Ymir for data, evals and serving. Each step
-says whether it is built or planned.}
+\caption{A training loop that uses Ymir for data, evals and serving. Each step is built and tested
+without a real model; no real run has been made yet.}
 \end{figure}
 
 \begin{rowlist}
-  \item[1. Data generation and distillation through the bridge and batch \status{Path built, use planned}]
-  A larger teacher model in the pool answers or labels thousands of prompts, and those answers become training data for a smaller student model. Any script using the OpenAI API can do this against the loopback bridge today, and \code{ymirctl batch} already fans a file of prompts across every node at batch priority with retries, so the work spreads over all your GPUs without starving interactive chat. The same path runs evals: score a candidate model on held-out prompts, with a second model as judge if wanted. Check each model's license before training on its outputs. The deterministic scorers in \code{ymirctl bench} are the start of this eval harness.
+  \item[1. Data generation and distillation through the bridge and batch \status{Built}]
+  A larger teacher model in the pool answers or labels thousands of prompts, and those answers become training data for a smaller student model. Any script using the OpenAI API can do this against the loopback bridge, and \code{ymirctl batch --jsonl} fans a file of rows (system prompt, sampling, seed) across every node at batch priority with retries and \code{--resume}, so the work spreads over all your GPUs without starving interactive chat. It writes a dataset manifest with the teacher's license (given with \code{--license}, or taken from the Hub or the pool catalog) and each seed source's license; check each model's license before training on its outputs. \code{ymirctl eval} scores a candidate model on held-out prompts with \code{ymirctl bench}'s deterministic scorers, with a second model as judge if wanted. The batch job record is not synced yet, so the submitting node must stay up.
 
-  \item[2. Conversations from synced context, with consent \status{Planned}]
-  Your chats already sync, encrypted, among your linked devices. A trainer running as a linked device could read only conversations you mark for training (for example a per-conversation opt-in flag), strip what you choose, and export them as a dataset. Model nodes never hold conversations, and nothing would leave your devices. Neither the flag nor the export exists today.
+  \item[2. Conversations from synced context, with consent \status{Built}]
+  Your chats already sync, encrypted, among your linked devices. \code{ymirctl context train ID} marks a conversation for training in its own synced record (\code{--off} withdraws it), and \code{ymirctl context export --training OUT.jsonl} writes only the marked conversations as chat-format JSON lines, with system prompts dropped unless \code{--keep-system} and text matching \code{--redact} patterns removed, into an owner-only file with a \code{ymir-conversations/1} manifest. \code{ymirctl context withdrawn MANIFEST} lists the conversations no longer marked, so the dataset can be rebuilt without them. Model nodes never hold conversations: a cert-only model node has no key to open them, and the tests check that.
 
-  \item[3. Fine-tuning as a pool job \status{Planned}]
-  A LoRA or QLoRA run trains small adapter weights on top of a frozen base model, which fits on one capable GPU (QLoRA keeps the base model 4-bit). The trainer would run it as a background-priority job on a node with spare GPU memory, unloading or pausing serving there, with its job record and checkpoints synced so another capable node can resume from the last checkpoint if the first one goes down. That builds on the synced job record already planned for batch hand-off.
+  \item[3. Fine-tuning as a pool job \status{Built, tested with a mock trainer}]
+  A LoRA run trains small adapter weights on top of a frozen base model, which fits on one capable GPU. \code{ymirctl train run} reserves a node (its models are unloaded and nothing is placed there until the run ends), runs the pinned trainer on a dataset with its manifest, and imports the adapter; \code{--node} starts the run on another model node over Weirdnet when that node allows it (\code{[train] remote = true}). With \code{--job} the run is a resumable job: a checkpoint after each epoch, and a job record under a lease. When \code{ymird} is on Weirdnet that record is synced on \code{weirdnet-agent}'s job board, so \code{ymirctl train resume JOB} on another node with the same base revision and trainer build (and \code{[train] resume = true}) carries it on from the last checkpoint, fetching the dataset and checkpoint from the nodes that hold them; off Weirdnet the record stays on one node. A node does not yet take over a stalled job by itself (resume is run by hand), and a job's hardware needs are recorded but not enforced. No model has been trained on a real node yet.
 
-  \item[4. Distribution, hot swap and versioned rollout \status{Partly built}]
-  Built today: \code{ymirctl models pull} downloads a model from Hugging Face (including private repos with a token) onto any node over Weirdnet and serves it without a restart, so a fine-tune merged into a GGUF can already be rolled out by hand. Planned: serve LoRA adapters on top of a loaded base (llama.cpp and vLLM both support adapters; a LoRA can be passed to llama-server by hand as an engine argument today, but the catalog does not know about it), name versions in the catalog, send a small share of traffic to a new version first, and roll back by moving traffic to the previous version, which stays loaded until the new one proves itself.
+  \item[4. Distribution, hot swap and versioned rollout \status{Built, tested with mock models}]
+  \code{ymirctl models pull} downloads a model from Hugging Face (including private repos with a token) onto any node over Weirdnet and serves it without a restart, so a fine-tune merged into a GGUF can be rolled out by hand. LoRA adapters are served on a loaded base on llama.cpp and vLLM (\code{ymirctl models adapter add}, \code{serve}, \code{list}), and the catalog shows each adapter as a model with its base. \code{ymirctl models rollout} names versions (\code{support@3}), gives a new version a small share of traffic first, needs a passing \code{ymirctl eval} result (or \code{--force}) to go above the canary share, rolls back by moving traffic to the version before, and keeps a retired version's model loaded until you unload it.
 \end{rowlist}
 
-\noindent The implementation plan sets this order, all planned \planned:
+\noindent The implementation plan set this order; steps 1 to 6 are built, step 7 is designed only:
 \begin{enumerate}
   \item Data generation and evals: JSON-lines batch with teacher checks, a dataset manifest, resume, and \code{ymirctl eval}.
   \item LoRA adapters served on a loaded base, llama.cpp first.
@@ -91,7 +92,7 @@ Hardware & Thousands of identical GPUs & One capable GPU in your pool \\
 Network & NVLink in a server, InfiniBand or RoCE between servers & None during training; private link only for two-node LoRA \\
 Parallelism & Data, tensor and pipeline parallel, sharded optimizer state & None, or two-node data parallel on a private link \\
 Scale of job & Pretraining and full fine-tunes & LoRA or QLoRA adapters on open-weight models \\
-Scheduling and recovery & Cluster scheduler, checkpoints to shared storage & Background-priority pool job, synced checkpoints (planned) \\
+Scheduling and recovery & Cluster scheduler, checkpoints to shared storage & A reserved node per run, a synced job record and checkpoint resume (built; resume by hand) \\
 Data & Curated corpora on shared storage & Pool-generated data and consented chats on your devices \\
 \bottomrule
 \end{xltabular}

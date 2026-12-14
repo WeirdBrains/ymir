@@ -1,14 +1,14 @@
-% PLANNED, not built yet: a training loop that uses Ymir for data, evals and serving.
+% Built, tested without a real model: a training loop that uses Ymir for data, evals and serving.
 \begin{tikzpicture}[node distance=5mm]
   \node[fterm] (seed) {\textbf{Seed prompts and tasks}};
-  \node[fbox, below=of seed] (gen) {\textbf{Generate and label through the pool}\\OpenAI bridge or \code{ymirctl batch}, at batch priority (built)};
+  \node[fbox, below=of seed] (gen) {\textbf{Generate and label through the pool}\\OpenAI bridge or \code{ymirctl batch --jsonl}, at batch priority (built)};
   \node[fbox, below=8mm of gen] (ds) {\textbf{Training dataset on the trainer's machine}};
-  \node[fbox=3.4cm, left=8mm of ds, yshift=6mm] (conv) {\textbf{Consented conversations}\\exported from synced, encrypted context (planned)};
-  \node[fbox, below=of ds] (train) {\textbf{LoRA or QLoRA job on one GPU node}\\separate trainer, background priority, synced job record (planned)};
-  \node[fbox, below=of train] (eval) {\textbf{Evals fanned across the pool}\\held-out prompts through \code{ymirctl batch} (built path, planned use)};
+  \node[fbox=3.4cm, left=8mm of ds, yshift=6mm] (conv) {\textbf{Consented conversations}\\exported from synced, encrypted context (built)};
+  \node[fbox, below=of ds] (train) {\textbf{LoRA job on one reserved GPU node}\\separate trainer, synced job record, checkpoint resume (built)};
+  \node[fbox, below=of train] (eval) {\textbf{Evals fanned across the pool}\\held-out prompts through \code{ymirctl eval} (built)};
   \node[fdec, below=of eval] (pass) {\textbf{Better than the current version?}};
-  \node[fbox, below=7mm of pass] (pub) {\textbf{Publish adapter or merged model}\\pulled onto model nodes with \code{ymirctl models pull} (built for whole models)};
-  \node[fterm, below=of pub] (roll) {\textbf{Versioned rollout, rollback if worse} (planned)};
+  \node[fbox, below=7mm of pass] (pub) {\textbf{Publish adapter or merged model}\\an adapter on its base, or a merged model via \code{ymirctl models pull} (built)};
+  \node[fterm, below=of pub] (roll) {\textbf{Versioned rollout, rollback if worse} (built)};
   \draw[arr] (seed) -- (gen); \draw[arr] (gen) -- (ds);
   \draw[darr] (conv) |- (ds.west);
   \draw[arr] (ds) -- (train); \draw[arr] (train) -- (eval); \draw[arr] (eval) -- (pass);

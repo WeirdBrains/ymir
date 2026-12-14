@@ -13,7 +13,7 @@ Local OpenAI clients work & Jan, editors and scripts use a bridge bound to 127.0
 Everything else optional & Redis, Tailscale and a second node are never required. \\
 Any Weirdnet app can use the cloud & Pool discovery and remote inference live in \code{weirdnet-agent}, not in Ymir or Bragi. \\
 Thin apps & Generic parts go in published \code{weirdnet-*} crates (BSD-3-Clause). \\
-Training on your own nodes & Ymir feeds, schedules and serves training, starting with llama.cpp finetune, following the plan in \code{docs/design/training.md} (Section~\ref{sec:training}). Being implemented; nothing is built yet \planned. \\
+Training on your own nodes & Ymir feeds, schedules and serves training, starting with llama.cpp finetune, following the plan in \code{docs/design/training.md} (Section~\ref{sec:training}). Built and tested with a mock trainer; no real run yet. \\
 \bottomrule
 \end{xltabular}
 

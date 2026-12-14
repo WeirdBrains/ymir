@@ -119,7 +119,8 @@ pub struct RunArgs {
     pub add: bool,
     /// Run it as a resumable job (needs trainer interface 2): a checkpoint after each epoch, and
     /// if the run fails or stops, `ymirctl train resume JOB` carries it on from the last one.
-    /// Ctrl-C pauses the job. The job record is kept on this node until Weirdnet syncs it.
+    /// Ctrl-C pauses the job. With ymird on Weirdnet the job record is synced to your other
+    /// devices (the training job board); otherwise it is kept on this node.
     #[arg(long, conflicts_with = "node")]
     pub job: bool,
     /// Run on this model node instead (a roster label or peer id), over Weirdnet through this
