@@ -463,7 +463,8 @@ and the OK for a first run on them (both serve the pool).
 
 ## External PyTorch trainer (trainer protocol 3)
 
-> **Status: Draft** (Ymir maintainers, 2026-12-14; revised twice the same day after the coordinator maintainers' reviews).
+> **Status: Draft** (Ymir maintainers, 2026-12-14; revised twice the same day after the coordinator maintainers' reviews;
+> clarified 2026-12-15 after questions from a second implementation of protocol 3).
 > Nothing in this section is built. It is written to be reviewed by the maintainers of the external coordinator
 > before either side codes against it. Places where it departs from the coordinator's design, or from the review of
 > this draft, are listed under "Where this draft pushes back", and the questions that need an answer are at the end.
@@ -745,8 +746,12 @@ in `delta.json`.
 ### The session protocol (version 3)
 
 JSON lines on stdin and stdout. Requests carry an `id`; every request gets exactly one terminal reply (`ok` or
-`error`) with that `id` and any number of `progress` lines before it. Lines without an `id` are unsolicited `event`
-lines (log lines and heartbeats). Unknown fields in a request are an error; unknown fields in a reply are ignored.
+`error`) with that `id` and any number of `progress` lines before it. Every stdout line is exactly one
+of two kinds: a **reply** (an `id` and exactly one of `ok`, `progress` or `error`) or an unsolicited **event** (no `id`,
+an `event` field: log lines and heartbeats). **A line with neither an `id` nor an `event`, or with both, is a protocol
+violation**, as is a line that is not one JSON object; the supervisor kills the trainer (see "Supervision") and the
+round ends as `internal`. An unknown field in a request gets `error unsupported`; unknown fields in a reply or event
+are ignored. A `hello` whose `protocol` is not 3 gets `error unsupported` and the trainer exits 14.
 
 | Op | Request carries | Terminal reply |
 |---|---|---|
@@ -754,7 +759,7 @@ lines (log lines and heartbeats). Unknown fields in a request are an error; unkn
 | `estimate` | recipe, parameters, base summary, devices | `ok`: `gpu_mem_mb`, `disk_mb`, `step_ms`, or `error refused` |
 | `open` | job id, recipe, parameters, base files (path, size, sha256), root, tensor table, work directory, devices, seed | `ok`: parameter counts, memory; or `error` |
 | `round` | round, term, checkpoint (directory, root, files with sha256), data shard, steps, progress offset, `clip_norm`, `prev`, `reset_optimizer`, `snapshot_every`, output directory | `ok`: the delta's directory and report hash; or `error` |
-| `abandon` | round, reason, `grace_ms`, `salvage` | `ok` (the round's own reply is `error yielded`); `salvage: true` gets `error unsupported` |
+| `abandon` | round, reason, `grace_ms` (the grace period `g` before SIGTERM, not the time to SIGKILL; see "Timing"), `salvage` | `ok` (the round's own reply is `error yielded`); `salvage: true` gets `error unsupported` |
 | `eval` | checkpoint, held-out set, limit | `ok`: loss, tokens. Coordinator use; reserved |
 | `close` | nothing | `ok`, then the process exits 0 |
 
@@ -789,7 +794,7 @@ Rules the trainer enforces on every round:
   round, so a restarted session picks them up when the next `checkpoint.root` continues the same lineage.
   `reset_optimizer` is set by the driver after a rollback or a missed round; the trainer also resets after an
   abandoned round and reports it. After a rollback, residual and moments are dropped.
-- **Round start.** The trainer refuses `round` before `open` is done, and `abandon` is accepted from the moment the
+- **Round start.** The trainer refuses `round` before `open` is done with `error bad_input` (the session stays open), and `abandon` is accepted from the moment the
   signal handler and the stdin reader are installed (`hello`'s reply is sent only after that).
 
 ### Deltas and the codec
@@ -860,17 +865,22 @@ or version it does not implement; a change is wire-incompatible and bumps `versi
 1. `x = Δ + e` with the worker's error-feedback residual `e` (fp32). **If any element of `x` is not finite the round
    fails (`non_finite`) before the residual is touched or written.**
 2. **Clip.** If the global L2 norm of `x` exceeds `clip_norm` (an absolute number the coordinator puts in the round
-   request), scale `x` down to it. The norm before clipping is `norm.pre_clip`. The clipped-off part is discarded, not
+   request), scale `x` down to it. The norm is an fp64 sum of squares over every element of `x` in tensor-table and
+   element order, **raw tensors included**. The clip factor `c = clip_norm / norm.pre_clip` is computed in fp64 and
+   rounded half-even to f32 once; every element (raw tensors too) becomes `x × c` in f32. The norm before clipping is `norm.pre_clip`. The clipped-off part is discarded, not
    carried into the residual, or the bound would be defeated. `clip_norm` is the worker-side bound; the coordinator
    rejects a delta whose `pre_clip` exceeds a larger bound `reject_norm ≥ clip_norm`.
-3. **Quantise** per block of 256 values of the flattened tensor: scale `s = absmax / 127` in f32, `q = round-half-even(x / s)`
-   clamped to **−127..127**. **A block whose absmax is 0 (or whose `s` would underflow to 0) has `s = 0` and all
+3. **Quantise** per block of 256 values of the flattened tensor: scale `s = absmax / 127`, the f32 nearest the exact
+   quotient (round-half-even; dividing the f32 `absmax` in f32, or in fp64 and rounding once to f32, gives the same
+   bits), and `q = round-half-even(x / s)` with `x / s` computed in **f32**, clamped to **−127..127**. **A block whose absmax is 0 (or whose `s` would underflow to 0) has `s = 0` and all
    `q = 0`. The final block of a tensor may be short (`numel mod 256` values) and takes its own scale from only its
-   own values; no padding is stored.** Tensors under 65 536 values (norms, biases) are sent raw in **f32** (not f16).
+   own values; no padding is stored.** Tensors under 65 536 values (norms, biases) are sent raw in **f32** (not f16), after the clip, and keep **no
+   residual** (their `e` is always 0).
    Overhead is 4 bytes per 256 values, 1.6 percent.
 4. **Residual.** `e' = x_clipped − dequant(quant(x_clipped))`, committed or rolled back by `prev.accepted`.
 5. **Decode** is `q × s` in fp32, exact in IEEE arithmetic, so every aggregator and auditor gets the same numbers.
-   Every decoder (coordinator, auditor, trainer) **rejects**: a non-finite scale; a negative scale; `s = 0` with any
+   Every decoder (coordinator, auditor, trainer) **rejects**: a non-finite scale; a scale whose sign bit is set,
+   **including −0.0** (encoders write +0.0); `s = 0` with any
    `q ≠ 0`; any `q = −128`; a scale count other than `ceil(numel / 256)` or a `q` count other than `numel`; a tensor
    whose name, shape or dtype is not in the tensor table; a safetensors header over the cap or a file whose size is not
    what the table implies. Rejection is a hard error, never a clamp.
@@ -1035,9 +1045,14 @@ artifact_sha256 = "<sha256 of the signed artifact>"
 artifact_signer = "ed25519:<public key>"
 work_dir = "/var/lib/ymir/train"
 trusted_signers = ["ed25519:<public key>"]   # recipe-signer keys this node trusts
-sandbox = "bwrap"               # "bwrap", "user" or "off" (an explicit owner override, see below)
+sandbox = "bwrap"               # "bwrap" or "user"; an owner "off" switch is undecided (see below)
 env = { }                       # extra variables for the trainer; the rest of the environment is not passed
 ```
+
+**Signer key text.** `artifact_signer` and every `trusted_signers` entry is `ed25519:` followed by the 32-byte
+Ed25519 public key as **64 lowercase hex digits**; anything else is a config error. The layout of the signed files
+(how the signature and the sequence number attach to the artifact and to `recipes.json`) is provisional and is fixed
+with the shared trainer's first release.
 
 - **A node setting only.** `windows`, `reclaim` and the rest above are set by the owner in `node.toml`. They are
   **reported to the coordinator in the node's join hardware profile** (`lend: {enabled, windows, reclaim, sandbox}`,
@@ -1097,7 +1112,9 @@ micro-batch**, so all ranks stop at the same boundary and none is left waiting i
 **Signal safety.** The supervisor spawns the trainer with **SIGUSR1 ignored** (an ignored signal stays ignored across
 `exec`), and the trainer installs its handler (which only sets the flag) before it imports torch and before it
 answers `hello`. A SIGUSR1 sent early is therefore harmless instead of killing a process whose default action is to
-terminate. The supervisor sends `abandon` or SIGUSR1 only after `hello`'s reply.
+terminate. The supervisor sends `abandon` or SIGUSR1 only after `hello`'s reply. **Before `hello` has replied** no round can be
+running and the handlers may not be installed yet, so a supervisor that must take the GPU back sends neither, skips
+SIGTERM and goes **straight to SIGKILL** (to the trainer and to the sandbox's init).
 
 **Timing**, from the moment the supervisor decides (t0). The grace `g` is `max(5 s, 2 × median micro-batch ms)`, at
 most 30 s:
@@ -1107,7 +1124,7 @@ t0        {"op":"abandon","round":5,"reason":"serving","grace_ms":g} on stdin, a
           trainer: stops at the next micro-batch boundary (all ranks together), writes nothing,
                    replies to the round with {"error":{"code":"yielded","retryable":true,"steps_done":k}},
                    replies ok to abandon, closes CUDA, exits 75 (EX_TEMPFAIL)        typical: one micro-batch + under 2 s
-t0 + g    still running: SIGTERM
+t0 + g    still running: SIGTERM to the trainer's host pid only (not to the sandbox's init)
 t0 + g + 10 s   still running: SIGKILL to the trainer and to the sandbox's init (the existing CANCEL_GRACE)
 exit      wait for the process; then confirm the GPU is free (below); then Supervisor::release(holder);
           the lock file is dropped; engines load on the next request
@@ -1123,6 +1140,12 @@ GB10 node lists CUDA contexts from a child PID namespace there at all is tested 
 check is trusted. If the process is still alive after SIGKILL, ymird keeps the
 reservation, marks the lend faulted (an alert, a one-hour cooldown, no lending until the owner clears it) and does
 not release into a GPU it cannot trust.
+
+This order is **canonical for both supervisors**: the `abandon` line and SIGUSR1 at t0, SIGTERM to the trainer at
+t0 + g, SIGKILL to the trainer and the sandbox's init at t0 + g + 10 s; no step is skipped once `hello` has replied.
+`grace_ms` in the `abandon` line is `g` itself, the grace before SIGTERM, not the total time until SIGKILL. With
+`--as-pid-1` the trainer is the init, so SIGTERM reaches it through its own handler. `steps_done` in the `yielded`
+error is the number of optimizer steps the round completed; it is optional and a missing value means 0.
 
 Worst case from t0 to released is `g + 10 s + 5 s`: 20 s at the default grace, 45 s at the largest. Windows has no
 signals: the `abandon` line is the request and the grace ends in terminating the process (Windows workers are out of
@@ -1140,7 +1163,9 @@ stdout carries a line that is not valid protocol JSON; or the work directory out
   `--ro-bind`, the **work directory the only read-write bind**, `$HOME`, `/run`, `/tmp` of the host and every
   socket directory **not bound** (a fresh `tmpfs` for `/tmp`), and a scrubbed environment (only `PATH`, `HOME=/work`
   and `[train.torch] env`; `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `PYTHONNOUSERSITE=1`). The PID namespace
-  hides ymird, the driver and everything else.
+  hides ymird, the driver and everything else. bwrap starts the trainer with `--chdir` set to the work directory and
+  sets `PWD` to that directory itself; `PWD` is expected and allowed, and a trainer must not depend on any variable
+  not listed here.
 - **If the sandbox cannot start, the lend is refused**; there is no weaker fallback ("offline variables only" is not
   one). On distributions where AppArmor restricts unprivileged user namespaces (Ubuntu 24.04 and later, and the GB10
   nodes), `bwrap` fails: on a GB10 node it stops bringing up loopback (`RTM_NEWADDR` refused) in a user namespace
@@ -1157,8 +1182,11 @@ stdout carries a line that is not valid protocol JSON; or the work directory out
     unit) or a socketpair passed in, built so that ymird's death still gives the trainer end of file; there is no
     `--die-with-parent`, so that end of file is the only death signal; and with `ProtectHome=yes` the venv and the work
     directory must live outside any home (for example under `/var/lib/ymir-train`), which changes the paths above.
-- `sandbox = "off"` in `node.toml` is an **explicit owner override**. It is logged, shown in `ymirctl train status`,
-  reported in the join profile as unsandboxed, and cannot be set by a job, an invitation or the driver.
+- **There is no unsandboxed mode.** Without a working sandbox (`bwrap`, or the account of option (b)) the lend is
+  refused. Whether the owner gets an explicit `sandbox = "off"` switch is **undecided** (the project lead's call, see
+  "Open questions"); until it is decided no supervisor offers one. If it is ever added it is a node setting only,
+  logged, shown in `ymirctl train status`, reported in the join profile as unsandboxed, and never settable by a job,
+  an invitation or the driver.
 
 ### Job record and lease
 
@@ -1264,22 +1292,26 @@ shows.
 
 ### Failures and exit codes
 
-Every failure with a reply carries `{"error":{"code","message","retryable"}}` before the process exits.
+Every failure with a reply carries `{"error":{"code","message","retryable"}}`. **Only the errors marked "yes" under
+"Ends the session" end the process**, with the exit code shown, after the reply: `stale_term`, `device`, `disk`,
+`internal`, `yielded`, and `unsupported` when it answers a `hello` for another protocol version. Every other error
+answers its one request and the session stays open for the next request; its exit code is used only by a one-shot
+program (`aggregate`, a mock) that stops on it.
 
-| Exit | `error.code` | Meaning | Handling |
-|---|---|---|---|
-| 0 | n/a | After `close`; or a one-shot program that finished | Success |
-| 10 | `refused` | This node cannot run it: recipe, architecture, dtype or build unsupported, or the model does not fit | Not retried here; the driver tells the coordinator |
-| 11 | `bad_input` | A file fails its hash, tensor table or header cap, is a symlink, or is malformed | Driver re-fetches (up to 3 times); then the round fails for this worker |
-| 12 | `non_finite` | Loss, gradients or `x` not finite beyond the recipe's skip budget | The round is lost; counted against the worker; no delta; residual untouched |
-| 13 | `stale_term` | A round with a term below one already seen | Not retried; the driver resynchronises |
-| 14 | `unsupported` | A field or op this build does not implement (for example `salvage: true`) | Not retried |
-| 20 | `oom` | CUDA out of memory | Retried once with half the micro-batch (`grad_accum` doubled); the retry is recorded in `delta.json`; then `refused`-like |
-| 21 | `device` | CUDA or driver error, device lost, ECC | Lend faulted; cooldown; owner alerted |
-| 30 | `disk` | No space in the work directory | Round fails; the supervisor cleans old rounds |
-| 70 | `internal` | An unhandled exception (traceback on stderr) | One retry on a fresh process; then the job's attempt is spent |
-| 75 | `yielded` | The round was given up on `abandon` | Not a failure: no attempt spent |
-| 137, 143 | n/a | Killed (SIGKILL, SIGTERM) by the supervisor | `yielded` when an `abandon` was sent, else `internal` |
+| Exit | `error.code` | Ends the session | Meaning | Handling |
+|---|---|---|---|---|
+| 0 | n/a | after `close` | After `close`; or a one-shot program that finished | Success |
+| 10 | `refused` | no | This node cannot run it: recipe, architecture, dtype or build unsupported, or the model does not fit | Not retried here; the driver tells the coordinator |
+| 11 | `bad_input` | no | A file fails its hash, tensor table or header cap, is a symlink, or is malformed; or a request is out of order (a `round` before `open` is done) | Driver re-fetches (up to 3 times); then the round fails for this worker. Out of order is a driver bug: not re-fetched |
+| 12 | `non_finite` | no | Loss, gradients or `x` not finite beyond the recipe's skip budget | The round is lost; counted against the worker; no delta; residual untouched |
+| 13 | `stale_term` | yes | A round with a term below one already seen | Not retried; the driver resynchronises |
+| 14 | `unsupported` | only for `hello` | An unknown field in a request, an op or value this build does not implement (for example `salvage: true`), or a `hello` for another protocol version | Not retried |
+| 20 | `oom` | no | CUDA out of memory | Retried once with half the micro-batch (`grad_accum` doubled); the retry is recorded in `delta.json`; then `refused`-like |
+| 21 | `device` | yes | CUDA or driver error, device lost, ECC (the CUDA context cannot be trusted afterwards) | Lend faulted; cooldown; owner alerted |
+| 30 | `disk` | yes | No space in the work directory | Round fails; the supervisor cleans old rounds |
+| 70 | `internal` | yes | An unhandled exception (traceback on stderr) | One retry on a fresh process; then the job's attempt is spent |
+| 75 | `yielded` | yes | The round was given up on `abandon`; carries `steps_done` (optional, missing means 0) | Not a failure: no attempt spent |
+| 137, 143 | n/a | yes | Killed (SIGKILL, SIGTERM) by the supervisor | `yielded` when an `abandon` was sent, else `internal` |
 
 Exits 70 and 75 are `EX_SOFTWARE` and `EX_TEMPFAIL` from `sysexits.h`. The others are this protocol's own and stay clear
 of sysexits (64 to 78) and of the shell's 126 to 165.
@@ -1371,6 +1403,8 @@ shape, data packing, the phase 1 lease and `converted_from`); the answers are fo
 3. **The GB10 wheel set.** Confirm the exact wheel set (torch, `nvidia-*`, `triton`, with hashes) of the reported
    run, so the aarch64 lock file is the one that was tested.
 4. **Phase 2 lease proof.** Its format (term, holder, voter signatures) and size under the 64 KiB item cap.
+5. **An owner switch to run without the sandbox.** Undecided (the project lead's call). Until then there is no
+   unsandboxed mode: a node without a working sandbox refuses the lend.
 
 ## Order (confirmed 2026-11-22)
 
