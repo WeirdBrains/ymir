@@ -695,8 +695,8 @@ The record bytes are a UTF-8 JSON object **carried verbatim** (never re-serialis
 exactly those bytes. Required fields: `format` (`"ymir-train-job/1"`), `id` (the job id, sanitised as above),
 `requester` (the Weirdnet user id), `created_ms`, `recipe` `{name, version, sha256}`, `needs` `{gpu_mem_mb, disk_mb}`
 and `payload_sha256` (the hash of the coordinator's own payload, which ymird never reads); other fields are ignored.
-`DOMAIN_JOB` is a fixed ASCII string defined by the coordinator, distinct from the other domain strings, with golden
-vectors in the trainer package.
+`DOMAIN_JOB` is `ymir-train-job-sig/1` (see "Domain strings" under "Checkpoints, lineage and the GGUF bridge"), with
+golden vectors in the trainer package.
 
 **Encodings of `key`, `cert` and `grant`**, as in the weirdnet versions Ymir builds with (`weirdnet-net` 0.8.3,
 `weirdnet-sync` 0.8.7), until weirdnet offers a portable chain (see the asks under "Job record and lease"). base64 is
@@ -712,8 +712,12 @@ the standard alphabet with padding (RFC 4648, section 4).
   is refused.
 - `DeviceGrant.sig` is the user key's signature over `weirdnet-sync/v1/grant\n` followed by `protocol::encode` of the
   tuple `(user_id, peer_id, class, roles, types, issued_at)`, with roles and types sorted and deduplicated. A second
-  implementation that signs grants must reproduce that tuple's CBOR exactly; golden vectors belong with weirdnet's
-  portable chain (asked below).
+  implementation that signs grants must reproduce that tuple's CBOR exactly.
+- **No golden vectors exist yet** for any of this. The tests in weirdnet-net 0.8.3 (`certificates_cards_and_grants`)
+  and weirdnet-sync 0.8.7 (`roster.rs`) sign and then verify with generated keys (fixed seeds in weirdnet-net, random
+  keys in weirdnet-sync) and assert no fixed bytes for a certificate, a revocation, a grant or their CBOR. Until
+  weirdnet publishes vectors (asked below), a second implementation can check itself only against signatures and
+  encodings that weirdnet's own code produced.
 - `key` is the user's public key in libp2p's protobuf encoding. Its user id is the lowercase hex of the first 16 bytes
   of its SHA-256, and it must equal the record's `requester` and the `user_id` of both `cert` and `grant`.
 
@@ -804,6 +808,8 @@ until the shared trainer's first release** (the project lead's decision); nothin
       "params": {
         "inner.lr":        { "type": "number",  "min": 1e-7, "max": 1e-2, "default": 2e-5 },
         "inner.seq_len":   { "type": "integer", "min": 128, "max": 32768, "default": 2048 },
+        "inner.micro_batch": { "type": "integer", "min": 1, "max": 64, "default": 4 },
+        "inner.grad_accum":  { "type": "integer", "min": 1, "max": 1024, "default": 8 },
         "steps.H":         { "type": "integer", "min": 1, "max": 100000 },
         "outer.optimizer": { "type": "string",  "enum": ["nesterov_sgd"], "default": "nesterov_sgd" },
         "lora.rank":       { "type": "integer", "min": 1, "max": 256, "default": 16 }
@@ -815,8 +821,28 @@ until the shared trainer's first release** (the project lead's decision); nothin
 
 `seq` is the signed monotonic sequence number above. `params` keys are dotted paths into the job parameters; a
 parameter is `number`, `integer`, `string`, `boolean` or `array`, with inclusive `min` and `max`, an optional `enum` and
-an optional `default` (no default means required). A parameter not listed is an error. The exact construction of a
-recipe's `sha256` from its `files` and `lock_sha256` is fixed with the first release, with golden vectors.
+an optional `default` (no default means required). A parameter not listed is an error, **including the batching
+parameters**: every recipe lists `inner.micro_batch`, `inner.grad_accum` and `inner.seq_len` with bounds. The
+coordinator fills them in, within those bounds; nothing is allowed implicitly, so a value outside a recipe's tested
+range is refused (`refused`) rather than tried.
+
+**A recipe's `sha256` (provisional).** Pinned in the style of `checkpoint.root`, and provisional, like the payload
+and the signed-file layout, until the shared trainer's first release:
+
+```text
+recipe_sha256 = SHA-256( "ymir-train-recipe/1" || u64(len(name)) || name || u64(version)
+                         || u64(len(files)) || f_1 || … || f_n || lock_sha256 (32 bytes) )
+f = u64(len(path)) || path (UTF-8, `/` separators, relative to the package root, no `..`) || u64(size) || sha256 (32 bytes)
+files sorted bytewise by path
+lock_sha256 = SHA-256( "ymir-train-locks/1" || u64(len(locks)) || l_1 || … || l_n )
+l = u64(len(arch)) || arch (ASCII) || SHA-256 of that architecture's lock file (32 bytes)
+locks sorted bytewise by arch
+u64(x) = x as an unsigned 64-bit integer, 8 bytes, little-endian
+```
+
+Every integer is a little-endian `u64`, and the 32-byte values are raw bytes, not hex. `files` are exactly the
+recipe's code files listed in `recipes.json`. `lock_sha256` covers every architecture's lock, so one recipe hash holds
+for x86_64 and aarch64 workers alike.
 
 | Recipe (v1) | Trains | Data | Delta carries | Merge |
 |---|---|---|---|---|
@@ -862,6 +888,14 @@ recipe's packing, and writes `{shard, tokenizer_sha256, seq_len, recipe, seqs}`.
 A round assigns `seqs = steps × micro_batch × grad_accum` (times the data-parallel ranks when `devices` has more than
 one); the trainer refuses a `round` whose `seqs` does not match that, or whose `offset_seqs + seqs` exceeds what its
 own packing of the shard yields, with `bad_input`.
+
+**The count's `tokenizer_sha256` is checked, not informational.** It is the SHA-256 of the base's tokenizer file that
+the recipe loads (`tokenizer.json`, as listed in the checkpoint's files). A count is valid for a job only when that
+hash equals the base's `base.tokenizer_sha256`, its `recipe` equals the job's `{name, version, sha256}` (packing is
+recipe code) and its `seq_len` equals `inner.seq_len`; the coordinator assigns nothing from a count that fails any of
+these. The trainer hashes the tokenizer it loads at `open`, refuses a base whose hash differs from
+`base.tokenizer_sha256` (`bad_input`), and reports the hash in `delta.json`. So the same shard, tokenizer, recipe and
+`seq_len` always give the same `seqs`, on the coordinator and on every worker.
 
 - **Schedule.** The learning rate is a function of job progress, `p = (round + i / H_assigned) / rounds.target` for
   inner step `i` of a round in which this worker was assigned `H_assigned` steps. A worker whose H was scaled, or that
@@ -998,8 +1032,8 @@ u64(x) = x as an unsigned 64-bit integer, 8 bytes, little-endian
 
 Every integer is a little-endian `u64`: the tensor count, each name's UTF-8 byte length, each dtype's length, the rank
 and every dimension. `dtype` is the tensor's safetensors dtype string in the checkpoint (`F32`, `BF16`, `F16`, …), not
-the delta's encoding; a scalar has rank 0 and no dimensions. `DOMAIN_TABLE` is a fixed ASCII string with no NUL,
-defined by the coordinator and distinct from the checkpoint root's, with golden vectors in the trainer package.
+the delta's encoding; a scalar has rank 0 and no dimensions. `DOMAIN_TABLE` is `ymir-train-tensor-table/1` (see
+"Domain strings" under "Checkpoints, lineage and the GGUF bridge"), with golden vectors in the trainer package.
 
 The driver signs a statement (encoding is the coordinator's; deterministic CBOR is the obvious choice) that binds at
 least: job id, round, **fencing term**, **checkpoint root**, worker identity and device, the delta's content root (below), the
@@ -1008,7 +1042,8 @@ delta only when `term` equals the lease's current term and `checkpoint.root` equ
 
 **The delta's content root** (`delta_root`) is the same construction as `checkpoint.root` (see "Checkpoints, lineage
 and the GGUF bridge") over the files of the round's output directory (every `delta-*.safetensors`, `delta.json`, and
-`norms.json` when present), under its own fixed ASCII domain string defined by the coordinator, with golden vectors.
+`norms.json` when present), with `DOMAIN` = `ymir-train-delta-root/1` in place of the checkpoint root's (see
+"Domain strings"), with golden vectors.
 That bare root, bound by the signed statement, is the content object; Ymir itself never consumes deltas. How the
 driver carries the files to the coordinator is the coordinator's choice: a version of a private per-job, per-worker
 repository is an acceptable carrier when its files give that root, but its version signature does not replace the
@@ -1139,12 +1174,32 @@ length) and each file's size are all encoded as unsigned 64-bit little-endian in
 varints and no other widths.
 
 The manifest's signature, version, timestamps and any other metadata are **excluded**, so the same bytes give the same
-root whoever signed or re-published them. `DOMAIN` is **a fixed ASCII domain string defined by the coordinator**
-(its value is not part of Ymir's design), and the trainer package ships **golden vectors** (entry lists and their
+root whoever signed or re-published them. `DOMAIN` is **`ymir-train-checkpoint-root/1`** (see "Domain strings"
+below), and the trainer package ships **golden vectors** (entry lists and their
 roots) that Ymir's implementation is tested against; the trainer never interprets `root`. The supervisor or driver
 recomputes it from the file list and the trainer checks each file's `sha256` while loading, so a `root` in a signed
 delta is tied to bytes that were verified. `blake3_root` is the file's **content root** in the swarm, carried through
 unverified by the trainer; shards are at most 2 GiB.
+
+**Domain strings.** Every domain string in this protocol is **owned by the protocol, published here, and the same in
+every implementation**, so two implementations compute identical hashes and signatures. Each names the protocol's
+own formats, in the `ymir-train-…/N` family of `ymir-train-delta/1` and `ymir-train-job/1`, and never a coordinator's
+or any other project's name. A domain string is not a secret: it only keeps one hash or signature from being read as
+another. Each is ASCII with no NUL and is followed directly by the hashed bytes, none is a prefix of another, and a
+change of construction bumps the trailing number.
+
+| Domain string | Used in |
+|---|---|
+| `ymir-train-checkpoint-root/1` | `checkpoint.root` |
+| `ymir-train-delta-root/1` | `delta_root` ("Deltas and the codec") |
+| `ymir-train-tensor-table/1` | `tensors.table_sha256` |
+| `ymir-train-job-sig/1` | The job record's signature at `lend` ("The lend socket on the wire") |
+| `ymir-train-recipe/1` | A recipe's `sha256` (provisional, "Recipes and job parameters") |
+| `ymir-train-locks/1` | The build's `lock_sha256` (provisional, same place) |
+
+This replaces the earlier wording that left these strings to the coordinator, which worked with one implementation
+but not with two. The trainer package's golden vectors use these strings. Weirdnet's own strings
+(`weirdnet-node-cert/1`, `weirdnet-node-revoke/1`, `weirdnet-sync/v1/grant`) belong to weirdnet and are unchanged.
 
 **The lineage file is a sibling manifest file, not under the root.** It refers to the checkpoint by its root, so it
 cannot be one of the hashed entries (the hash would be circular); it is signed with the version manifest.
@@ -1435,7 +1490,7 @@ in the record **by hash**, because a record item is capped at 64 KiB.
 | **A portable grant chain**: one encoding of `(user public key, NodeCert, DeviceGrant)` and a public function that verifies it without a roster replica, returning the user id and roles | 1 | A worker of another identity, ymird and the coordinator check the same bytes the same way |
 | **A portable signed job record**: a `JobRecord` export signed by the posting device, carrying that chain | later | So the record at `lend` and the board converge on one format |
 | **A signed roster head**: the user key's signature over the roster's epoch and a digest of its certificates and newest grant per device, with a timestamp, small enough to travel in a round-start statement | 2 | Lets a worker of another identity see that a grant was withdrawn sooner than the 7-day age bound |
-| **Golden vectors for grant signing bytes** (the CBOR of the signed tuple) with the portable chain | 1 | A second implementation must reproduce those bytes exactly to sign grants |
+| **Golden vectors**, none of which exist today: the grant signing bytes (the CBOR of the signed tuple), the certificate and revocation texts, and `protocol::encode` of a `NodeCert` and a `DeviceGrant`, with fixed keys and the expected signatures, shipped with the portable chain | 1 | A second implementation must reproduce those bytes exactly to sign grants |
 
 ### Rollout on the Ymir side
 
