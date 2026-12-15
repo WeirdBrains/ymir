@@ -694,7 +694,9 @@ record_sha256 = SHA-256(record bytes)      # the "job record hash" in the round-
 The record bytes are a UTF-8 JSON object **carried verbatim** (never re-serialised), so the signature and the hash cover
 exactly those bytes. Required fields: `format` (`"ymir-train-job/1"`), `id` (the job id, sanitised as above),
 `requester` (the Weirdnet user id), `created_ms`, `recipe` `{name, version, sha256}`, `needs` `{gpu_mem_mb, disk_mb}`
-and `payload_sha256` (the hash of the coordinator's own payload, which ymird never reads); other fields are ignored.
+`payload_sha256` (the hash of the coordinator's own payload, which ymird never reads) and **`coordinators`**; other
+fields are ignored. `coordinators` is a list of 1 to 8 distinct peer ids, all devices of `requester`: the first is the
+job's coordinator and the rest are its **standbys**, in takeover order. The record's `signer` must be one of them.
 `DOMAIN_JOB` is `ymir-train-job-sig/1` (see "Domain strings" under "Checkpoints, lineage and the GGUF bridge"), with
 golden vectors in the trainer package.
 
@@ -723,7 +725,8 @@ the standard alphabet with padding (RFC 4648, section 4).
 
 ymird checks the record's signature under `signer`; that `cert` verifies under `key` for `signer` and is not revoked;
 that `grant` verifies under `key`, is for `signer`, lists the role `train.coordinator` and is fresh (its `issued_at` at
-most 7 days old, see "Job record and lease"); and that `requester` is in `allow_requesters`.
+most 7 days old, see "Job record and lease"); that `signer` is in the record's `coordinators`; and that `requester`
+is in `allow_requesters`.
 
 **`deadline_ms`** in a `round` is the time from when ymird forwards the round to the trainer until the round's
 deadline. ymird strips it before forwarding (the trainer never sees it) and, when the deadline passes, starts the
@@ -1454,13 +1457,23 @@ checks before it computes a round:
    requester's user key; the newest by `issued_at` wins) lists the role **`train.coordinator`**. A node certificate
    carries no role, so the grant travels beside it. The grant is weirdnet's, not a coordinator-defined format. The
    grant must be **fresh**: its `issued_at` at most **7 days** before the round start (ymird checks the same at `lend`);
+   and the signing device must be **named in the job record's `coordinators`** (the coordinator or a standby). A
+   valid, fresh grant alone is not enough: the user may grant `train.coordinator` to devices that have nothing to do
+   with this job, and the list check is one lookup in a record the worker already holds;
 3. the statement's **term is at least the highest term this node has persisted** for the job (the driver persists
-   `(job, term, round)` before every round);
+   `(job, term, round)` before every round). A round start from a different named device than the last one must
+   carry a **strictly higher** term. How far a standby jumps when it takes over (for example term + 2) is the
+   coordinator's rule, not checked here: workers only require the strictly higher term, and they follow the highest
+   valid term from any named device;
 4. the **checkpoint root matches** the one it will fetch (recomputed from the manifest it verified, see above), and
    the job record hash matches the record it was lent for.
 
-**Known limit of phase 1:** any one of the requester's devices with the grant can sign a round start with a higher
-term, so a **compromised requester device can fence out the real coordinators** (workers follow the highest term).
+**Changing the coordinator list** means a new signed record, so a new `record_sha256`: a worker lent for the old
+record refuses round starts that name the new one, and the driver lends again with the new record.
+
+**Known limit of phase 1:** any **named** coordinator or standby can sign a round start with a higher term, so a
+**compromised named device can fence out the real coordinator** (workers follow the highest term). The list keeps
+this to the devices the job names rather than every device with the grant.
 Phase 1 accepts that inside one user's devices; it is why phase 2 needs a lease proof signed by a voter majority.
 
 **Revocation and freshness across identities.** A worker of another identity cannot read the requester's roster. It
