@@ -552,7 +552,8 @@ swarm, and drives the trainer. *Supervisor*: whatever starts the trainer process
   not device ids. Empty means no job runs.
 - *Dedicated account.* Option (a), an AppArmor profile granting `userns,` to the pinned `bwrap` only, looks
   sufficient: the failure seen on a GB10 node is bwrap bringing up loopback (`RTM_NEWADDR`) in a user namespace
-  without capabilities, which the profile fixes. Option (b), a separate OS user, has gaps (below) and stays second.
+  without capabilities, which the profile fixes. Option (b), a separate OS user, is specified under "The `user`
+  sandbox (option (b)) in detail" and stays second.
 - *GB10 compute apps.* The check runs in ymird, outside the sandbox, so it sees host pids. The **authoritative**
   check is "the sandbox's init is gone (its `pidfd` is readable) and the PID namespace is empty"; `nvidia-smi
   --query-compute-apps` is best effort. Whether a GB10 node lists CUDA contexts of a child PID namespace at all is
@@ -1309,7 +1310,8 @@ the shared trainer's first release**, which fixes it.
   is `external:ID` with the sanitised id, the lock file stores it only as a JSON string, and the work directory is
   named by the SHA-256 of the id, never by the id. No part of a job-supplied string becomes a path or a shell word.
 - **The work directory is capped before anything is fetched.** `lend` carries the job's `Needs.disk_mb`; ymird
-  refuses a job over `max_work_gb` or free space, creates the directory (0700, owned by the trainer's account) and
+  refuses a job over `max_work_gb` or free space, creates the directory (0700, owned by the trainer's account; in the
+  `user` sandbox laid out with ACLs as described there) and
   answers `budget` requests: the driver asks for `bytes` before each fetch and is refused beyond the cap. ymird
   also checks usage while a round runs and ends the session when the cap is exceeded.
 
@@ -1424,16 +1426,137 @@ JSON (all three end the round as `internal`). Two cases are defined exactly:
     `ymir-trainer@.service` (`PrivateNetwork=yes`, `ProtectHome=yes`, `ProtectSystem=strict`, `ReadWritePaths=` the
     work directory, `NoNewPrivileges=yes`, an empty capability set, the NVIDIA devices only) that ymird starts through
     a polkit rule limited to that unit, plus an **nftables rule dropping all egress for that uid**
-    (`meta skuid "ymir-train" drop`) as a second layer under the unit's own network isolation. **Known gaps:** a
-    system service is not ymird's child, so its stdin and stdout must come from `StandardInput=socket` (a socket
-    unit) or a socketpair passed in, built so that ymird's death still gives the trainer end of file; there is no
-    `--die-with-parent`, so that end of file is the only death signal; and with `ProtectHome=yes` the venv and the work
-    directory must live outside any home (for example under `/var/lib/ymir-train`), which changes the paths above.
+    (`meta skuid "ymir-train" drop`) as a second layer under the unit's own network isolation. Stdio, signals, the
+    GPU-free check, the escalation, the work directory and devices are specified under "The `user` sandbox (option
+    (b)) in detail" below; with `ProtectHome=yes` the venv and the work directory live outside any home (under
+    `/var/lib/ymir-train`).
 - **There is no unsandboxed mode and no owner override** (decided by the project lead, 2026-12-15). A node without a
   working sandbox (`bwrap`, or the account of option (b)) **refuses the lend**, and neither the owner, a job, an
   invitation nor the driver can turn the sandbox off: `[train.torch] sandbox` accepts only `"bwrap"` and `"user"`.
   A sandbox-off mode exists **only in test builds and test harnesses** (for example the mock trainer in CI against a
   stub launcher); a release build of ymird has no such mode and no setting that reaches one.
+
+#### The `user` sandbox (option (b)) in detail
+
+`sandbox = "user"` runs the trainer as its own system account under a root-owned systemd service instead of as a
+child of the supervisor. Checked against systemd's own documentation (`systemd.exec`, `systemd.kill`,
+`systemd.resource-control`, `systemd.socket`) and tried as an unprivileged user-manager experiment on a systemd 262
+development box (results below). Everything here is installed once, with root, by the install step; nothing in it is
+set by a job, an invitation or the driver.
+
+**Units.** A socket unit and a template service, installed by the install step:
+
+```ini
+# ymir-trainer.socket
+[Socket]
+ListenStream=/run/ymir-train/trainer.sock
+SocketUser=<node owner>
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+
+# ymir-trainer@.service
+[Service]
+User=ymir-train
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+ExecStart=<venv>/bin/python -m <trainer entry point>
+Restart=no
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+SendSIGKILL=yes
+FinalKillSignal=SIGKILL
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/ymir-train
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+Environment=HOME=/tmp HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONNOUSERSITE=1
+DevicePolicy=closed
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+DeviceAllow=/dev/nvidia0 rw          # one line per GPU the node lends
+PrivatePIDs=yes                      # systemd 257 and later; see "Signals"
+```
+
+plus the egress-drop nftables rule for the account, and a polkit rule (below). A service starts with a clean
+environment, so the variables above and `[train.torch] env` are the trainer's whole environment, as in bwrap mode.
+
+1. **Stdio: a socket unit with `Accept=yes`.** The supervisor connects to `trainer.sock` (mode 0600, the owner's
+   uid, so only the owner's processes can) and systemd starts one `ymir-trainer@….service` instance with that
+   connection as its stdin and stdout. `MaxConnections=1` keeps it to one trainer per node. No start permission is
+   needed, and nothing has to hand file descriptors to systemd. When the supervisor dies the kernel closes its end of
+   the connection and **the trainer reads end of file on stdin**, which ends it as in bwrap mode. (Tried: killing the
+   connecting process with SIGKILL gave the instance end of file at once, and the instance was gone a moment later.)
+   A transient unit given the supervisor's pipe (`systemd-run --pipe`, a `StartTransientUnit` call with the
+   descriptors) also delivers end of file when the supervisor's write end closes (tried too, including after
+   `systemd-run` itself was SIGKILLed), but it needs permission to create transient system units, which is broader
+   than this design wants; the socket unit is the canonical path. There is no `--die-with-parent`, so end of file is
+   the death signal; a supervisor that restarts stops any leftover instance before it releases the reservation.
+2. **Signals.** The supervisor never signals a pid itself (it is another uid, so `kill(2)` would fail anyway). It
+   finds its instance as the only active unit matching `ymir-trainer@*.service` (`MaxConnections=1`; an instance's
+   name embeds a connection number and the connecting process, which is not a stable format to parse) and signals
+   through systemd: `KillUnit` on D-Bus, the same as `systemctl kill --kill-whom=main --signal=SIGUSR1` for the
+   backup abandon signal. `MainPID` (`systemctl show -p MainPID`) is for logs only. Allowed by a **polkit rule**
+   that grants the node owner `org.freedesktop.systemd1.manage-units` only for units matching `ymir-trainer@*.service`
+   and only the `stop` and `kill` verbs. **`PrivatePIDs=yes` on systemd 257 and later**: the trainer is pid 1 of its
+   own namespace and sees only its own processes (tried: a `PrivatePIDs` service saw three processes, its shell as
+   pid 1), so, as with `--as-pid-1`, it installs its own SIGTERM and SIGUSR1 handlers and reaps its children. Signals
+   sent through systemd still reach it. **Fallback on older systemd** (Ubuntu 24.04 ships 255): no PID namespace,
+   and `ProtectProc=invisible` with `ProcSubset=pid` instead, so other users' processes are hidden from the trainer.
+3. **GPU-free check.** Authoritative: **both** the instance is gone or `inactive` / `failed` **and** its cgroup is
+   empty (`cgroup.events` shows `populated 0`, or the cgroup no longer exists). With `KillMode=mixed` systemd only
+   reports the unit stopped once the cgroup is empty, but the supervisor checks the cgroup itself rather than trust
+   one signal. The pids are host pids with or without `PrivatePIDs` (the check runs outside), so the best-effort
+   checks stay as in bwrap mode: NVML `memory.used` back to baseline, and on GB10 none of the pids the supervisor saw
+   in the instance's `cgroup.procs` during the session in `nvidia-smi --query-compute-apps`.
+4. **Escalation.** The supervisor drives the timing; the unit's settings make systemd's part exact:
+   - t0: the `abandon` line on the socket and `KillUnit(main, SIGUSR1)`;
+   - t0 + g: `StopUnit`. With `KillMode=mixed` and `KillSignal=SIGTERM` systemd sends SIGTERM to the **main process
+     only**, matching "SIGTERM to the trainer only";
+   - t0 + g + 10 s: systemd sends `FinalKillSignal=SIGKILL` to every process left in the cgroup
+     (`TimeoutStopSec=10s`, `SendSIGKILL=yes`). If the trainer exits on SIGTERM earlier, systemd SIGKILLs any
+     remaining children at that moment;
+   - immediate SIGKILL (work directory over its cap, or a take-back before `hello`'s reply):
+     `KillUnit(all, SIGKILL)`, i.e. `systemctl kill --kill-whom=all --signal=SIGKILL`.
+
+   Tried with `TimeoutStopSec=3s` and a main process that ignores SIGTERM: the stop took 3.2 s and ended in SIGKILL;
+   a main process that exits on SIGTERM stopped in 18 ms with its child killed; `--kill-whom=all --signal=SIGKILL`
+   left the cgroup empty in 6 ms.
+5. **Work directory: ACLs, no shared group and no copy.** The install step creates `/var/lib/ymir-train/` (root,
+   0755) and `/var/lib/ymir-train/<owner uid>/` owned by the node owner (0750, ACL `u:ymir-train:--x`). The
+   supervisor creates each session directory there (named by the SHA-256 of the job id, as in bwrap mode), owned by
+   the owner, with:
+   - `in/` for everything the driver fetches (checkpoints, data): owner `rwx`; ACL and default ACL
+     `u:ymir-train:r-x`, so the trainer can read and never write what it trains on (tried: files created there get an
+     effective `r--` for the named user);
+   - `out/` and `state/` for what the trainer writes (deltas, `opt-state/`, snapshots): ACL and default ACL
+     `u:ymir-train:rwx` and `u:<owner>:rwx`, so the driver reads deltas and the supervisor deletes old rounds.
+
+   The checkpoint and data paths of protocol 3 point into `in/`, outputs into `out/`; paths stay relative to the
+   session directory on the lend socket, and the trainer sees host paths (there is no `/work` remap). **Accounting
+   is the same as bwrap mode**: usage is the allocated size (`st_blocks`) of every file under the session directory,
+   whoever owns it, walked by the supervisor; `budget` grants cover fetches into `in/`; and anything the supervisor
+   cannot stat (a trainer that removed the owner's access from its own files) counts as over the cap: immediate
+   SIGKILL, `disk`. A project quota on `/var/lib/ymir-train`, where the filesystem has them, is an optional backstop.
+6. **Scope: any supervisor that follows this document**, not only ymird. After the one-time root install the
+   supervisor needs no privilege beyond connecting to the socket as the owner and the polkit `stop` and `kill` verbs
+   on the trainer instances. On a Ymir node the names are `ymir-train`, `ymir-trainer.socket` and
+   `ymir-trainer@.service`; another supervisor's install may use its own names with the same properties. One lender
+   per node either way (`MaxConnections=1` and the reservation).
+7. **Devices: `DevicePolicy=closed` with `DeviceAllow=`, and no `PrivateDevices=yes`.** `PrivateDevices=yes`
+   builds a new `/dev` with only pseudo devices, and `DeviceAllow=` does not put the NVIDIA nodes back. So the host
+   `/dev` stays visible and the eBPF device policy allows exactly `/dev/nvidiactl`, `/dev/nvidia-uvm` and the
+   `/dev/nvidiaN` of each lent GPU, read and write; not `nvidia-uvm-tools` (profiling), not `nvidia-modeset`, and
+   `/dev/nvidia-caps/*` (read) only on MIG systems. Paths, not `char-nvidia`: the `char-…` group names select by
+   major number, and `nvidia`, `nvidiactl` and `nvidia-modeset` share major 195. Path entries need the nodes to exist
+   when the instance starts, and `NoNewPrivileges=yes` stops the setuid `nvidia-modprobe` from creating
+   `nvidia-uvm` on demand, so the install step makes them exist at boot (`nvidia-uvm` loaded and its nodes created,
+   for example by `nvidia-persistenced` or a boot-time `nvidia-modprobe -u -c=0`).
 
 ### Job record and lease
 
