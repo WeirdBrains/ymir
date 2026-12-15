@@ -940,9 +940,14 @@ directory, so a checkpoint is enough to resume the job; for `adapter` it also ho
 
 ```text
 root = SHA-256( DOMAIN || u64(len(entries)) || entry_1 || … || entry_n )
-entry = u32(len(path)) || path (UTF-8, `/` separators, no `..`) || u64(size) || blake3_root (32 bytes) || sha256 (32 bytes)
+entry = u64(len(path)) || path (UTF-8, `/` separators, no `..`) || u64(size) || blake3_root (32 bytes) || sha256 (32 bytes)
 entries sorted bytewise by path; no other manifest field is hashed
+u64(x) = x as an unsigned 64-bit integer, 8 bytes, little-endian
 ```
+
+**Every integer in the root is a little-endian `u64`:** the entry count, each path's length (its UTF-8 byte
+length) and each file's size are all encoded as unsigned 64-bit little-endian integers, 8 bytes each, with no
+varints and no other widths.
 
 The manifest's signature, version, timestamps and any other metadata are **excluded**, so the same bytes give the same
 root whoever signed or re-published them. `DOMAIN` is **a fixed ASCII domain string defined by the coordinator**
