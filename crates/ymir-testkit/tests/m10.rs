@@ -192,7 +192,7 @@ async fn cert_only_links_refusals_and_the_move_off_the_seed() -> Result<()> {
     // What only a seed holder may do is refused there.
     let e = format!("{:#}", ctl(&srv.home, &["pool", "add", "weirdnet-ymir://link/x", "--yes"]).await.unwrap_err());
     assert!(e.contains("cert-only"), "{e}");
-    let e = format!("{:#}", ctl(&srv.home, &["pool", "revoke", "12D3KooWQH96LGJd33JquZXNyrmrs7HAeaeviiFqdwnzwfdmj1VY"]).await.unwrap_err());
+    let e = format!("{:#}", ctl(&srv.home, &["pool", "revoke", "12D3KooWHNvmUnkjo2FGPUNSRp64VzqBJGYx3xWbjzvwe2fGr2eu"]).await.unwrap_err());
     assert!(e.contains("cert-only"), "{e}");
     assert!(ctl(&srv.home, &["pool", "cert-only"]).await.unwrap_err().to_string().contains("already cert-only"));
 

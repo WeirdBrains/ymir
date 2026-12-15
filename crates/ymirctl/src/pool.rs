@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn shared_addresses_are_dialable() {
-        let peer = "12D3KooWQH96LGJd33JquZXNyrmrs7HAeaeviiFqdwnzwfdmj1VY";
+        let peer = "12D3KooWHNvmUnkjo2FGPUNSRp64VzqBJGYx3xWbjzvwe2fGr2eu";
         assert_eq!(dialable("/ip4/192.0.2.7/tcp/4848", peer, false).unwrap(), format!("/ip4/192.0.2.7/tcp/4848/p2p/{peer}"));
         let full = format!("/ip4/192.0.2.7/udp/4848/quic-v1/p2p/{peer}");
         assert_eq!(dialable(&full, peer, false).unwrap(), full);
