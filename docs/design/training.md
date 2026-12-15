@@ -685,7 +685,8 @@ coordinator may still keep the job on a `JobBoard` among the requester's own dev
 
 ```text
 job = { "record": base64(record bytes), "signer": <peer id>, "sig": <Ed25519 signature, 128 lowercase hex digits>,
-        "cert": base64(the signer's NodeCert certificate bytes), "grant": base64(the signer's DeviceGrant) }
+        "key": base64(the requester's user public key, libp2p protobuf encoding),
+        "cert": base64(protocol::encode(the signer's NodeCert)), "grant": base64(protocol::encode(the signer's DeviceGrant)) }
 sig = Ed25519-sign(signer's device key, DOMAIN_JOB || record bytes)
 record_sha256 = SHA-256(record bytes)      # the "job record hash" in the round-start statement
 ```
@@ -695,10 +696,30 @@ exactly those bytes. Required fields: `format` (`"ymir-train-job/1"`), `id` (the
 `requester` (the Weirdnet user id), `created_ms`, `recipe` `{name, version, sha256}`, `needs` `{gpu_mem_mb, disk_mb}`
 and `payload_sha256` (the hash of the coordinator's own payload, which ymird never reads); other fields are ignored.
 `DOMAIN_JOB` is a fixed ASCII string defined by the coordinator, distinct from the other domain strings, with golden
-vectors in the trainer package. `cert` and `grant` are weirdnet's `NodeCert` and `DeviceGrant` in weirdnet's own
-encoding until weirdnet offers a portable chain (see the asks under "Job record and lease"). ymird checks the
-signature, that `cert` is the requester's unrevoked certificate for `signer`, that `grant` is signed by the same user
-key and lists the role `train.coordinator`, and that `requester` is in `allow_requesters`.
+vectors in the trainer package.
+
+**Encodings of `key`, `cert` and `grant`**, as in the weirdnet versions Ymir builds with (`weirdnet-net` 0.8.3,
+`weirdnet-sync` 0.8.7), until weirdnet offers a portable chain (see the asks under "Job record and lease"). base64 is
+the standard alphabet with padding (RFC 4648, section 4).
+
+- `cert` and `grant` are **`weirdnet_sync::protocol::encode` of the whole struct**: weirdnet-net's `NodeCert` and
+  weirdnet-sync's `DeviceGrant`, as CBOR through `cbor4ii`'s serde support, the same bytes these structs have inside a
+  synced roster. ymird reads them with `protocol::decode`. The CBOR need not be canonical, because no signature covers
+  it; the signatures cover the texts below.
+- `NodeCert.cert` is the user key's signature over the UTF-8 text `weirdnet-node-cert/1\n<user_id>\n<peer_id>\n<issued_at>`
+  (the `WEIRDNET` profile's certificate domain, `issued_at` in decimal milliseconds). `label` is not signed. A revoked
+  certificate (`revoked_at` and `revocation` set, the latter a signature over `weirdnet-node-revoke/1\n<user_id>\n<peer_id>\n<revoked_at>`)
+  is refused.
+- `DeviceGrant.sig` is the user key's signature over `weirdnet-sync/v1/grant\n` followed by `protocol::encode` of the
+  tuple `(user_id, peer_id, class, roles, types, issued_at)`, with roles and types sorted and deduplicated. A second
+  implementation that signs grants must reproduce that tuple's CBOR exactly; golden vectors belong with weirdnet's
+  portable chain (asked below).
+- `key` is the user's public key in libp2p's protobuf encoding. Its user id is the lowercase hex of the first 16 bytes
+  of its SHA-256, and it must equal the record's `requester` and the `user_id` of both `cert` and `grant`.
+
+ymird checks the record's signature under `signer`; that `cert` verifies under `key` for `signer` and is not revoked;
+that `grant` verifies under `key`, is for `signer`, lists the role `train.coordinator` and is fresh (its `issued_at` at
+most 7 days old, see "Job record and lease"); and that `requester` is in `allow_requesters`.
 
 **`deadline_ms`** in a `round` is the time from when ymird forwards the round to the trainer until the round's
 deadline. ymird strips it before forwarding (the trainer never sees it) and, when the deadline passes, starts the
@@ -759,6 +780,44 @@ JSONL, Parquet or safetensors; `torch.load` is not used on job input), and model
 built-in classes **on the recipe's list, which is limited to the architectures the Ymir converter's name map covers**
 (see "The GGUF bridge"): a recipe never trains something Ymir could not serve.
 
+**`recipes.json` payload (provisional).** The payload below and the signed-file layout around it **stay provisional
+until the shared trainer's first release** (the project lead's decision); nothing here is final.
+
+```json
+{
+  "format": "ymir-trainer-recipes/1",
+  "seq": 7,
+  "build": "trainer-0.1.0",
+  "protocol": 3,
+  "lock_sha256": "<the build's lock hash, covering every per-architecture lock>",
+  "locks": [ { "arch": "x86_64", "sha256": "…" }, { "arch": "aarch64", "sha256": "…" } ],
+  "codecs": [ { "name": "raw", "version": 1 }, { "name": "int8-ef", "version": 1 } ],
+  "recipes": [
+    {
+      "name": "adapter", "version": 1, "sha256": "<recipe files + lock_sha256>",
+      "files": [ { "path": "recipes/adapter.py", "sha256": "…" } ],
+      "architectures": ["llama", "qwen2"],
+      "data_formats": ["chat-jsonl", "chat-parquet"],
+      "trains": "lora_b",
+      "delta": { "codecs": [ { "name": "raw", "version": 1 } ] },
+      "merge": { "mean": "weighted", "outer": "nesterov_sgd" },
+      "params": {
+        "inner.lr":        { "type": "number",  "min": 1e-7, "max": 1e-2, "default": 2e-5 },
+        "inner.seq_len":   { "type": "integer", "min": 128, "max": 32768, "default": 2048 },
+        "steps.H":         { "type": "integer", "min": 1, "max": 100000 },
+        "outer.optimizer": { "type": "string",  "enum": ["nesterov_sgd"], "default": "nesterov_sgd" },
+        "lora.rank":       { "type": "integer", "min": 1, "max": 256, "default": 16 }
+      }
+    }
+  ]
+}
+```
+
+`seq` is the signed monotonic sequence number above. `params` keys are dotted paths into the job parameters; a
+parameter is `number`, `integer`, `string`, `boolean` or `array`, with inclusive `min` and `max`, an optional `enum` and
+an optional `default` (no default means required). A parameter not listed is an error. The exact construction of a
+recipe's `sha256` from its `files` and `lock_sha256` is fixed with the first release, with golden vectors.
+
 | Recipe (v1) | Trains | Data | Delta carries | Merge |
 |---|---|---|---|---|
 | `full-ft` | Every parameter | Chat JSONL, rendered with the base's chat template (jinja2, sandboxed), packed to fixed-length sequences, loss on assistant tokens | All parameter changes, int8 with error feedback | Weighted mean, Nesterov outer step |
@@ -791,10 +850,18 @@ licences) is the coordinator's and does not reach the trainer.
 **Data.** The **recipe owns tokenizing and packing**: the coordinator hands over raw records, never token ids.
 `data.format` is one of `chat-jsonl`, `chat-parquet`, `text-jsonl` and `text-parquet` (Parquet read with a
 pinned reader, columns named by the recipe); anything else the coordinator converts before the round. Shards count
-**sequences**, not records or bytes: a round's assignment is a shard plus `offset_seqs` and `seqs` (the cursor in
-`delta.json`), and packing is **deterministic given (shard, seed, tokenizer hash)**, so an auditor or a standby
+**sequences**, not records or bytes: a round's assignment is a shard plus `offset_seqs` and `seqs`, carried in the
+`round` request's `data` object and reported back as the cursor in `delta.json`, and packing is **deterministic given (shard, seed, tokenizer hash)**, so an auditor or a standby
 reproduces the exact sequences. The tokenizer's hash is part of the base (`base.tokenizer_sha256`) and is reported
 in `delta.json`.
+
+**How many sequences a shard holds.** The coordinator counts them with the trainer package's one-shot `count` entry
+point (like `aggregate`, not a session, run by the coordinator): it reads a shard and the base's tokenizer, applies the
+recipe's packing, and writes `{shard, tokenizer_sha256, seq_len, recipe, seqs}`. The count does not depend on the seed
+(the seed only orders sequences), so one count per shard, tokenizer, `seq_len` and recipe version serves every round.
+A round assigns `seqs = steps × micro_batch × grad_accum` (times the data-parallel ranks when `devices` has more than
+one); the trainer refuses a `round` whose `seqs` does not match that, or whose `offset_seqs + seqs` exceeds what its
+own packing of the shard yields, with `bad_input`.
 
 - **Schedule.** The learning rate is a function of job progress, `p = (round + i / H_assigned) / rounds.target` for
   inner step `i` of a round in which this worker was assigned `H_assigned` steps. A worker whose H was scaled, or that
@@ -802,6 +869,12 @@ in `delta.json`.
 - **Steps are the unit of work.** An inner step is one optimizer step over `micro_batch × grad_accum × seq_len` tokens,
   a constant of the recipe and parameters (data is packed to fixed lengths), so `tokens = steps × tokens_per_step` is
   not something a worker gets to choose.
+- **Who sets step counts and failure limits.** The **recipe** only bounds the parameters in its schema. The **job**
+  sets `steps.H`, `steps.min` and `steps.max` (trainer parameters) and, in the coordinator's own payload (not a
+  trainer parameter), the limit on consecutive rounds that publish no checkpoint (`max_unpublished_rounds`, 3 by
+  default). The **coordinator** applies both: it scales each worker's steps per round from its measured `step_ms`
+  (speed-based scaling, within `[steps.min, steps.max]`, passed as the round's `steps`) and fails the job when the
+  limit is reached. Neither is recipe code, and the trainer only sees the resulting `steps`.
 - **Outer step.** Defaults from the DiLoCo paper (outer learning rate 0.7, Nesterov momentum 0.9), starting points to
   be measured in the first pools. It runs on the coordinator (see "Aggregation").
 - **Dtype.** Compute in `dtype.compute` with fp32 master weights for `full-ft` and `continued`; `adapter` keeps B in
@@ -827,7 +900,7 @@ are ignored. A `hello` whose `protocol` is not 3 gets `error unsupported` and th
 | `hello` | `protocol: 3` | `ok`: engine, build, lock hash, torch, CUDA, Python, recipes, codecs, dtypes, devices, flags, `salvage: false` |
 | `estimate` | recipe, parameters, base summary, devices | `ok`: `gpu_mem_mb`, `disk_mb`, `step_ms`, or `error refused` |
 | `open` | job id, recipe, parameters, base files (path, size, sha256), root, tensor table, work directory, devices, seed | `ok`: parameter counts, memory; or `error` |
-| `round` | round, term, checkpoint (directory, root, files with sha256), data shard, steps, progress offset, `clip_norm`, `prev`, `reset_optimizer`, `snapshot_every`, output directory | `ok`: the delta's directory and report hash; or `error` |
+| `round` | round, term, checkpoint (directory, root, files with sha256), data (directory, files, `shard`, `offset_seqs`, `seqs`, `seed`), steps, progress offset, `clip_norm`, `prev`, `reset_optimizer`, `snapshot_every`, output directory | `ok`: the delta's directory and report hash; or `error` |
 | `abandon` | round, reason, `grace_ms` (the grace period `g` before SIGTERM, not the time to SIGKILL; see "Timing"), `salvage` | `ok` (the round's own reply is `error yielded`); `salvage: true` gets `error unsupported` |
 | `eval` | checkpoint, held-out set, limit | `ok`: loss, tokens. Coordinator use; reserved |
 | `close` | nothing | `ok`, then the process exits 0 |
@@ -837,7 +910,7 @@ are ignored. A `hello` whose `protocol` is not 3 gets `error unsupported` and th
 <- {"id":0,"ok":{"protocol":3,"engine":"pytorch","build":"trainer-0.1.0","lock_sha256":"…","torch":"2.11.0+cu128",
     "recipes":[{"name":"adapter","version":1,"sha256":"…"}],"codecs":[{"name":"raw","version":1},{"name":"int8-ef","version":1}],
     "dtypes":["bf16","fp16","fp32"],"devices":[{"index":0,"name":"…","cc":"8.6","mem_mb":12288}],"deterministic":true,"salvage":false}}
--> {"id":2,"op":"round","round":5,"term":3,"checkpoint":{"dir":"/w/ckpt-5","root":"…","files":[…]},"data":{"dir":"/w/data","files":[…],"shard":"w2/r5","seed":4417},
+-> {"id":2,"op":"round","round":5,"term":3,"checkpoint":{"dir":"/w/ckpt-5","root":"…","files":[…]},"data":{"dir":"/w/data","files":[…],"shard":"w2/r5","offset_seqs":1600,"seqs":1600,"seed":4417},
     "steps":200,"progress":0.25,"clip_norm":null,"prev":{"round":4,"accepted":true},"reset_optimizer":false,"out":"/w/out-5"}
 <- {"id":2,"progress":{"phase":"train","step":37,"steps":200,"loss":2.31,"lr":1.9e-5,"grad_norm":0.8,"tokens":151552,"tok_s":9120,"step_ms":410,"mem_mb":{"used":7100,"peak":7400}}}
 <- {"id":2,"ok":{"delta":"/w/out-5","report":"delta.json","report_sha256":"…"}}
@@ -929,9 +1002,17 @@ the delta's encoding; a scalar has rank 0 and no dimensions. `DOMAIN_TABLE` is a
 defined by the coordinator and distinct from the checkpoint root's, with golden vectors in the trainer package.
 
 The driver signs a statement (encoding is the coordinator's; deterministic CBOR is the obvious choice) that binds at
-least: job id, round, **fencing term**, **checkpoint root**, worker identity and device, the delta's content root, the
+least: job id, round, **fencing term**, **checkpoint root**, worker identity and device, the delta's content root (below), the
 sha256 of `delta.json`, `steps`, `dtype`, `optimizer`, `codec` and the tensor-table hash. The coordinator accepts a
 delta only when `term` equals the lease's current term and `checkpoint.root` equals the round's root.
+
+**The delta's content root** (`delta_root`) is the same construction as `checkpoint.root` (see "Checkpoints, lineage
+and the GGUF bridge") over the files of the round's output directory (every `delta-*.safetensors`, `delta.json`, and
+`norms.json` when present), under its own fixed ASCII domain string defined by the coordinator, with golden vectors.
+That bare root, bound by the signed statement, is the content object; Ymir itself never consumes deltas. How the
+driver carries the files to the coordinator is the coordinator's choice: a version of a private per-job, per-worker
+repository is an acceptable carrier when its files give that root, but its version signature does not replace the
+signed statement, and the coordinator checks `delta_root` and `delta.json`'s sha256 whatever the carrier.
 
 **Self-reported fields are not trusted for weight.** The coordinator weights a delta by `assigned steps × tokens
 per step` (both recipe constants, never the worker's `tokens.claimed`; this measures assigned compute, padding
@@ -1316,7 +1397,8 @@ checks before it computes a round:
    `NodeCert` has no expiry today (see the asks below); until it has, "unexpired" is not checked;
 2. the signing device holds the **training grant**: its `DeviceGrant` (weirdnet-sync's roster grant, signed by the
    requester's user key; the newest by `issued_at` wins) lists the role **`train.coordinator`**. A node certificate
-   carries no role, so the grant travels beside it. The grant is weirdnet's, not a coordinator-defined format;
+   carries no role, so the grant travels beside it. The grant is weirdnet's, not a coordinator-defined format. The
+   grant must be **fresh**: its `issued_at` at most **7 days** before the round start (ymird checks the same at `lend`);
 3. the statement's **term is at least the highest term this node has persisted** for the job (the driver persists
    `(job, term, round)` before every round);
 4. the **checkpoint root matches** the one it will fetch (recomputed from the manifest it verified, see above), and
@@ -1325,6 +1407,16 @@ checks before it computes a round:
 **Known limit of phase 1:** any one of the requester's devices with the grant can sign a round start with a higher
 term, so a **compromised requester device can fence out the real coordinators** (workers follow the highest term).
 Phase 1 accepts that inside one user's devices; it is why phase 2 needs a lease proof signed by a voter majority.
+
+**Revocation and freshness across identities.** A worker of another identity cannot read the requester's roster. It
+sees a revoked certificate (the revocation is signed and travels with the certificate and the user's card), but it
+cannot see that a grant was withdrawn, because a grant is withdrawn by a newer grant without the role. There is no
+revocation proof to carry (absence of a newer grant cannot be proven), and weirdnet has no signed roster head yet. So
+**the bound is grant age**: a `train.coordinator` grant counts only while its signed `issued_at` is at most 7 days old,
+and the requester's full device re-issues it before then. A withdrawn grant therefore stops working within 7 days at
+most. A coordinator's own 7-day membership term is consistent with this but is not the check: workers and ymird check
+the signed `issued_at`. When weirdnet adds grant expiry, a `train.coordinator` grant must carry an `expires_at` no
+later than `issued_at` + 7 days, and the age rule stays as the fallback for grants without one.
 
 **Phase 2: cross-identity voting**, where voters come from several identities: an **odd** number of voters, **at least
 three**, named by the pool's membership, with the lease proof below. Large items (checkpoint manifests, round logs) go
@@ -1342,6 +1434,8 @@ in the record **by hash**, because a record item is capped at 64 KiB.
 | **Grant expiry**: an optional `expires_at` on `DeviceGrant`, inside its signing bytes and versioned so existing grants still verify (and later on `NodeCert`) | 1 | "Unexpired" in the checks above needs it; until then a grant lasts until it is replaced or the certificate is revoked |
 | **A portable grant chain**: one encoding of `(user public key, NodeCert, DeviceGrant)` and a public function that verifies it without a roster replica, returning the user id and roles | 1 | A worker of another identity, ymird and the coordinator check the same bytes the same way |
 | **A portable signed job record**: a `JobRecord` export signed by the posting device, carrying that chain | later | So the record at `lend` and the board converge on one format |
+| **A signed roster head**: the user key's signature over the roster's epoch and a digest of its certificates and newest grant per device, with a timestamp, small enough to travel in a round-start statement | 2 | Lets a worker of another identity see that a grant was withdrawn sooner than the 7-day age bound |
+| **Golden vectors for grant signing bytes** (the CBOR of the signed tuple) with the portable chain | 1 | A second implementation must reproduce those bytes exactly to sign grants |
 
 ### Rollout on the Ymir side
 
