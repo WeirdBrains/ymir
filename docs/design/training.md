@@ -1143,14 +1143,14 @@ artifact_sha256 = "<sha256 of the signed artifact>"
 artifact_signer = "ed25519:<public key>"
 work_dir = "/var/lib/ymir/train"
 trusted_signers = ["ed25519:<public key>"]   # recipe-signer keys this node trusts
-sandbox = "bwrap"               # "bwrap" or "user"; an owner "off" switch is undecided (see below)
+sandbox = "bwrap"               # "bwrap" or "user"; there is no "off" (a sandbox-off mode exists only in test builds)
 env = { }                       # extra variables for the trainer; the rest of the environment is not passed
 ```
 
 **Signer key text.** `artifact_signer` and every `trusted_signers` entry is `ed25519:` followed by the 32-byte
 Ed25519 public key as **64 lowercase hex digits**; anything else is a config error. The layout of the signed files
-(how the signature and the sequence number attach to the artifact and to `recipes.json`) is provisional and is fixed
-with the shared trainer's first release.
+(how the signature and the sequence number attach to the artifact and to `recipes.json`) **stays provisional until
+the shared trainer's first release**, which fixes it.
 
 - **A node setting only.** `windows`, `reclaim` and the rest above are set by the owner in `node.toml`. They are
   **reported to the coordinator in the node's join hardware profile** (`lend: {enabled, windows, reclaim, sandbox}`,
@@ -1240,7 +1240,9 @@ reservation, marks the lend faulted (an alert, a one-hour cooldown, no lending u
 not release into a GPU it cannot trust.
 
 This order is **canonical for both supervisors**: the `abandon` line and SIGUSR1 at t0, SIGTERM to the trainer at
-t0 + g, SIGKILL to the trainer and the sandbox's init at t0 + g + 10 s; no step is skipped once `hello` has replied.
+t0 + g, SIGKILL to the trainer and the sandbox's init at t0 + g + 10 s; no step is skipped once `hello` has replied. **The SIGTERM step is kept**: a supervisor
+may not go from the `abandon` straight to SIGKILL (the only exception is a take-back before `hello`'s reply, see
+"Signal safety" above).
 `grace_ms` in the `abandon` line is `g` itself, the grace before SIGTERM, not the total time until SIGKILL. With
 `--as-pid-1` the trainer is the init, so SIGTERM reaches it through its own handler. `steps_done` in the `yielded`
 error is the number of optimizer steps the round completed; it is optional and a missing value means 0.
@@ -1288,11 +1290,11 @@ JSON (all three end the round as `internal`). Two cases are defined exactly:
     unit) or a socketpair passed in, built so that ymird's death still gives the trainer end of file; there is no
     `--die-with-parent`, so that end of file is the only death signal; and with `ProtectHome=yes` the venv and the work
     directory must live outside any home (for example under `/var/lib/ymir-train`), which changes the paths above.
-- **There is no unsandboxed mode.** Without a working sandbox (`bwrap`, or the account of option (b)) the lend is
-  refused. Whether the owner gets an explicit `sandbox = "off"` switch is **undecided** (the project lead's call, see
-  "Open questions"); until it is decided no supervisor offers one. If it is ever added it is a node setting only,
-  logged, shown in `ymirctl train status`, reported in the join profile as unsandboxed, and never settable by a job,
-  an invitation or the driver.
+- **There is no unsandboxed mode and no owner override** (decided by the project lead, 2026-12-15). A node without a
+  working sandbox (`bwrap`, or the account of option (b)) **refuses the lend**, and neither the owner, a job, an
+  invitation nor the driver can turn the sandbox off: `[train.torch] sandbox` accepts only `"bwrap"` and `"user"`.
+  A sandbox-off mode exists **only in test builds and test harnesses** (for example the mock trainer in CI against a
+  stub launcher); a release build of ymird has no such mode and no setting that reaches one.
 
 ### Job record and lease
 
@@ -1531,8 +1533,6 @@ shape, data packing, the phase 1 lease and `converted_from`); the answers are fo
 3. **The GB10 wheel set.** Confirm the exact wheel set (torch, `nvidia-*`, `triton`, with hashes) of the reported
    run, so the aarch64 lock file is the one that was tested.
 4. **Phase 2 lease proof.** Its format (term, holder, voter signatures) and size under the 64 KiB item cap.
-5. **An owner switch to run without the sandbox.** Undecided (the project lead's call). Until then there is no
-   unsandboxed mode: a node without a working sandbox refuses the lend.
 
 ## Order (confirmed 2026-11-22)
 
