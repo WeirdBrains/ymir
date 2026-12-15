@@ -464,7 +464,7 @@ and the OK for a first run on them (both serve the pool).
 ## External PyTorch trainer (trainer protocol 3)
 
 > **Status: Draft** (Ymir maintainers, 2026-12-14; revised twice the same day after the coordinator maintainers' reviews;
-> clarified 2026-12-15 after questions from a second implementation of protocol 3).
+> clarified 2026-12-15 after questions from a second implementation of protocol 3, including the lend socket's bytes).
 > Nothing in this section is built. It is written to be reviewed by the maintainers of the external coordinator
 > before either side codes against it. Places where it departs from the coordinator's design, or from the review of
 > this draft, are listed under "Where this draft pushes back", and the questions that need an answer are at the end.
@@ -589,7 +589,7 @@ pub trait Session: Send {
 | Base and checkpoints | F32 GGUF; per epoch, `ymir-train-checkpoint/1` | safetensors shards; per round, `ymir-train-checkpoint/2` (below) |
 | Adapter | Full fine-tune, then truncated SVD to a rank | LoRA trained directly (B trained, A frozen); GGUF at adapter add |
 | Cancel | SIGTERM, then a kill after `CANCEL_GRACE` (10 s) | `abandon` line, SIGUSR1, SIGTERM, SIGKILL; exits 75 |
-| Job record | `ymir.train` (`TrainJob`) on the `jobs` board | generic `JobRecord` with a coordinator-defined payload |
+| Job record | `ymir.train` (`TrainJob`) on the `jobs` board | the coordinator's own signed record at `lend`; on the requester's side, optionally a generic `JobRecord` |
 | Selection | `[train] trainer` as today | `[train.torch]`, only for a session a driver opens |
 
 `TrainerVersion` gains `interface: 3`, `engine: "pytorch"` and a `capabilities` object (below). A single-node `train run`
@@ -618,23 +618,92 @@ trainer.
   mid-round) and a **mock trainer** that replays them deterministically, and both supervisors run them in CI, pinned
   to the package version. A contract change is a protocol version change.
 - **The lend socket is narrow.** The driver reaches ymird through a socket of its own (`train-lend.sock`, mode 0600,
-  the owner's uid) that accepts only `lend`, `budget`, `round`, `abandon`, `close`, a read-only `status` and a static
-  `profile`, and pushes one event, `reclaim` (table below). It is not ymird's control socket: a driver, or anything that steals its connection, cannot run `ymirctl` operations,
+  the owner's uid) that accepts only `lend`, `budget`, `open`, `round`, `abandon`, `close`, a read-only `status` and a
+  static `profile`, and pushes one event, `reclaim` (table below). It is not ymird's control socket: a driver, or anything that steals its connection, cannot run `ymirctl` operations,
   change config or read conversations. It is never exposed on Weirdnet: a lend request comes from a process on the
   owner's own machine or not at all, which is how "under the node owner's identity" holds.
 
 | Lend socket | Direction | Carries | Notes |
 |---|---|---|---|
 | `profile` | driver to ymird | nothing | Cached and static: devices, trainer build, lock hash, recipes, the `[train.lend]` settings and the work-directory cap. **No reservation** and no trainer start; what the driver puts in the join hardware profile |
-| `lend` | driver to ymird | job record (signed), `Needs` | Checks requester, deny-list, rate limit and caps; opens the session; the reservation is taken at the first `round` |
+| `lend` | driver to ymird | the coordinator's signed job record, with its `needs` | Checks requester, deny-list, rate limit and caps; opens the session; the reservation is taken at `open` |
 | `budget` | driver to ymird | `bytes` | Disk granted before each fetch |
-| `round`, `abandon`, `close` | driver to ymird | as in protocol 3 | ymird forwards to the trainer after its own checks |
+| `open`, `round`, `abandon`, `close` | driver to ymird | as in protocol 3 | ymird forwards to the trainer after its own checks |
 | `status` | driver to ymird | nothing | Read only |
-| `reclaim` (event) | ymird to driver | `reason` (`serving`, `window`, `owner`, `idle`, `cap`), `deadline` (ms) | Pushed when ymird decides to take the GPU back, at t0 of the timing below, so the driver can tell the coordinator before the round's `yielded` |
+| `reclaim` (event) | ymird to driver | `reason` (`serving`, `window`, `owner`, `idle`, `cap`), `deadline_ms` | Pushed when ymird decides to take the GPU back, at t0 of the timing below, so the driver can tell the coordinator before the round's `yielded` |
 
 A **dropped driver connection** is treated as `abandon(reason = lease)` for a running round (the driver cannot upload
 it any more), followed by `close` and `Supervisor::release` after a grace of 60 s in which the same driver may
-reconnect and resume the session between rounds.
+reconnect and resume the session between rounds. The exact bytes are under "The lend socket on the wire".
+
+### The lend socket on the wire
+
+**Transport.** A Unix stream socket at `<state>/train-lend.sock` (beside `ymird.sock`), mode 0600, owned by the node
+owner's uid; ymird also checks the connecting process's uid (`SO_PEERCRED`) and drops any other. **One driver
+connection at a time**: while one is open, a second connection's first request gets `error busy` and that connection
+is closed.
+
+**Framing is protocol 3's.** UTF-8 JSON, one object per line, LF-terminated, at most 1 MiB per line. A request is
+`{"id": <u64>, "op": "<name>", …fields}` and gets exactly one terminal reply, `{"id", "ok": {…}}` or
+`{"id", "error": {"code", "message", "retryable"}}`, with any number of `{"id", "progress": {…}}` lines before it.
+ymird's only unsolicited line is the event `{"event": "reclaim", …}`. Requests may be pipelined (an `abandon` is sent
+while its `round` is in flight), replies are matched by `id` and may arrive out of order, and an `id` still in flight
+may not be reused (`bad_input`). A line with neither an `id` nor an `event`, or with both, or that is not one JSON
+object, is a protocol violation: ymird closes the connection, which counts as a dropped driver connection (above).
+An unknown request field gets `error unsupported`; unknown fields in a reply or event are ignored.
+
+**Paths.** Every path in a request or reply on this socket is **relative to the session's work directory** (no
+leading `/`, no `..` or empty segment). ymird resolves it for the trainer, which sees the work directory as `/work`,
+and refuses any other path with `bad_input`. The driver learns the work directory's host path from `lend`'s reply and
+fetches into it.
+
+**Session order.** `lend` (checks only; no reservation, no trainer) → `open` (ymird spawns the sandboxed trainer,
+sends `hello` itself and checks `build` and `lock_sha256` against `[train.torch]`, takes the reservation through
+`Supervisor::reserve`, then forwards `open`; the reservation is taken here because the trainer loads the base onto the
+GPU at `open`) → any number of `round` → `close`. The driver never sends `hello`. A `round` before `open` is done is
+`bad_input`, as in protocol 3.
+
+| Op | Request fields | `ok` reply | Errors |
+|---|---|---|---|
+| `profile` | none | `lend_protocol: 1`; `trainer` `{build, lock_sha256, protocol: 3, torch, cuda}`; `devices` `[{index, name, cc, mem_mb}]`; `recipes` `[{name, version, sha256}]`; `codecs` `[{name, version}]`; `lend` `{enabled, windows, reclaim, sandbox}`; `max_work_bytes`. Cached from the last `hello` at install or start; **no reservation, no trainer start** | none in normal use |
+| `lend` | `job`: the signed job record (below) | `session` (an opaque string), `work_dir` (the work directory's absolute host path), `max_work_bytes` (the least of `max_work_gb`, free space and the record's `needs.disk_mb`), `resumed` (`true` when it reattaches to this job's session inside the 60 s reconnect grace) | `refused` (lending off, requester not in `allow_requesters`, deny-listed, needs over the caps, no working sandbox, no trainer installed); `throttled` with `retry_after_ms`; `bad_input` (record malformed, signature or grant chain invalid, job id fails the sanitiser); `busy` (another holder: a single-node run, an operator hold or another job's session) |
+| `budget` | `bytes` (u64: what the next fetch will write) | `granted` (equal to `bytes`), `used`, `outstanding` (granted but not yet seen on disk), `max` | `disk` when `used + outstanding + bytes` would exceed `max_work_bytes` |
+| `open` | as protocol 3, without the work directory (it is implied) | as protocol 3 | as protocol 3; `busy` if the reservation fails |
+| `round` | as protocol 3, plus an optional `deadline_ms` (below) | as protocol 3 | as protocol 3; `disk` or `internal` when ymird kills the trainer (see "Supervision") |
+| `abandon` | `round`, `reason` (`lease` or `deadline`), `salvage` | as protocol 3 | as protocol 3. ymird sets `grace_ms` itself; a driver-supplied `grace_ms` is `unsupported` |
+| `close` | none | sent once the trainer has exited, the GPU is confirmed free and the reservation is released | none in normal use |
+| `status` | none | `session`: `null` or `{job, state, round, term, used, max_work_bytes, reserved, idle_ms}` with `state` one of `lent`, `open`, `round`, `yielding`, `closing`; `throttle`: `null` or `{retry_after_ms}` | none in normal use |
+| `reclaim` (event) | n/a | `{"event": "reclaim", "session", "reason", "deadline_ms"}`, `reason` as in the table above; `deadline_ms` is the time from the event to SIGKILL at the latest (`g + 10 000` during a round), or to the release when no round runs | n/a |
+
+A throttled `lend` is answered `{"id", "error": {"code": "throttled", "message", "retryable": true, "retry_after_ms": <u64>}}`.
+Error codes on this socket are protocol 3's plus `throttled` and `busy`.
+
+**The signed job record** that `lend` carries is the **coordinator's own signed record**, not `weirdnet-agent`'s
+`JobRecord`: a `JobRecord` is a view folded from signed events in the requester's op log, has no signature of its own,
+and a worker of another identity does not sync that log, so it cannot be checked on the worker's node. (The
+coordinator may still keep the job on a `JobBoard` among the requester's own devices; see "Job record and lease".)
+
+```text
+job = { "record": base64(record bytes), "signer": <peer id>, "sig": <Ed25519 signature, 128 lowercase hex digits>,
+        "cert": base64(the signer's NodeCert certificate bytes), "grant": base64(the signer's DeviceGrant) }
+sig = Ed25519-sign(signer's device key, DOMAIN_JOB || record bytes)
+record_sha256 = SHA-256(record bytes)      # the "job record hash" in the round-start statement
+```
+
+The record bytes are a UTF-8 JSON object **carried verbatim** (never re-serialised), so the signature and the hash cover
+exactly those bytes. Required fields: `format` (`"ymir-train-job/1"`), `id` (the job id, sanitised as above),
+`requester` (the Weirdnet user id), `created_ms`, `recipe` `{name, version, sha256}`, `needs` `{gpu_mem_mb, disk_mb}`
+and `payload_sha256` (the hash of the coordinator's own payload, which ymird never reads); other fields are ignored.
+`DOMAIN_JOB` is a fixed ASCII string defined by the coordinator, distinct from the other domain strings, with golden
+vectors in the trainer package. `cert` and `grant` are weirdnet's `NodeCert` and `DeviceGrant` in weirdnet's own
+encoding until weirdnet offers a portable chain (see the asks under "Job record and lease"). ymird checks the
+signature, that `cert` is the requester's unrevoked certificate for `signer`, that `grant` is signed by the same user
+key and lists the role `train.coordinator`, and that `requester` is in `allow_requesters`.
+
+**`deadline_ms`** in a `round` is the time from when ymird forwards the round to the trainer until the round's
+deadline. ymird strips it before forwarding (the trainer never sees it) and, when the deadline passes, starts the
+abandon escalation with `reason` `deadline` (see "Supervision"). Without it the round has no deadline; the heartbeat
+rule still applies.
 
 Why stdio JSON lines rather than a socket or a CLI per stage:
 
@@ -844,6 +913,21 @@ When `oom_retries` is above zero the reported `micro_batch` and `grad_accum` are
 retry (their product is unchanged). `loss` is a sum and a count so a coordinator can combine workers exactly.
 `norm.per_tensor` moves to `norms.json` (and `norm.per_tensor` becomes its sha256) when large.
 
+**`tensors.table_sha256`.** The tensor-table hash in `delta.json` and in the signed statement, in the same style as
+`checkpoint.root`:
+
+```text
+table_sha256 = SHA-256( DOMAIN_TABLE || u64(len(tensors)) || t_1 || … || t_n )
+t = u64(len(name)) || name (UTF-8) || u64(len(dtype)) || dtype (ASCII) || u64(rank) || u64(dim_1) || … || u64(dim_rank)
+tensors in the tensor table's own order (the order `open` gave, which is also the aggregation order); not re-sorted
+u64(x) = x as an unsigned 64-bit integer, 8 bytes, little-endian
+```
+
+Every integer is a little-endian `u64`: the tensor count, each name's UTF-8 byte length, each dtype's length, the rank
+and every dimension. `dtype` is the tensor's safetensors dtype string in the checkpoint (`F32`, `BF16`, `F16`, …), not
+the delta's encoding; a scalar has rank 0 and no dimensions. `DOMAIN_TABLE` is a fixed ASCII string with no NUL,
+defined by the coordinator and distinct from the checkpoint root's, with golden vectors in the trainer package.
+
 The driver signs a statement (encoding is the coordinator's; deterministic CBOR is the obvious choice) that binds at
 least: job id, round, **fencing term**, **checkpoint root**, worker identity and device, the delta's content root, the
 sha256 of `delta.json`, `steps`, `dtype`, `optimizer`, `codec` and the tensor-table hash. The coordinator accepts a
@@ -937,6 +1021,20 @@ deterministic**, and the canonical path is defined exactly:
 
 The CPU result is canonical: a standby or auditor must reproduce the same checkpoint bytes, and a GPU path is allowed
 only after it is tested bit-identical.
+
+**The outer step.** The **recipe** fixes the outer optimizer (`nesterov_sgd` for every v1 recipe); the **job
+parameters** set its `outer.lr` (η) and `outer.momentum` (μ) within the recipe's bounds; the **coordinator** runs it,
+through `aggregate`. It is Nesterov momentum on the weighted mean of the decoded deltas (on `B` only for `adapter`),
+per element, in fp64 from the stored values:
+
+```text
+mean = Σ w_i · Δ_i / Σ w_i            # or the pool's robust aggregator, as above
+m    = μ · m + mean                    # m is the outer momentum, 0 before round 0
+θ    = θ − η · (mean + μ · m)
+```
+
+That is PyTorch's `SGD(nesterov=True)` with dampening 0 and no weight decay, with the pseudo-gradient as the gradient.
+`m` is stored in fp32 in the checkpoint's `outer/` shards and `θ` in the master dtype, each rounded half-even from fp64.
 
 ### Checkpoints, lineage and the GGUF bridge
 
@@ -1082,10 +1180,10 @@ model unless forced. Only one holder at a time: a lend and a `ymirctl train run`
 hold wins (`take_lock`). A lent GPU runs under the node owner's identity: no guest or device scope is widened to run
 it.
 
-**Reserved for how long.** One reservation per **session**: ymird reserves when the first round starts, holds it
+**Reserved for how long.** One reservation per **session**: ymird reserves at the session's `open`, holds it
 through checkpoint fetches and delta uploads, and releases it when the session closes, the window ends, the GPU is
 reclaimed, or **no round has started for `session_idle_max_secs`** (the driver is gone or the coordinator has nothing
-for it). The idle timer runs only **between rounds**: it starts when a round ends and stops when the next starts, so
+for it). The idle timer runs only **between rounds**: it starts when `open` or a round ends and stops when the next round starts, so
 it never cuts a round short (a round that overruns is the deadline's business, under "Supervision"). When it fires,
 ymird pushes `reclaim(reason = idle)`, closes the trainer and releases. Reloading served models costs on the order of
 a round, so the loan is deliberately coarse: for nodes lent in a window (nights) or that serve nothing.
@@ -1153,8 +1251,16 @@ scope at first). The same escalation applies to `reason` `owner`, `lease` (the d
 `yielded` costs the worker nothing: no attempt is spent and no reputation lost.
 
 **Supervision.** The supervisor kills the trainer if: `hello` takes more than 120 s; nothing arrives (a heartbeat or
-progress line, at least every 5 s while a round runs) for 120 s; the round runs past its deadline plus the grace;
-stdout carries a line that is not valid protocol JSON; or the work directory outgrows its cap.
+progress line, at least every 5 s while a round runs) for 120 s; or stdout carries a line that is not valid protocol
+JSON (all three end the round as `internal`). Two cases are defined exactly:
+
+- **The round deadline** (`deadline_ms`, see "The lend socket on the wire") is the moment of **abandon**, not of
+  SIGKILL: at the deadline ymird starts the escalation above with `reason` `deadline` (t0 = the deadline), so SIGTERM
+  comes at deadline + g and SIGKILL at deadline + g + 10 s.
+- **The work-directory cap.** When usage passes `max_work_bytes` while the trainer runs, ymird sends **SIGKILL at
+  once** to the trainer and the sandbox's init (no `abandon` and no grace, because the trainer is writing past the
+  cap), answers the round `error disk` (`retryable: false`) on the driver's id, and ends the session, as `disk` always
+  does; the GPU is then confirmed free and released as usual.
 
 **The sandbox fails closed.** The trainer runs with no network and sees only what it needs:
 
@@ -1200,11 +1306,15 @@ running, paused, failed, done or cancelled, a lease with a term, one checkpoint 
 **Phase 1 (first pools): the requester's own devices are the coordinator, the standbys and the voters; every other
 identity is a worker only.** That is exactly what the board's single-identity voting already does, so phase 1 needs
 only small asks. The signed **round-start statement** carries a **node certificate issued by the requester's user
-key** for the device that signs it, plus the **job record's hash** (together under 1 KiB). A worker, being no voter,
+key** for the device that signs it, that device's **`DeviceGrant`**, and the **job record's hash** (`record_sha256`,
+see "The lend socket on the wire"), together about 1 KiB. A worker, being no voter,
 checks before it computes a round:
 
-1. the certificate chain is **valid and unexpired**, and its **user equals the job's requester**;
-2. the certificate carries the **training grant** (the role that may coordinate this job);
+1. the certificate chain is **valid and not revoked**, and its **user equals the job's requester**. Weirdnet's
+   `NodeCert` has no expiry today (see the asks below); until it has, "unexpired" is not checked;
+2. the signing device holds the **training grant**: its `DeviceGrant` (weirdnet-sync's roster grant, signed by the
+   requester's user key; the newest by `issued_at` wins) lists the role **`train.coordinator`**. A node certificate
+   carries no role, so the grant travels beside it. The grant is weirdnet's, not a coordinator-defined format;
 3. the statement's **term is at least the highest term this node has persisted** for the job (the driver persists
    `(job, term, round)` before every round);
 4. the **checkpoint root matches** the one it will fetch (recomputed from the manifest it verified, see above), and
@@ -1227,6 +1337,9 @@ in the record **by hash**, because a record item is capped at 64 KiB.
 | **Voting across identities**: voters are named by the pool's membership (an odd set of at least three), not only one user's devices with a role | 2 | A pool spans several users |
 | A **lease proof** a non-voter can verify: the term, the holder and enough voter signatures | 2 | A worker must tell a stale coordinator from the current one without being a voter |
 | The deny-list hook: claim and voting refuse candidates on a deny-list | 1 | See "Host deny-list" |
+| **Grant expiry**: an optional `expires_at` on `DeviceGrant`, inside its signing bytes and versioned so existing grants still verify (and later on `NodeCert`) | 1 | "Unexpired" in the checks above needs it; until then a grant lasts until it is replaced or the certificate is revoked |
+| **A portable grant chain**: one encoding of `(user public key, NodeCert, DeviceGrant)` and a public function that verifies it without a roster replica, returning the user id and roles | 1 | A worker of another identity, ymird and the coordinator check the same bytes the same way |
+| **A portable signed job record**: a `JobRecord` export signed by the posting device, carrying that chain | later | So the record at `lend` and the board converge on one format |
 
 ### Rollout on the Ymir side
 
@@ -1311,7 +1424,7 @@ program (`aggregate`, a mock) that stops on it.
 | 30 | `disk` | yes | No space in the work directory | Round fails; the supervisor cleans old rounds |
 | 70 | `internal` | yes | An unhandled exception (traceback on stderr) | One retry on a fresh process; then the job's attempt is spent |
 | 75 | `yielded` | yes | The round was given up on `abandon`; carries `steps_done` (optional, missing means 0) | Not a failure: no attempt spent |
-| 137, 143 | n/a | yes | Killed (SIGKILL, SIGTERM) by the supervisor | `yielded` when an `abandon` was sent, else `internal` |
+| 137, 143 | n/a | yes | Killed (SIGKILL, SIGTERM) by the supervisor | `yielded` when an `abandon` was sent; `disk` for the work-directory cap; else `internal` |
 
 Exits 70 and 75 are `EX_SOFTWARE` and `EX_TEMPFAIL` from `sysexits.h`. The others are this protocol's own and stay clear
 of sysexits (64 to 78) and of the shell's 126 to 165.
@@ -1390,6 +1503,21 @@ by build: `[train.torch] build` must equal what `hello` reports and the lock fil
 5. **T4.** A first real single-worker round on a cleared node; then two workers through the coordinator.
 6. The `weirdnet-agent` phase 1 asks are needed before multi-worker pools; the phase 2 asks before pools across
    several requesters.
+
+### Provisional choices for first tests
+
+A coordinator may start with these simplifications, under the conditions given:
+
+- **Deltas carried inside the coordinator's own message, up to 8 MiB.** Accepted between the driver and the
+  coordinator only. The delta is still the files above with their content root, and the signed statement still binds
+  that root and `delta.json`'s sha256. Nothing crosses the trainer pipe or the lend socket inline (files only, lines of
+  at most 1 MiB), and nothing that size goes into a board record (64 KiB items).
+- **A checkpoint as one f32 file.** Accepted while it is at most 2 GiB: one safetensors file in the checkpoint layout,
+  with `checkpoint.json`, the outer state in `outer/` once there is momentum, and `checkpoint.root` computed over the
+  entry list as usual. Above 2 GiB it must be sharded.
+- **Coordinator job state in memory.** Accepted for test pools only. Workers persist the highest term they have seen,
+  so a restarted coordinator that forgets its term is fenced out until it starts above it; at least the term must be
+  kept durably, and real pools need the board (or another durable store) so a standby can take over.
 
 ### Open questions
 
