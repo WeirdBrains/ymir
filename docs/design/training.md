@@ -772,7 +772,7 @@ Inside one machine with several GPUs (`devices` in `open`) the trainer starts it
 ### Recipes and job parameters
 
 A **recipe** is code that ships inside the pinned build of the external trainer package, which reaches a node as a pinned, signed
-artifact (below). `recipes.json` lists, per recipe: name, version, the
+artifact (below). `recipes.json` lists, per recipe: name, version, its code files (path, size, sha256), the
 parameter schema (types, bounds, defaults), the architectures it supports, the data format, what is trained, what a
 delta contains and how deltas merge. A job names `{name, version, sha256}`, where **the recipe hash covers the
 recipe's code files and the build's `lock_sha256`** (the hash of the exact dependency set), so a recipe cannot be
@@ -803,7 +803,7 @@ until the shared trainer's first release** (the project lead's decision); nothin
   "recipes": [
     {
       "name": "adapter", "version": 1, "sha256": "<recipe files + lock_sha256>",
-      "files": [ { "path": "recipes/adapter.py", "sha256": "…" } ],
+      "files": [ { "path": "recipes/adapter.py", "size": 18342, "sha256": "…" } ],
       "architectures": ["llama", "qwen2"],
       "data_formats": ["chat-jsonl", "chat-parquet"],
       "trains": "lora_b",
@@ -845,7 +845,11 @@ u64(x) = x as an unsigned 64-bit integer, 8 bytes, little-endian
 ```
 
 Every integer is a little-endian `u64`, and the 32-byte values are raw bytes, not hex. `files` are exactly the
-recipe's code files listed in `recipes.json`. `lock_sha256` covers every architecture's lock, so one recipe hash holds
+recipe's code files listed in `recipes.json`: each entry there is `{path, size, sha256}` (size in bytes, sha256 as
+64 lowercase hex characters in JSON), the same three values `f` hashes, so the recipe hash can be recomputed from
+`recipes.json` alone. Before it runs a recipe, the trainer checks that every listed file in the installed package has that
+size and hash, and that the recomputed `recipe_sha256` equals the entry's `sha256`; the per-file `size` is part of
+the provisional schema like everything else here. `lock_sha256` covers every architecture's lock, so one recipe hash holds
 for x86_64 and aarch64 workers alike.
 
 | Recipe (v1) | Trains | Data | Delta carries | Merge |
@@ -889,6 +893,12 @@ in `delta.json`.
 point (like `aggregate`, not a session, run by the coordinator): it reads a shard and the base's tokenizer, applies the
 recipe's packing, and writes `{shard, tokenizer_sha256, seq_len, recipe, seqs}`. The count does not depend on the seed
 (the seed only orders sequences), so one count per shard, tokenizer, `seq_len` and recipe version serves every round.
+The same code also answers a **`count` op** on the protocol (see the op table): after `hello`, a `count` request
+carries the recipe, the shard (directory, `shard` name, files with size and sha256), the tokenizer file (path, size,
+sha256) and `seq_len`, and the `ok` reply is that same object. The program form and the op give identical results.
+In bwrap mode nothing changes: the coordinator runs the `count` program as described. Under the `user` sandbox,
+where the trainer is reached only through its socket, the op is the way in (see "The `user` sandbox (option (b)) in
+detail", item 8).
 A round assigns `seqs = steps × micro_batch × grad_accum` (times the data-parallel ranks when `devices` has more than
 one); the trainer refuses a `round` whose `seqs` does not match that, or whose `offset_seqs + seqs` exceeds what its
 own packing of the shard yields, with `bad_input`.
@@ -940,6 +950,7 @@ are ignored. A `hello` whose `protocol` is not 3 gets `error unsupported` and th
 | `open` | job id, recipe, parameters, base files (path, size, sha256), root, tensor table, work directory, devices, seed | `ok`: parameter counts, memory; or `error` |
 | `round` | round, term, checkpoint (directory, root, files with sha256), data (directory, files, `shard`, `offset_seqs`, `seqs`, `seed`), steps, progress offset, `clip_norm`, `prev`, `reset_optimizer`, `snapshot_every`, output directory | `ok`: the delta's directory and report hash; or `error` |
 | `abandon` | round, reason, `grace_ms` (the grace period `g` before SIGTERM, not the time to SIGKILL; see "Timing"), `salvage` | `ok` (the round's own reply is `error yielded`); `salvage: true` gets `error unsupported` |
+| `count` | recipe, shard (directory, `shard`, files with size and sha256), tokenizer (path, size, sha256), `seq_len` | `ok`: `{shard, tokenizer_sha256, seq_len, recipe, seqs}`; or `error`. One-shot: only right after `hello` on a connection with no `open`; afterwards only `close` or end of file (anything else is `bad_input`). Needs no GPU |
 | `eval` | checkpoint, held-out set, limit | `ok`: loss, tokens. Coordinator use; reserved |
 | `close` | nothing | `ok`, then the process exits 0 |
 
@@ -1557,6 +1568,17 @@ environment, so the variables above and `[train.torch] env` are the trainer's wh
    when the instance starts, and `NoNewPrivileges=yes` stops the setuid `nvidia-modprobe` from creating
    `nvidia-uvm` on demand, so the install step makes them exist at boot (`nvidia-uvm` loaded and its nodes created,
    for example by `nvidia-persistenced` or a boot-time `nvidia-modprobe -u -c=0`).
+8. **One-shot requests (`count`): the same socket and the same unit.** The connection's first request is still
+   `hello`, followed by one `count` op instead of `open`. The supervisor takes **no GPU reservation** for it and
+   sends no `abandon` (a take-back before or during a count is the immediate SIGKILL); the trainer does not
+   initialise CUDA for a count, answers, and exits 0 on end of file (or on `close`). It is one unit, `DeviceAllow=`
+   included: a template cannot vary its device list per connection, and a second socket would need a second
+   template, since with `Accept=yes` the instances are named after the socket. The inputs go into `in/` of a
+   directory of their own under `/var/lib/ymir-train/<owner uid>/` (same ACLs, removed afterwards); the result is
+   the reply line, so nothing is written. With `MaxConnections=1` a count cannot run while a lend session holds the
+   connection: systemd closes the extra connection at once, and the caller retries later (counts are cached per
+   shard, tokenizer, `seq_len` and recipe, so this is rare). An installation that needs counts beside a session
+   may add a second socket and template pair with the same properties; that is optional.
 
 ### Job record and lease
 
@@ -1702,7 +1724,7 @@ program (`aggregate`, a mock) that stops on it.
 |---|---|---|---|---|
 | 0 | n/a | after `close` | After `close`; or a one-shot program that finished | Success |
 | 10 | `refused` | no | This node cannot run it: recipe, architecture, dtype or build unsupported, or the model does not fit | Not retried here; the driver tells the coordinator |
-| 11 | `bad_input` | no | A file fails its hash, tensor table or header cap, is a symlink, or is malformed; or a request is out of order (a `round` before `open` is done) | Driver re-fetches (up to 3 times); then the round fails for this worker. Out of order is a driver bug: not re-fetched |
+| 11 | `bad_input` | no | A file fails its hash, tensor table or header cap, is a symlink, or is malformed; or a request is out of order (a `round` before `open` is done, or anything but `close` after a `count`) | Driver re-fetches (up to 3 times); then the round fails for this worker. Out of order is a driver bug: not re-fetched |
 | 12 | `non_finite` | no | Loss, gradients or `x` not finite beyond the recipe's skip budget | The round is lost; counted against the worker; no delta; residual untouched |
 | 13 | `stale_term` | yes | A round with a term below one already seen | Not retried; the driver resynchronises |
 | 14 | `unsupported` | only for `hello` | An unknown field in a request, an op or value this build does not implement (for example `salvage: true`), or a `hello` for another protocol version | Not retried |
